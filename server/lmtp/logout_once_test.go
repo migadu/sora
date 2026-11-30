@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // Server.Close logs every open connection's session out from the closing goroutine. When it

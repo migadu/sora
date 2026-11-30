@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // greetingRecorder is a go-smtp backend that records every HELO/EHLO the relay

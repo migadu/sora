@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"github.com/migadu/sora/integration_tests/common"
 	lmtpserver "github.com/migadu/sora/server/lmtp"
 )
