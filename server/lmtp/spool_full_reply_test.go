@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 )
 
 // A delivery into a shared mailbox another account owns stages the body again for the

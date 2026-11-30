@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"github.com/migadu/sora/server"
 )
 

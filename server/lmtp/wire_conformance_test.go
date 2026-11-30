@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"

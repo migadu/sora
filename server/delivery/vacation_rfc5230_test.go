@@ -13,7 +13,7 @@ import (
 
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/mail"
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"github.com/migadu/sora/server/sieveengine"
 )
 

@@ -11,7 +11,6 @@ require (
 	github.com/aws/smithy-go v1.28.9
 	github.com/emersion/go-message v0.18.2
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
-	github.com/emersion/go-smtp v0.24.0
 	github.com/exaring/ja4plus v0.0.3
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/golang-migrate/migrate/v4 v4.20.1
@@ -20,10 +19,11 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/k3a/html2text v1.5.1
 	github.com/klauspost/compress v1.20.4
-	github.com/migadu/go-imap v1.3.2-0.20261127113036-ccd050a51bb0
-	github.com/migadu/go-managesieve v0.1.7
+	github.com/migadu/go-imap v1.4.0
+	github.com/migadu/go-managesieve v1.0.0
 	github.com/migadu/go-pop3 v0.1.8
 	github.com/migadu/go-sieve v1.5.5
+	github.com/migadu/go-smtp v1.0.2
 	github.com/pierrec/lz4/v4 v4.1.33
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -37,8 +37,6 @@ require (
 	modernc.org/libc v1.80.1
 	modernc.org/sqlite v1.62.0
 )
-
-replace github.com/emersion/go-smtp => github.com/migadu/go-smtp v0.24.0-migadu.3
 
 replace github.com/emersion/go-message => github.com/migadu/go-message v0.19.0
 

@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"

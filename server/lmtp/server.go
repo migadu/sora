@@ -15,7 +15,7 @@ import (
 	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/logger"
 
-	"github.com/emersion/go-smtp"
+	"github.com/migadu/go-smtp"
 	"github.com/migadu/sora/pkg/metrics"
 	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"

@@ -61,7 +61,7 @@ LMTP uses the same PROXY and connection-limit layers but a simpler timeout model
 
 The protocol parsing is done by Migadu forks of open-source libraries, pinned in `go.mod`:
 `github.com/migadu/go-imap`, `github.com/migadu/go-pop3`, `github.com/migadu/go-managesieve` and
-`github.com/migadu/go-smtp` (which replaces `github.com/emersion/go-smtp` and serves LMTP). Some
+`github.com/migadu/go-smtp` (which serves LMTP). Some
 limits in this document come from those libraries and cannot be configured; they are marked as
 fixed.
 

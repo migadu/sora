@@ -275,12 +275,12 @@ new command, usually starts in the library and reaches Sora through a version bu
 | POP3 | `github.com/migadu/go-pop3` | `require` at a release tag | `github.com/migadu/go-pop3/pop3`, `.../pop3server` |
 | ManageSieve | `github.com/migadu/go-managesieve` | `require` at a release tag | `github.com/migadu/go-managesieve/managesieve`, `.../managesieveserver` |
 | Sieve | `github.com/migadu/go-sieve` | `require` at a release tag | `github.com/migadu/go-sieve`, `.../interp` |
-| SMTP and LMTP | `github.com/emersion/go-smtp` | a `replace` directive points it to `github.com/migadu/go-smtp` at a release tag of the fork (for example `v0.24.0-migadu.2`) | `github.com/emersion/go-smtp` |
+| SMTP and LMTP | `github.com/migadu/go-smtp` | `require` at a release tag | `github.com/migadu/go-smtp` |
 | MIME | `github.com/emersion/go-message` | a `replace` directive points it to `github.com/migadu/go-message` at a release tag of the fork | `github.com/emersion/go-message`, `.../mail`, `.../textproto`, `.../charset` |
 
-The go-smtp and go-message forks keep the upstream module path in their own `go.mod`. That is why
-they need a `replace` and why the code still imports the `emersion` paths. The other four have
-Migadu module paths and need no `replace`. `go.mod` has exactly these two `replace` directives.
+The go-message fork keeps the upstream module path in its own `go.mod`. That is why it needs a
+`replace` and why the code still imports the `emersion` paths. The other five have Migadu module
+paths and need no `replace`. `go.mod` has exactly this one `replace` directive.
 
 ### 3.1 Bumping a fork
 
@@ -294,7 +294,7 @@ go mod tidy
 For a replaced library, edit the `replace` line:
 
 ```sh
-go mod edit -replace=github.com/emersion/go-smtp=github.com/migadu/go-smtp@v0.24.0-migadu.2
+go mod edit -replace=github.com/emersion/go-message=github.com/migadu/go-message@v0.19.0
 go mod tidy
 ```
 
@@ -320,9 +320,9 @@ go work init . ../go-imap
 go build ./...
 ```
 
-A module listed in `go.work` replaces the required version. This also works for the go-smtp and
-go-message forks: their module path is the `emersion` path that the `replace` names, so the
-workspace copy wins over the `replace`.
+A module listed in `go.work` replaces the required version. This also works for the go-message
+fork: its module path is the `emersion` path that the `replace` names, so the workspace copy wins
+over the `replace`.
 
 Before you push, check that Sora builds without the workspace, against the versions in `go.mod`:
 
