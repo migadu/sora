@@ -134,6 +134,8 @@ paths:
                     description: Number of mailboxes in the list.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
     post:
       tags:
@@ -183,6 +185,8 @@ paths:
             mailboxes.
         '409':
           description: Mailbox already exists
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /mailboxes/{name}:
     delete:
@@ -208,6 +212,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: The mailbox has child mailboxes; delete them first.
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /mailboxes/{name}/subscribe:
     post:
@@ -227,6 +233,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /mailboxes/{name}/unsubscribe:
     post:
@@ -246,6 +254,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /mailboxes/{name}/messages:
     get:
@@ -300,6 +310,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /mailboxes/{name}/search:
     get:
@@ -369,6 +381,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /messages/{id}:
     get:
@@ -394,6 +408,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
     patch:
       tags:
@@ -453,6 +469,8 @@ paths:
             Flags it may not change are otherwise left alone.
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
     delete:
       tags:
@@ -489,6 +507,8 @@ paths:
           description: A shared mailbox without the `t` (delete-message) right.
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /messages/{id}/body:
     get:
@@ -582,6 +602,8 @@ paths:
                     description: Number of scripts in the list.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /filters/{name}:
     get:
@@ -605,6 +627,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
     put:
       tags:
@@ -639,6 +663,8 @@ paths:
           description: |
             The script is larger than `max_script_size`, or the request body is larger
             than the server reads for one script
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
     delete:
       tags:
@@ -657,6 +683,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /filters/{name}/activate:
     post:
@@ -676,6 +704,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /filters/capabilities:
     get:
@@ -704,6 +734,8 @@ paths:
                     description: Maximum script size in bytes
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
 components:
   securitySchemes:
@@ -997,7 +1029,14 @@ components:
                 type: string
 
     Unauthorized:
-      description: Unauthorized - invalid or missing JWT token, or a refused login
+      description: |
+        Unauthorized - a missing JWT token, an invalid one (bad signature, expired,
+        wrong issuer), one no longer bound to its account, or a refused login. Every
+        request binds its token to an account of the server's database: the token's
+        email must be a credential of an active account with the token's account_id
+        there. A token of a deleted account, of an address moved to another account,
+        or issued by another database (a user moved to another pool) is refused, and
+        the client must log in again.
       headers:
         WWW-Authenticate:
           description: >-
@@ -1016,6 +1055,19 @@ components:
               error:
                 type: string
                 example: Invalid or expired token
+
+    ServiceUnavailable:
+      description: |
+        The token's account could not be checked (database error or timeout). The
+        request was not run; retry later.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: Service unavailable
 
     NotFound:
       description: Resource not found
@@ -1044,7 +1096,9 @@ components:
         The body cannot be served yet: its upload is still pending (Retry-After: 5,
         "Message body not yet available, retry shortly"), or storage did not answer
         (Retry-After: 30, "Storage temporarily unavailable, retry later"). Retry
-        after the given number of seconds.
+        after the given number of seconds. A 503 without Retry-After, "Service
+        unavailable", means the token's account could not be checked (as
+        ServiceUnavailable on the other authenticated operations); retry later.
       headers:
         Retry-After:
           description: Seconds to wait before retrying.
