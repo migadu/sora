@@ -1,0 +1,64 @@
+Return-Path: <bounce-49@lists.example.org>
+Delivered-To: user@example.com
+Received: from mx.example.net (mx.example.net [192.0.2.25])
+	by host.example.com with LMTP; Fri, 26 Sep 2025 22:12:42 +0000
+From: Example Newsletter <news@lists.example.org>
+To: Test User <user@example.com>
+Subject: Newsletter issue 49
+Date: Fri, 26 Sep 2025 22:11:23 +0000
+Message-ID: <gen-49.1758924762.332740@mail.example.net>
+List-Id: Example Newsletter <news.lists.example.org>
+List-Unsubscribe: <https://lists.example.org/unsubscribe/49>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_gen_49_332740"
+
+This is a multi-part message in MIME format.
+
+--=_gen_49_332740
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+Hello,
+
+This is paragraph 1 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 2 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 3 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 4 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 5 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 6 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+More at https://www.example.com/messages/49
+
+--=_gen_49_332740
+Content-Type: text/html; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+<html><body>
+<p>Hello,</p>
+<p>This is paragraph 1 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 2 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 3 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 4 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 5 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 6 of generated test message 49. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p><a href="https://www.example.com/messages/49">More</a></p>
+</body></html>
+
+--=_gen_49_332740--

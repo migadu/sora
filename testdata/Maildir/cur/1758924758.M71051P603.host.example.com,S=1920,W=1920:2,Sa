@@ -1,0 +1,49 @@
+Return-Path: <bounce-21@lists.example.org>
+Delivered-To: user@example.com
+Received: from mx.example.net (mx.example.net [192.0.2.25])
+	by host.example.com with LMTP; Fri, 26 Sep 2025 22:12:38 +0000
+From: Example Newsletter <news@lists.example.org>
+To: Test User <user@example.com>
+Subject: Newsletter issue 21
+Date: Fri, 26 Sep 2025 22:11:47 +0000
+Message-ID: <gen-21.1758924758.71051@mail.example.net>
+List-Id: Example Newsletter <news.lists.example.org>
+List-Unsubscribe: <https://lists.example.org/unsubscribe/21>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_gen_21_71051"
+
+This is a multi-part message in MIME format.
+
+--=_gen_21_71051
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+Hello,
+
+This is paragraph 1 of generated test message 21. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 2 of generated test message 21. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 3 of generated test message 21. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+More at https://www.example.com/messages/21
+
+--=_gen_21_71051
+Content-Type: text/html; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+<html><body>
+<p>Hello,</p>
+<p>This is paragraph 1 of generated test message 21. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 2 of generated test message 21. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 3 of generated test message 21. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p><a href="https://www.example.com/messages/21">More</a></p>
+</body></html>
+
+--=_gen_21_71051--
