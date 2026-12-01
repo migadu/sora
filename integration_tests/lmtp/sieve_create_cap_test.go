@@ -12,10 +12,12 @@ import (
 
 	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/integration_tests/common"
+	"github.com/migadu/sora/pkg/metrics"
 	"github.com/migadu/sora/server/delivery"
 	lmtpserver "github.com/migadu/sora/server/lmtp"
 	"github.com/migadu/sora/server/uploader"
 	"github.com/migadu/sora/storage"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // TestLMTP_DefaultSieveCreateCapped: the built-in default script files mail for
@@ -23,10 +25,13 @@ import (
 // name of a mailbox created in the recipient's account. Delivery creates one only
 // while the account has fewer than delivery.MaxMailboxesForFileintoCreate
 // mailboxes; past that the message is kept in INBOX and nothing is created. A
-// mailbox that already exists is still filed into.
+// mailbox that already exists is still filed into. Each refusal is counted in
+// sora_delivery_mailbox_create_capped_total{protocol="lmtp"} and logged in one
+// warning line: an outside sender sets how often it happens.
 func TestLMTP_DefaultSieveCreateCapped(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
+	logs := common.CaptureLogs(t)
 	ctx := context.Background()
 	rdb := common.SetupTestDatabase(t)
 
@@ -150,12 +155,31 @@ func TestLMTP_DefaultSieveCreateCapped(t *testing.T) {
 		t.Fatalf("account has %d mailboxes, want %d", n, delivery.MaxMailboxesForFileintoCreate)
 	}
 
+	cappedCounter := metrics.DeliveryMailboxCreateCapped.WithLabelValues("lmtp")
 	for _, detail := range []string{"capped-two", "capped-three"} {
+		before := testutil.ToFloat64(cappedCounter)
 		if got := deliver(detail); !slices.Equal(got, []string{consts.MailboxInbox}) {
 			t.Errorf("at the cap: +%s stored in %q, want [INBOX]", detail, got)
 		}
 		if _, err := rdb.GetMailboxByNameWithRetry(ctx, accountID, detail); err == nil {
 			t.Errorf("at the cap: mailbox %q was created", detail)
+		}
+		if d := testutil.ToFloat64(cappedCounter) - before; d != 1 {
+			t.Errorf("at the cap: +%s counted %v times in sora_delivery_mailbox_create_capped_total, want 1", detail, d)
+		}
+
+		// One line, the cap's, at warning level; nothing about a missing target or
+		// an insert right, which would send an operator looking at ACLs.
+		quoted := `\"` + detail + `\"`
+		lines := logs.Lines("Sieve fileinto", quoted)
+		if len(lines) != 1 {
+			t.Errorf("at the cap: +%s logged %d Sieve fileinto lines, want 1:\n%s", detail, len(lines), strings.Join(lines, "\n"))
+		} else if !strings.Contains(lines[0], "level=WARN") || !strings.Contains(lines[0], "not created, the account is at the mailbox cap") {
+			t.Errorf("at the cap: +%s logged %s, want the cap line at warning level", detail, lines[0])
+		}
+		delivered := logs.Lines(`msg="message delivered"`)
+		if len(delivered) == 0 || !strings.Contains(delivered[len(delivered)-1], "mailboxes=[INBOX]") {
+			t.Errorf("at the cap: the delivery log must name the mailbox the message went to, INBOX; got %q", delivered)
 		}
 	}
 	if n := liveCount(); n != delivery.MaxMailboxesForFileintoCreate {

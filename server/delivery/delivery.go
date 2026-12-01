@@ -682,7 +682,7 @@ func (d *DeliveryContext) createMissingMailbox(ctx context.Context, recipient Re
 		return nil
 	}
 	if errors.Is(err, consts.ErrMailboxLimitReached) {
-		d.Logger.Log("Sieve fileinto :create %q not created, the account is at the mailbox cap, keeping the message: %v", name, err)
+		noteFileintoCreateCapped(d.MetricsLabel, name, err, d.Logger.Log)
 		return nil
 	}
 	return err

@@ -48,6 +48,24 @@ func (b *LogBuffer) WaitForLine(t *testing.T, parts ...string) string {
 	}
 }
 
+// Lines returns every captured line so far that contains each of parts.
+func (b *LogBuffer) Lines(parts ...string) []string {
+	b.mu.Lock()
+	logs := b.buf.String()
+	b.mu.Unlock()
+	var lines []string
+	for _, line := range strings.Split(logs, "\n") {
+		found := line != ""
+		for _, p := range parts {
+			found = found && strings.Contains(line, p)
+		}
+		if found {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
 // loginResultMessages are the messages a backend logs a login's result under.
 // "authorization failed" is a login whose credentials checked out but that asked to act
 // as another user.
@@ -107,8 +125,13 @@ func RequireLoginResults(t *testing.T, logs *LogBuffer, address string, want ...
 // test ends. It swaps the logger itself, so it holds whatever an earlier test's
 // logger.Initialize did with the output, which redirecting the log package does not.
 func CaptureLogs(t *testing.T) *LogBuffer {
+	return CaptureLogsAt(t, slog.LevelInfo)
+}
+
+// CaptureLogsAt is CaptureLogs for the lines at level and above.
+func CaptureLogsAt(t *testing.T, level slog.Level) *LogBuffer {
 	b := &LogBuffer{}
-	prev := logger.Swap(slog.New(slog.NewTextHandler(b, nil)))
+	prev := logger.Swap(slog.New(slog.NewTextHandler(b, &slog.HandlerOptions{Level: level})))
 	t.Cleanup(func() { logger.Swap(prev) })
 	return b
 }

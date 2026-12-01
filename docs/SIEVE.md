@@ -293,10 +293,14 @@ implicit keep (`fileinto` without `:copy`, `redirect` without `:copy`, `discard`
 - `:create` at delivery creates folders only while the account stays at or below **1000** folders
   of its own (not deleted; parents included, so `a/b/c` needs room for every missing level). This
   applies to the default script and to user scripts, on LMTP and on Admin API delivery. At the
-  cap nothing is created and the message goes to INBOX; Sora logs
-  `Sieve fileinto :create "<name>" not created, the account is at the mailbox cap` at warning
-  level. An existing folder is still filed into at the cap. Folders created by IMAP `CREATE`, the
-  User API or the importer are not capped, but count towards the 1000.
+  cap nothing is created and the message goes to INBOX. Each refused folder is counted in
+  `sora_delivery_mailbox_create_capped_total{protocol}` (`lmtp`, `http_delivery`) and logged once,
+  as `Sieve fileinto :create "<name>" not created, the account is at the mailbox cap; keeping in
+  INBOX`, followed by the account's count: at warning level, with the session's fields, on LMTP,
+  and at debug level on Admin API delivery, which logs all its delivery details at debug. An
+  account already at the cap is refused without waiting for other deliveries to the same
+  account. An existing folder is still filed into at the cap. Folders created by IMAP `CREATE`,
+  the User API or the importer are not capped, but count towards the 1000.
 - With `:copy` (extension `copy`), the message goes to the named folder **and** to INBOX.
 - A script that files one message into several folders stores a copy in each; a folder named
   twice gets one copy. One run may file into at most **32** folders. A script that files into
@@ -655,6 +659,7 @@ redirect or vacation reply wakes the relay worker at once. They differ in these 
 |---|---|---|
 | Explicit target mailbox | Not possible | A request that names a target mailbox skips Sieve completely |
 | Redirect limits | From the `lmtp` `[[server]]` block | From the `http_admin_api` `[[server]]` block |
+| Lines about where `fileinto` filed (a target kept in INBOX, a folder not created at the cap) | Warning level, with the session's fields | Debug level |
 
 ---
 
@@ -745,6 +750,7 @@ With `debug = true` in the `lmtp` `[[server]]` block, Sora also logs every heade
 | Metric | Labels | Meaning |
 |---|---|---|
 | `sora_sieve_executions_total` | `protocol` (`lmtp`, `http_delivery`), `result` (`success`, `failure`) | Script runs, default and user. |
+| `sora_delivery_mailbox_create_capped_total` | `protocol` (`lmtp`, `http_delivery`) | `fileinto :create` folders not created because the account has 1000 folders ([section 5](#5-what-each-action-does)). |
 | `sora_managesieve_scripts_uploaded_total` | | Scripts stored with `PUTSCRIPT`. |
 | `sora_managesieve_scripts_activated_total` | | Scripts activated with `SETACTIVE`. |
 

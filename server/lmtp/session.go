@@ -1054,7 +1054,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 		recordMetrics("failure")
 		return s.saveFailedReply(mailbox, err)
 	}
-	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), result, redirectFailed, func(format string, args ...any) {
+	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), result, redirectFailed, "lmtp", func(format string, args ...any) {
 		s.WarnLog(fmt.Sprintf(format, args...))
 	})
 	if resolveErr != nil {
@@ -1062,7 +1062,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	}
 	mailboxNames := make([]string, 0, len(resolvedDestinations))
 	for _, dest := range resolvedDestinations {
-		mailboxNames = append(mailboxNames, dest.Mailbox)
+		mailboxNames = append(mailboxNames, dest.Target.Name)
 		err = s.saveMessageToMailbox(ctx, dest.Target, fullMessageBytes, contentHash, deliveryHash,
 			subject, messageID, sentDate, sentDateUnknownZone, inReplyTo, references, bodyStructure, plaintextBody, recipients, headerPresence, messageIDRaw, storedFlags(dest.Destination))
 		if err == nil {
