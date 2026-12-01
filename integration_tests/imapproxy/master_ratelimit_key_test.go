@@ -167,3 +167,48 @@ func TestIMAPProxy_MasterBruteForceIsMeteredAcrossTargets(t *testing.T) {
 			"is not rate limited at all")
 	}
 }
+
+// TestIMAPProxy_SuffixThrottlingDoesNotRevealMasterUsername: whether a suffix is the
+// master username must not change how failed logins are throttled. When only the master
+// username suffix shared one bucket across targets, a few failures naming different
+// accounts under a guessed suffix, followed by a login that would otherwise succeed,
+// were refused only if the guess was the master username.
+func TestIMAPProxy_SuffixThrottlingDoesNotRevealMasterUsername(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+
+	backendServer, account := common.SetupIMAPServerWithMaster(t)
+	defer backendServer.Close()
+
+	// The account's own password under the suffix after failures naming other accounts
+	// under the same suffix. A fresh proxy per suffix, so each starts from no failures.
+	ownLoginAfterSpray := func(suffix string) error {
+		proxyAddress := common.GetRandomAddress(t)
+		proxy := setupIMAPProxyWithMasterAuthAndRateLimit(t, backendServer, proxyAddress,
+			[]string{backendServer.Address}, masterRateLimitConfig())
+		defer proxy.Close()
+
+		login := func(username, password string) error {
+			c, err := imapclient.DialInsecure(proxyAddress, nil)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer c.Close()
+			return c.Login(username, password).Wait()
+		}
+		for i := 0; i < 3; i++ {
+			if err := login(fmt.Sprintf("ghost%d@example.com@%s", i, suffix), fmt.Sprintf("wrong-pw-%d", i)); err == nil {
+				t.Fatalf("suffix %q, attempt %d: a wrong password must not authenticate", suffix, i+1)
+			}
+		}
+		return login(account.Email+"@"+suffix, account.Password)
+	}
+
+	master := ownLoginAfterSpray(proxyMasterUsername)
+	other := ownLoginAfterSpray("not-the-master-username")
+	if (master == nil) != (other == nil) {
+		t.Fatalf("after failures across different accounts, the account's own login under the master username suffix: %v, under another suffix: %v; the throttling confirms the master username", master, other)
+	}
+	if master == nil {
+		t.Fatal("failures across different accounts under one suffix are not metered: varying the account gives every guess a fresh Tier-1 bucket")
+	}
+}

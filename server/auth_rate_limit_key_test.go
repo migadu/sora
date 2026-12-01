@@ -1,6 +1,11 @@
 package server
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+)
 
 // TestAuthRateLimitKey pins the contract every protocol relies on: the same key for
 // every submitted form of one account, and a stable, NON-EMPTY key for identities
@@ -52,9 +57,12 @@ func TestAuthRateLimitKeyWithMaster(t *testing.T) {
 		{"master form", "user@example.com@admin", "master:admin"},
 		{"master form other target", "someone.else@example.com@admin", "master:admin"},
 		{"master form with detail", "user+tag@example.com@admin", "master:admin"},
-		// Suffix that is not the configured master username (a remotelookup token)
-		// is not a local master attempt and keeps the ordinary key.
-		{"non-master suffix", "user@example.com@TOKEN", "user@example.com"},
+		// Any other suffix (a remotelookup token, a mistyped or guessed master
+		// username) shares that key: keying it on the target instead made the
+		// grouping across targets answer whether the suffix was the master username.
+		{"non-master suffix", "user@example.com@TOKEN", "master:admin"},
+		{"non-master suffix other target", "someone.else@example.com@TOKEN", "master:admin"},
+		{"master username in another case", "user@example.com@ADMIN", "master:admin"},
 		// Everything else is unchanged.
 		{"plain address", "user@example.com", "user@example.com"},
 		{"master sasl username", "proxyuser", "proxyuser"},
@@ -92,6 +100,9 @@ func TestAuthSuccessRateLimitKey(t *testing.T) {
 		{"master login", "user@example.com@admin", "master-secret", "master:admin"},
 		{"account's own password in the master form", "user@example.com@admin", "own-password", "user@example.com"},
 		{"non-master suffix", "user@example.com@TOKEN", "own-password", "user@example.com"},
+		// Not the master username, so not a master login whatever the password: it is
+		// the account's own login and must not clear the suffix bucket's failures.
+		{"master password under another suffix", "user@example.com@TOKEN", "master-secret", "user@example.com"},
 		{"master password, no suffix", "user@example.com", "master-secret", "user@example.com"},
 		{"plain address", "User+tag@Example.com", "own-password", "user@example.com"},
 		{"master sasl username", "proxyuser", "sasl-secret", "proxyuser"},
@@ -136,6 +147,65 @@ func TestAuthRateLimitKey_DistinctIdentitiesStayDistinct(t *testing.T) {
 	for _, k := range []string{a, b} {
 		if k == "" {
 			t.Fatal("non-address identity produced an empty key: every unparseable identity would share one rate-limit bucket")
+		}
+	}
+}
+
+// TestAuthRateLimitKeyWithMaster_SuffixIsNotAnOracle: with a master username
+// configured, whether a suffix equals it must not change how failed logins are
+// grouped. When a matching suffix shared one bucket across targets and any other
+// suffix got a bucket per target, a few failed logins naming different accounts
+// under one guessed suffix were throttled only if the guess was the master
+// username, which answered the guess.
+func TestAuthRateLimitKeyWithMaster_SuffixIsNotAnOracle(t *testing.T) {
+	master := []byte("admin")
+
+	if a, b := AuthRateLimitKeyWithMaster("a@example.com@admin", master), AuthRateLimitKeyWithMaster("b@example.com@notadmin", master); a != b {
+		t.Errorf("matching suffix keyed %q, non-matching suffix keyed %q: the key depends on whether the suffix is the master username", a, b)
+	}
+
+	// Drive a real limiter: three failures from one IP, each naming a different
+	// account under the same suffix, then a fourth attempt for yet another account.
+	blockedAfterSpray := func(suffix string) bool {
+		limiter := NewAuthRateLimiter("test", "", "", AuthRateLimiterConfig{
+			Enabled:                  true,
+			MaxAttemptsPerIPUsername: 3,
+			IPUsernameBlockDuration:  time.Hour,
+			IPUsernameWindowDuration: time.Hour,
+			CleanupInterval:          time.Hour,
+		})
+		defer limiter.Stop()
+		ctx := context.Background()
+		addr := &StringAddr{Addr: "203.0.113.20"}
+		for i := 0; i < 3; i++ {
+			key := AuthRateLimitKeyWithMaster(fmt.Sprintf("target%d@example.com@%s", i, suffix), master)
+			limiter.RecordAuthAttempt(ctx, addr, key, false)
+		}
+		return limiter.CanAttemptAuth(ctx, addr, AuthRateLimitKeyWithMaster("target9@example.com@"+suffix, master)) != nil
+	}
+
+	matching, other := blockedAfterSpray("admin"), blockedAfterSpray("notadmin")
+	if matching != other {
+		t.Fatalf("after failures across different targets, the master username suffix is blocked=%v and another suffix blocked=%v: the throttling confirms the master username", matching, other)
+	}
+	if !matching {
+		t.Fatal("failures across different targets under one suffix are not metered: varying the target gives every guess a fresh Tier 1 bucket")
+	}
+}
+
+// TestAuthRateLimitKeyWithMaster_SuccessKeys: only a master login clears the bucket
+// every suffixed submission is charged to. The account's own password, under the
+// master username or any other suffix (#949), is the account's login.
+func TestAuthRateLimitKeyWithMaster_SuccessKeys(t *testing.T) {
+	master, masterPassword := []byte("admin"), []byte("master-secret")
+	failureKey := AuthRateLimitKeyWithMaster("user@example.com@TOKEN", master)
+
+	if got := AuthSuccessRateLimitKey("other@example.com@admin", "master-secret", master, masterPassword); got != failureKey {
+		t.Errorf("master login recorded under %q, suffixed failures under %q: a master login would not clear them", got, failureKey)
+	}
+	for _, username := range []string{"user@example.com@admin", "user@example.com@TOKEN"} {
+		if got := AuthSuccessRateLimitKey(username, "own-password", master, masterPassword); got == failureKey {
+			t.Errorf("the account's own login as %q is recorded under %q, the suffixed failures' key: any account holder could clear them", username, got)
 		}
 	}
 }
