@@ -104,22 +104,25 @@ func TestImporter_DovecotUIDPreservation_Simple(t *testing.T) {
 
 // testUIDLookups tests that UID lookups work correctly for various filename formats
 func testUIDLookups(t *testing.T, uidList *DovecotUIDList) {
-	// Test a few known entries from testdata/Maildir/dovecot-uidlist (UIDs 71 and
-	// 22; names and sizes as testdata/gen-maildir writes them)
+	// Test a few known entries from testdata/Maildir/dovecot-uidlist (names and sizes
+	// as testdata/gen-maildir writes them)
 	testCases := []struct {
 		baseFilename      string
 		filenameWithFlags string
 		expectedFound     bool
+		expectedUID       uint32
 	}{
 		{
 			baseFilename:      "1758924930.M253250P11059.host.example.com,S=1811,W=1811",
 			filenameWithFlags: "1758924930.M253250P11059.host.example.com,S=1811,W=1811:2,S",
 			expectedFound:     true,
+			expectedUID:       71,
 		},
 		{
 			baseFilename:      "1758924758.M242828P603.host.example.com,S=2218,W=2218",
 			filenameWithFlags: "1758924758.M242828P603.host.example.com,S=2218,W=2218:2,Sa",
 			expectedFound:     true,
+			expectedUID:       22,
 		},
 	}
 
@@ -139,6 +142,9 @@ func testUIDLookups(t *testing.T, uidList *DovecotUIDList) {
 			}
 			if found1 && found2 && uid1 != uid2 {
 				t.Errorf("UID mismatch: base=%d, with_flags=%d", uid1, uid2)
+			}
+			if found1 && uid1 != tc.expectedUID {
+				t.Errorf("UID for %s = %d, want %d", tc.baseFilename, uid1, tc.expectedUID)
 			}
 			if found1 {
 				t.Logf("✅ Successfully found UID %d for %s", uid1, tc.baseFilename)
