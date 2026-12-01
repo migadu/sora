@@ -424,8 +424,8 @@ a1 LOGIN user@example.com@support a-long-random-secret
   counted.
 - Any other password is not a master login. The name is then handled like a name with any other
   suffix (section 3): the user's own password logs in as the user, and anything else gets the
-  bad-credentials reply. The failure is counted under the master credential's key, the success
-  under the user's (section 10.2).
+  bad-credentials reply. The failure is counted under the master credential's key, like a failure
+  under any other suffix, and the success under the user's (section 10.2).
 
 ### 8.2 Master SASL: `master_sasl_username` and `master_sasl_password`
 
@@ -492,7 +492,9 @@ master_sasl_allowed_networks = ["10.20.0.5", "10.20.0.6"]
   either.
 - Rate limiting counts master attempts under the master credential's own key, never under the
   account they name (section 10.2). A wrong master password therefore cannot lock out the user it
-  names, and each source IP gets the normal number of guesses at the master password.
+  names, and each source IP gets the normal number of guesses at the master password. Every other
+  suffix is counted under that same key, so the rate limiter does not reveal whether a suffix is
+  the master username either.
 - On SIGHUP, `master_sasl_username`, `master_sasl_password` and `master_sasl_allowed_networks` are
   reloaded on backends, and `master_sasl_username` and `master_sasl_password` on the IMAP, POP3 and
   ManageSieve proxies. `master_username` and `master_password` need a restart. See
@@ -602,10 +604,17 @@ durations.
 
 - the base address of the login name, lower case, without `+tag` (section 3). `User@Example.com`,
   `user+a@example.com` and `user@example.com` are one key, so varying them does not get more tries;
-- for the master username form `user@example.com@support`, the key `master:support`, so the attempt
-  is charged to the master credential and not to `user@example.com`. A success with the user's own
-  password instead of the master password (section 8.1) is the user's login: it is recorded under
-  `user@example.com`, so it cannot clear the failed guesses at the master password;
+- on a server with `master_username` set (say `support`), for every name with a suffix, the key
+  `master:support`: `user@example.com@support`, `user@example.com@anything-else` and
+  `other@example.com@x` are all one key. A master login attempt is thus charged to the master
+  credential and not to `user@example.com`, and the key does not depend on whether the suffix is the
+  master username, so the rate limiter cannot be used to confirm a guessed master username. Varying
+  the suffix or the address does not get more tries. The price: from one IP, every login with a
+  suffix (remote lookup tokens included) shares one Tier 1 count. Only a master login, the master
+  username with the master password, is recorded under `master:support` when it succeeds. A success
+  with the user's own password under any suffix (section 8.1) is the user's login: it is recorded
+  under `user@example.com`, so it cannot clear the failed guesses at the master password. Without
+  `master_username` a suffix is ignored and the key is the base address, as above;
 - for a master SASL login, the master SASL username;
 - for a name that does not parse, the name itself, trimmed and lower-cased.
 

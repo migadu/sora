@@ -134,8 +134,9 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 		// (AuthRateLimitKey) is the TARGET's address. Key on the master credential
 		// instead: an attempt at the master password must never charge the account
 		// it named — that would let anyone who can reach the port block an arbitrary
-		// account, and hand every guess a fresh bucket by varying the target.
-		authKey := server.MasterAuthRateLimitKey(authnParsed.Suffix())
+		// account, and hand every guess a fresh bucket by varying the target. The
+		// same key as regular authentication below gives any other suffix.
+		authKey := server.AuthRateLimitKeyWithMaster(authnID, s.server.masterUsername)
 		remoteAddr := &server.StringAddr{Addr: s.RemoteIP}
 		if err := server.ApplyAuthenticationDelay(ctx, s.server.authLimiter, remoteAddr, "managesieve"); err != nil {
 			outcome = ""
