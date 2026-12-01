@@ -13,8 +13,13 @@ import (
 	"github.com/migadu/sora/server/sieveengine"
 )
 
-// MaxMailboxesForFileintoCreate caps the mailboxes a Sieve fileinto :create may
-// create at delivery.
+// MaxMailboxesForFileintoCreate caps how many mailboxes an account may have for a
+// Sieve fileinto :create at delivery to add one (parents included). Through the
+// built-in default script any sender chooses the name (user+detail@domain is filed
+// into "detail"), so without a cap every distinct detail would add a subscribed
+// mailbox to the recipient's account. Past the cap the message is kept in INBOX, as
+// for any target that cannot be used; a mailbox that already exists is still filed
+// into. Interactive creates (IMAP CREATE, User API) are not capped.
 const MaxMailboxesForFileintoCreate = 1000
 
 // ResolvedSieveDestination binds a copy's flags to the physical mailbox resolved
@@ -65,8 +70,11 @@ func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatab
 func resolveFileintoMailbox(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID int64, name string, create bool, log func(string, ...any)) (*db.DBMailbox, error) {
 	mailbox, err := FileintoTarget(ctx, rdb, shared, accountID, name)
 	if errors.Is(err, consts.ErrMailboxNotFound) && create && !shared.InNamespace(name) {
-		mailbox, err = rdb.GetOrCreateMailboxByNameWithRetry(ctx, accountID, name)
-		if errors.Is(err, consts.ErrMailboxInvalidName) {
+		mailbox, err = rdb.GetOrCreateMailboxByNameCappedWithRetry(ctx, accountID, name, MaxMailboxesForFileintoCreate)
+		if errors.Is(err, consts.ErrMailboxInvalidName) || errors.Is(err, consts.ErrMailboxLimitReached) {
+			if log != nil && errors.Is(err, consts.ErrMailboxLimitReached) {
+				log("Sieve fileinto :create %q not created, the account is at the mailbox cap: %v", name, err)
+			}
 			err = consts.ErrMailboxNotFound
 		}
 	}

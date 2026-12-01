@@ -664,6 +664,9 @@ func CanFileInto(ctx context.Context, rdb *resilient.ResilientDatabase, shared c
 // INBOX. The name never becomes valid; failing the delivery would only have it
 // retried until it bounces, and through the default script's +detail filing any
 // sender can choose the name.
+//
+// For that reason, too, nothing is created once the account has
+// MaxMailboxesForFileintoCreate mailboxes; the message then falls back to INBOX.
 func (d *DeliveryContext) createMissingMailbox(ctx context.Context, recipient RecipientInfo, name string) error {
 	_, err := FileintoTarget(ctx, d.RDB, d.SharedMailboxes, recipient.AccountID, name)
 	if !errors.Is(err, consts.ErrMailboxNotFound) {
@@ -673,9 +676,13 @@ func (d *DeliveryContext) createMissingMailbox(ctx context.Context, recipient Re
 		d.Logger.Log("Sieve fileinto :create refused in the shared namespace: %s", name)
 		return nil
 	}
-	_, err = d.RDB.GetOrCreateMailboxByNameWithRetry(ctx, recipient.AccountID, name)
+	_, err = d.RDB.GetOrCreateMailboxByNameCappedWithRetry(ctx, recipient.AccountID, name, MaxMailboxesForFileintoCreate)
 	if errors.Is(err, consts.ErrMailboxInvalidName) {
 		d.Logger.Log("Sieve fileinto :create of an invalid mailbox name %q, keeping the message: %v", name, err)
+		return nil
+	}
+	if errors.Is(err, consts.ErrMailboxLimitReached) {
+		d.Logger.Log("Sieve fileinto :create %q not created, the account is at the mailbox cap, keeping the message: %v", name, err)
 		return nil
 	}
 	return err

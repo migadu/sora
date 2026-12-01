@@ -50,3 +50,9 @@ const SoraSieveScriptActivateLockClassID = int32(0x53414354) // "SACT" in hex = 
 // keyed by hashint8(account_id), that serialises changes of an account's primary identity
 // (db.AddCredential with IsPrimary, db.UpdateAccount with MakePrimary).
 const SoraPrimaryIdentityLockClassID = int32(0x5052494D) // "PRIM" in hex = 1347569997
+
+// SoraMailboxCreateLimitLockClassID is the class ID of the transaction-scoped advisory
+// lock, keyed by hashint8(account_id), that serialises the capped mailbox creates of
+// Sieve fileinto :create at delivery (GetOrCreateMailboxByNameCappedWithRetry) per
+// account, so concurrent deliveries cannot both pass the count.
+const SoraMailboxCreateLimitLockClassID = int32(0x4D424C4D) // "MBLM" in hex = 1296190541

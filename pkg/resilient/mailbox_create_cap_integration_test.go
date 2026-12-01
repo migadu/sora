@@ -85,6 +85,11 @@ func TestGetOrCreateMailboxByNameCappedWithRetry_NestedNeverExceeds(t *testing.T
 	_, err = rdb.GetOrCreateMailboxByNameCappedWithRetry(ctx, accountID, "a/b", limit)
 	require.NoError(t, err, "two new mailboxes fit in two")
 	assert.Equal(t, limit, liveMailboxCount(t, rdb, accountID))
+
+	// Existing parents, in any case spelling, are not counted again.
+	_, err = rdb.GetOrCreateMailboxByNameCappedWithRetry(ctx, accountID, "A/B/c", limit+1)
+	require.NoError(t, err, "with a and a/b in place, a/b/c needs one more")
+	assert.Equal(t, limit+1, liveMailboxCount(t, rdb, accountID))
 }
 
 // Concurrent deliveries of distinct names never take the account past the cap:
