@@ -168,7 +168,7 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 | Not `Bearer <token>` | 401 | `{"error":"Authorization header must be 'Bearer <token>'"}` |
 | Bad signature, expired, wrong issuer, not HS256 | 401 | `{"error":"Invalid or expired token"}` |
 | Address unknown, account deleted, or address now on another account | 401 | `{"error":"Invalid or expired token"}` |
-| Database error while checking the account | 503 | `{"error":"Service unavailable"}` |
+| Database error or timeout while checking the account | 503 | `{"error":"Service unavailable"}` |
 
 Every `401` of the API carries the challenge `WWW-Authenticate: Bearer realm="user-api"`
 (RFC 9110 section 15.5.2). When the request presented a token and it was refused (the last
@@ -177,8 +177,7 @@ section 3.1); a request without a token, and a refused login, get it without. We
 on another origin can read the header: it is in `Access-Control-Expose-Headers`.
 
 On these requests the server checks the token's HS256 signature with `jwt_secret`, its expiry,
-and its issuer, and then binds the token to an account of its own database, reading from the
-primary:
+and its issuer, and then binds the token to an account of its own database:
 
 1. The credential (the token's `email`) must exist, and its account must not be deleted.
 2. The credential must belong to the account in the token's `account_id`.
@@ -189,6 +188,15 @@ a token issued by another database (another pool, section 12, with the same `jwt
 another pool, or whose address was deleted or moved to another account, must log in again.
 The password is not checked here: a token keeps working until it expires even if the password
 is changed in the meantime (3.4).
+
+This check reads the read pool: a replica when `[database.read]` has one, otherwise the
+primary. Every request makes it, so requests keep working from the replica while the primary
+is down or saturated, as they did before tokens were bound. The price is replica lag: for the
+seconds a replica trails the primary, a token of an account just deleted, moved or given to
+another address is still accepted. That is small next to what the check closes, the rest of
+the token's lifetime (up to `token_duration`), and refresh (3.3) makes the same checks on the
+primary. The lookup, retries included, is cut off after 10 seconds, so a database that does
+not answer is a `503` the client receives, well within the server's 30-second write timeout.
 
 ### 3.3 Refresh the token
 
@@ -207,7 +215,9 @@ then checks the account, reading from the primary database:
 3. The credential's password must not have changed since the token was issued. A token
    without an `auth_epoch` claim is refused too.
 
-The first two are the checks every request makes (3.2); the third is refresh's own.
+The first two are the checks every request makes (3.2), here read from the primary, since
+renewing a token extends it by a full `token_duration` and a replica may still show the account
+as it was before a revocation; the third is refresh's own.
 
 If all three hold, the answer is a fresh token with a full `token_duration`, in the same shape
 as the login response. Otherwise it is `401 {"error":"Invalid or expired token"}` and the
@@ -248,7 +258,11 @@ The token is a standard JWT signed with HS256. Its claims:
 
 A server accepts a token's `account_id` only when that account owns the token's `email` in
 its own database (3.2), so servers with different databases can share a `jwt_secret`: a token
-from another database is refused, not run as a local account. Routing (section 12) still sends
+from another database is refused, not run as another local account. The one exception is a
+database that has the same address under the same account ID, such as a clone of the issuing
+database: there the token names the same identity and is accepted. Giving each pool its own
+`token_issuer` closes even that, since a token is then refused by its `iss` before any account
+is looked up (the User API proxy does not check the issuer). Routing (section 12) still sends
 each user to their own pool, where their token works.
 
 ---
