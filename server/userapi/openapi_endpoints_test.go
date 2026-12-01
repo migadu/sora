@@ -169,6 +169,7 @@ func openAPITestServer(t *testing.T) (*Server, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	acceptTokensFor(s, "user@example.com", 1)
 	token, _, err := s.generateToken("user@example.com", 1, 1)
 	if err != nil {
 		t.Fatal(err)

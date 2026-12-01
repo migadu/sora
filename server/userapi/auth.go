@@ -241,42 +241,20 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if claims.AccountID <= 0 {
-		s.writeTokenRefused(w)
-		return
-	}
-
-	addr, err := server.NewAddress(strings.TrimSpace(claims.Email))
-	if err != nil || addr.HasSuffix() {
-		s.writeTokenRefused(w)
-		return
-	}
-	email := addr.FullAddress()
-
-	ctx := r.Context()
-
 	// Refresh-gate: re-validate account state before renewing. A stateless JWT is
 	// otherwise non-revocable, so refresh is where we cut off sessions for accounts
 	// that have been deleted/disabled, reassigned to another account, or had their
 	// password changed since the token was issued. This bounds a leaked token to at
-	// most one token_duration window.
-	accountID, epoch, err := s.rdb.GetCredentialEpochWithRetry(ctx, email)
+	// most one token_duration window. tokenAccount refuses the first two, as on every
+	// request; the password check is refresh's own.
+	email, accountID, epoch, err := s.tokenAccount(r.Context(), claims)
 	if err != nil {
-		if errors.Is(err, consts.ErrUserNotFound) {
-			// Account soft-deleted or credential removed since the token was issued.
-			logger.Info("HTTP Mail API: Refusing refresh for deleted/unknown account", "name", s.name, "email", email)
+		if errors.Is(err, errTokenNotBound) {
 			s.writeTokenRefused(w)
 			return
 		}
 		logger.Warn("HTTP Mail API: Error revalidating account on refresh", "name", s.name, "error", err)
 		s.writeError(w, http.StatusServiceUnavailable, "Service unavailable")
-		return
-	}
-	if accountID != claims.AccountID {
-		// Credential was reassigned to (or recreated on) a different account since
-		// this token was issued — never renew into another account's identity.
-		logger.Info("HTTP Mail API: Refusing refresh for reassigned credential", "name", s.name, "email", email, "token_account_id", claims.AccountID, "current_account_id", accountID)
-		s.writeTokenRefused(w)
 		return
 	}
 	if claims.AuthEpoch < epoch.Unix() {
@@ -363,6 +341,57 @@ func (s *Server) validateToken(tokenString string) (*JWTClaims, error) {
 	return nil, fmt.Errorf("invalid token claims")
 }
 
+// errTokenNotBound is tokenAccount's refusal: the token does not name an active
+// account of this server's database. It is answered 401 like an invalid token.
+var errTokenNotBound = errors.New("token does not name an active local account")
+
+// tokenAccount binds a validated token to the account it names in this server's
+// database, and returns the token's address in canonical form, that account, and the
+// credential's password epoch (see JWTClaims.AuthEpoch).
+//
+// A token names its user twice: by address and by account ID. The ID is local to the
+// database that issued it. Servers sharing jwt_secret and token_issuer (the backends
+// of every named pool) accept each other's tokens, so a token issued before its user
+// moved to another pool, or before its address was deleted or given to another
+// account, carries an ID that here is nobody's or another user's. The token is honoured
+// only when its address is a credential of an active account here with that same ID.
+//
+// It returns errTokenNotBound when the token is refused, and any other error when the
+// database could not answer (the caller fails closed with 503). handleRefreshToken
+// and jwtAuthMiddleware both use it, so renewal and use bind a token alike.
+func (s *Server) tokenAccount(ctx context.Context, claims *JWTClaims) (email string, accountID int64, epoch time.Time, err error) {
+	if claims.AccountID <= 0 {
+		return "", 0, time.Time{}, errTokenNotBound
+	}
+	addr, err := server.NewAddress(strings.TrimSpace(claims.Email))
+	if err != nil || addr.HasSuffix() {
+		return "", 0, time.Time{}, errTokenNotBound
+	}
+	email = addr.FullAddress()
+
+	if s.credentialEpoch == nil {
+		return "", 0, time.Time{}, errors.New("no database to resolve the token's account")
+	}
+	accountID, epoch, err = s.credentialEpoch(ctx, email)
+	if err != nil {
+		if errors.Is(err, consts.ErrUserNotFound) {
+			// Account soft-deleted or credential removed since the token was issued,
+			// or the token comes from another database that has the address.
+			logger.Info("HTTP Mail API: Refusing token for deleted/unknown account", "name", s.name, "email", email)
+			return "", 0, time.Time{}, errTokenNotBound
+		}
+		return "", 0, time.Time{}, err
+	}
+	if accountID != claims.AccountID {
+		// Credential reassigned to (or recreated on) a different account since the
+		// token was issued, or a token numbered by another database: never act as
+		// another account.
+		logger.Info("HTTP Mail API: Refusing token for another account", "name", s.name, "email", email, "token_account_id", claims.AccountID, "current_account_id", accountID)
+		return "", 0, time.Time{}, errTokenNotBound
+	}
+	return email, accountID, epoch, nil
+}
+
 // jwtAuthMiddleware validates JWT tokens and adds user context
 func (s *Server) jwtAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -392,9 +421,22 @@ func (s *Server) jwtAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Add claims to request context
-		ctx := context.WithValue(r.Context(), contextKeyEmail, claims.Email)
-		ctx = context.WithValue(ctx, contextKeyAccountID, claims.AccountID)
+		// Every handler authorizes with the account ID in the context, and an ID means
+		// an account only in the database that numbered it: bind the token to this
+		// server's account on every request, not only on refresh.
+		email, accountID, _, err := s.tokenAccount(r.Context(), claims)
+		if err != nil {
+			if errors.Is(err, errTokenNotBound) {
+				s.writeTokenRefused(w)
+				return
+			}
+			logger.Warn("HTTP Mail API: Error resolving token account", "name", s.name, "error", err)
+			s.writeError(w, http.StatusServiceUnavailable, "Service unavailable")
+			return
+		}
+
+		ctx := context.WithValue(r.Context(), contextKeyEmail, email)
+		ctx = context.WithValue(ctx, contextKeyAccountID, accountID)
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

@@ -167,16 +167,28 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 | No header | 401 | `{"error":"Authorization header required"}` |
 | Not `Bearer <token>` | 401 | `{"error":"Authorization header must be 'Bearer <token>'"}` |
 | Bad signature, expired, wrong issuer, not HS256 | 401 | `{"error":"Invalid or expired token"}` |
+| Address unknown, account deleted, or address now on another account | 401 | `{"error":"Invalid or expired token"}` |
+| Database error while checking the account | 503 | `{"error":"Service unavailable"}` |
 
 Every `401` of the API carries the challenge `WWW-Authenticate: Bearer realm="user-api"`
 (RFC 9110 section 15.5.2). When the request presented a token and it was refused (the last
-row, or a refused refresh in 3.3), the challenge adds `error="invalid_token"` (RFC 6750
+two `401` rows, or a refused refresh in 3.3), the challenge adds `error="invalid_token"` (RFC 6750
 section 3.1); a request without a token, and a refused login, get it without. Web clients
 on another origin can read the header: it is in `Access-Control-Expose-Headers`.
 
-On these requests the server checks the token only: its HS256 signature with `jwt_secret`, its
-expiry, and its issuer. It does **not** look up the account. A token keeps working until it
-expires even if the password is changed or the account is deleted in the meantime.
+On these requests the server checks the token's HS256 signature with `jwt_secret`, its expiry,
+and its issuer, and then binds the token to an account of its own database, reading from the
+primary:
+
+1. The credential (the token's `email`) must exist, and its account must not be deleted.
+2. The credential must belong to the account in the token's `account_id`.
+
+An account ID means an account only in the database that issued it. Both checks are what keep
+a token issued by another database (another pool, section 12, with the same `jwt_secret` and
+`token_issuer`) from acting on whichever local account has the same number: a user moved to
+another pool, or whose address was deleted or moved to another account, must log in again.
+The password is not checked here: a token keeps working until it expires even if the password
+is changed in the meantime (3.4).
 
 ### 3.3 Refresh the token
 
@@ -195,6 +207,8 @@ then checks the account, reading from the primary database:
 3. The credential's password must not have changed since the token was issued. A token
    without an `auth_epoch` claim is refused too.
 
+The first two are the checks every request makes (3.2); the third is refresh's own.
+
 If all three hold, the answer is a fresh token with a full `token_duration`, in the same shape
 as the login response. Otherwise it is `401 {"error":"Invalid or expired token"}` and the
 client must log in again.
@@ -212,9 +226,10 @@ Refresh before the token expires; an expired token cannot be refreshed.
 
 Tokens are stateless and cannot be revoked one by one. The limits are:
 
-- A password change, an account deletion, or moving the address to another account stops the
-  next refresh. A token already issued stays usable until it expires, so for at most
-  `token_duration` (at most 7 days).
+- An account deletion, or moving the address to another account (or the user to another
+  pool), stops the token at its next request.
+- A password change stops the next refresh. A token already issued stays usable until it
+  expires, so for at most `token_duration` (at most 7 days).
 - Changing `jwt_secret` and reloading invalidates every token at once.
 - A shorter `token_duration` shortens the window, at the cost of more refreshes.
 
@@ -225,14 +240,16 @@ The token is a standard JWT signed with HS256. Its claims:
 | Claim | Meaning |
 |---|---|
 | `email` | The address used to sign in, in canonical form (3.1). |
-| `account_id` | The account. Every request acts on this account. |
+| `account_id` | The account. Every request acts on this account, once the server has checked that the `email` is its credential (3.2). |
 | `auth_epoch` | The credential's password version at issue time (Unix seconds); used by refresh. |
 | `sub` | The address, again. |
 | `iss` | `token_issuer`. |
 | `iat`, `exp` | Issue and expiry times. |
 
-Every server that accepts a token trusts its `account_id`. Servers that share a `jwt_secret`
-must therefore share one database of accounts, or be kept apart by routing (section 12).
+A server accepts a token's `account_id` only when that account owns the token's `email` in
+its own database (3.2), so servers with different databases can share a `jwt_secret`: a token
+from another database is refused, not run as a local account. Routing (section 12) still sends
+each user to their own pool, where their token works.
 
 ---
 
@@ -838,8 +855,8 @@ remote_use_proxy_protocol = true
    true` and the cluster's affinity store), then a consistent hash of the address. Backends in
    maintenance are skipped.
 4. With named pools, routing fails closed. A lookup that fails or names no usable route gets
-   `503 Service unavailable`, never a backend of another pool, because backends trust the
-   token's `account_id` and another pool's backend would read another tenant's account.
+   `503 Service unavailable`, never a backend of another pool: account IDs are local to a
+   pool's database, and another pool's backend would only refuse the token (3.2).
 5. With named pools and `lookup_local_users = true`, a request carrying a token for a user the
    lookup does not know enters the default pool only when the token names a local account: the
    proxy asks its own database (the primary) for the active account of the token's `email`,

@@ -57,6 +57,12 @@ type Server struct {
 	proxyReader       *server.ProxyProtocolReader
 	sieveExtensions   []string
 	sharedMailboxes   config.SharedMailboxesConfig // [shared_mailboxes]; see ServerOptions
+
+	// credentialEpoch resolves an address to its active account and password epoch
+	// (rdb.GetCredentialEpochWithRetry); tokenAccount binds every token to the
+	// account it names with it. Nil without a database, and then every token is
+	// refused with 503, never let through unbound. Tests without a database set it.
+	credentialEpoch func(ctx context.Context, address string) (int64, time.Time, error)
 }
 
 // ServerOptions holds configuration options for the HTTP Mail API server
@@ -201,6 +207,9 @@ func New(rdb *resilient.ResilientDatabase, options ServerOptions) (*Server, erro
 		tlsConfig:         tlsConfig,
 		proxyReader:       proxyReader,
 		sharedMailboxes:   options.SharedMailboxes,
+	}
+	if rdb != nil {
+		s.credentialEpoch = rdb.GetCredentialEpochWithRetry
 	}
 	s.settings.Store(&reloadableSettings{
 		jwtSecret:      options.JWTSecret,
