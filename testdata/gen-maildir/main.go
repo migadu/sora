@@ -9,7 +9,11 @@
 //
 //	go run testdata/gen-maildir/main.go
 //
-// The output is deterministic; commit it after regenerating.
+// The output is deterministic; commit it after regenerating. -out names another
+// directory to write to, which must not exist yet: the only directory this program
+// ever replaces is this repository's own testdata/Maildir (symlinks resolved), and
+// only while its dovecot-uidlist, if it has one, is the one this program writes. So
+// "-out ~/Maildir" is refused instead of deleting a real mailbox.
 //
 // What the tests rely on, and this program keeps:
 //   - INBOX holds 128 messages in cur/ (new/ and tmp/ hold only .gitkeep), each listed in
@@ -34,10 +38,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -194,34 +201,36 @@ type message struct {
 }
 
 func main() {
-	out := flag.String("out", filepath.Join("testdata", "Maildir"), "maildir to (re)write")
+	outFlag := flag.String("out", filepath.Join("testdata", "Maildir"),
+		"maildir to write: this repository's testdata/Maildir (replaced), or a directory that does not exist yet")
 	flag.Parse()
-	if filepath.Base(*out) != "Maildir" {
-		log.Fatalf("refusing to replace %s: the output directory must be named Maildir", *out)
+	out, err := checkOutput(*outFlag)
+	if err != nil {
+		log.Fatal(err)
 	}
-	if err := os.RemoveAll(*out); err != nil {
+	if err := os.RemoveAll(out); err != nil {
 		log.Fatal(err)
 	}
 
 	msgs := parseTable()
 
 	for _, d := range []string{"cur", "new", "tmp"} {
-		mkdir(filepath.Join(*out, d))
+		mkdir(filepath.Join(out, d))
 	}
-	write(filepath.Join(*out, "new", ".gitkeep"), "")
-	write(filepath.Join(*out, "tmp", ".gitkeep"), "")
+	write(filepath.Join(out, "new", ".gitkeep"), "")
+	write(filepath.Join(out, "tmp", ".gitkeep"), "")
 
 	var uidlist strings.Builder
-	fmt.Fprintf(&uidlist, "3 V1626788240 N220 G%s\n", guid("INBOX"))
+	fmt.Fprintf(&uidlist, "%s\n", inboxUIDListHeader())
 	for _, m := range msgs {
-		write(filepath.Join(*out, "cur", m.filename), string(m.content))
+		write(filepath.Join(out, "cur", m.filename), string(m.content))
 		fmt.Fprintf(&uidlist, "%d :%s\n", m.uid, m.basename)
 	}
-	write(filepath.Join(*out, "dovecot-uidlist"), uidlist.String())
-	write(filepath.Join(*out, "dovecot-keywords"), "0 NonJunk\n1 unknown-0\n")
-	write(filepath.Join(*out, "subscriptions"), "V\t2\n\nDrafts\nJunk\nTrash\nSent\n")
-	write(filepath.Join(*out, "dovecot-uidvalidity"), "60f6d194")
-	write(filepath.Join(*out, "dovecot-uidvalidity.60f6d194"), "")
+	write(filepath.Join(out, "dovecot-uidlist"), uidlist.String())
+	write(filepath.Join(out, "dovecot-keywords"), "0 NonJunk\n1 unknown-0\n")
+	write(filepath.Join(out, "subscriptions"), "V\t2\n\nDrafts\nJunk\nTrash\nSent\n")
+	write(filepath.Join(out, "dovecot-uidvalidity"), "60f6d194")
+	write(filepath.Join(out, "dovecot-uidvalidity.60f6d194"), "")
 
 	// Folders that exist in the Dovecot layout but hold no messages.
 	for _, f := range []struct {
@@ -235,13 +244,87 @@ func main() {
 		{"Sent", 1626788243, 1},
 		{"Trash", 1626788241, 18},
 	} {
-		mkdir(filepath.Join(*out, f.name))
-		write(filepath.Join(*out, f.name, "dovecot-uidlist"),
+		mkdir(filepath.Join(out, f.name))
+		write(filepath.Join(out, f.name, "dovecot-uidlist"),
 			fmt.Sprintf("3 V%d N%d G%s\n", f.uidValidity, f.nextUID, guid(f.name)))
 	}
-	write(filepath.Join(*out, "Trash", "dovecot-keywords"), "0 NonJunk\n")
+	write(filepath.Join(out, "Trash", "dovecot-keywords"), "0 NonJunk\n")
 
-	log.Printf("wrote %d messages to %s", len(msgs), *out)
+	log.Printf("wrote %d messages to %s", len(msgs), out)
+}
+
+// inboxUIDListHeader is the first line of the INBOX dovecot-uidlist this program
+// writes. Its GUID is derived, so a uidlist Dovecot wrote does not carry it.
+func inboxUIDListHeader() string {
+	return "3 V1626788240 N220 G" + guid("INBOX")
+}
+
+// checkOutput returns the directory to write for -out, or an error when writing it
+// could destroy something this program did not write. A directory that does not
+// exist yet is fine. An existing one must resolve (symlinks included) to the
+// testdata/Maildir of the sora checkout around the working directory, and its
+// dovecot-uidlist, if present, must start with inboxUIDListHeader.
+func checkOutput(out string) (string, error) {
+	abs, err := filepath.Abs(out)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(abs); errors.Is(err, fs.ErrNotExist) {
+		return abs, nil
+	} else if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	root, err := repoRoot()
+	if err != nil {
+		return "", fmt.Errorf("refusing to replace %s: %w", out, err)
+	}
+	fixture, err := filepath.EvalSymlinks(filepath.Join(root, "testdata", "Maildir"))
+	if err != nil {
+		return "", fmt.Errorf("refusing to replace %s: %w", out, err)
+	}
+	if resolved != fixture {
+		return "", fmt.Errorf("refusing to replace %s: it exists and is not this repository's %s; "+
+			"pass -out a directory that does not exist yet", out, fixture)
+	}
+	uidlist, err := os.ReadFile(filepath.Join(resolved, "dovecot-uidlist"))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return "", err
+	default:
+		first, _, _ := bytes.Cut(uidlist, []byte("\n"))
+		if string(bytes.TrimRight(first, "\r")) != inboxUIDListHeader() {
+			return "", fmt.Errorf("refusing to replace %s: its dovecot-uidlist was not written by gen-maildir", out)
+		}
+	}
+	return resolved, nil
+}
+
+// repoRoot is the nearest directory at or above the working directory whose go.mod
+// declares the sora module.
+func repoRoot() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for {
+		mod, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+		if err == nil {
+			first, _, _ := bytes.Cut(mod, []byte("\n"))
+			if strings.TrimSpace(string(first)) == "module github.com/migadu/sora" {
+				return dir, nil
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", errors.New("not run inside a sora checkout (no go.mod for module github.com/migadu/sora above the working directory)")
+		}
+		dir = parent
+	}
 }
 
 func parseTable() []message {
