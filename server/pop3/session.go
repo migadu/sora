@@ -260,16 +260,16 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 	// Rate-limit key for this attempt. Canonicalised from the submitted username so
 	// that the check below and every RecordAuthAttempt* call in this function use
 	// the SAME key: a master SASL username is an opaque credential that need not be
-	// an email address, and it keeps a stable key of its own. The master form
-	// "user@domain.com@MASTERUSER" carries the impersonation target INSIDE the
-	// username and canonicalises to it, so it is keyed on the master credential
-	// instead (AuthRateLimitKeyWithMaster) — an attempt at the master password must
-	// never charge the account it named.
-	authKey := server.AuthRateLimitKeyWithMaster(username, s.server.masterUsername)
+	// an email address, and it keeps a stable key of its own. A suffixed name such
+	// as the master form "user@domain.com@MASTERUSER" is counted under its base
+	// address and its suffix (AuthRateLimitKeys), whatever the suffix is, so guesses
+	// at the master password are metered across targets and the grouping does not
+	// reveal whether the suffix is the master username.
+	authKeys := server.AuthRateLimitKeys(username)
 
 	// Check authentication rate limiting after delay.
 	if s.server.authLimiter != nil {
-		if err := s.server.authLimiter.CanAttemptAuthWithProxy(ctx, netConn, proxyInfo, authKey); err != nil {
+		if err := server.CanAttemptAuthKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys); err != nil {
 			var rateLimitErr *server.RateLimitError
 			if errors.As(err, &rateLimitErr) {
 				s.InfoLog("rate limit exceeded",
@@ -299,7 +299,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 	if password == "" || !utf8.ValidString(identity) || !utf8.ValidString(username) || !utf8.ValidString(password) {
 		s.InfoLog("login refused: empty password, or credentials not valid UTF-8")
 		if s.server.authLimiter != nil {
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 		}
 		metrics.AuthenticationAttempts.WithLabelValues("pop3", s.server.name, s.server.hostname, "failure").Inc()
 		return 0, errAuthFailed
@@ -325,7 +325,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 	// Any other password falls through to regular authentication, which verifies
 	// the credentials like any other username's (RFC 4616 section 2: the
 	// authentication identity and password first, the authorization identity
-	// second) and answers and records their failure under the same authKey. A reply
+	// second) and answers and records their failure under the same authKeys. A reply
 	// or accounting of its own for a wrong master SASL password, beside the
 	// authorization refusal any other username got, confirmed the master SASL
 	// username to anyone who could reach the port.
@@ -338,9 +338,9 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 	if identity != "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
 		checkMasterCredential(username, settings.masterSASLUsername) &&
 		checkMasterCredential(password, settings.masterSASLPassword) &&
-		(!selfLogin || s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master SASL self-login")) {
-		if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master SASL") {
-			return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKey)
+		(!selfLogin || s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL self-login")) {
+		if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL") {
+			return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKeys)
 		}
 		s.DebugLog("master sasl password authentication successful", "base_address", identity)
 
@@ -351,7 +351,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 			// Never recorded under the target's key: that charges an account for
 			// merely having been named. The real reason stays in the log.
 			s.WarnLog("impersonation target rejected (address not in the correct format)", "target_user", identity, "error", err)
-			return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKey)
+			return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKeys)
 		}
 
 		accountID, err = s.server.rdb.GetMasterLoginTargetWithRetry(ctx, targetAddr.BaseAddress())
@@ -377,7 +377,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 			s.WarnLog("impersonation target rejected (account not found)", "target_user", targetAddr.BaseAddress(), "error", err)
 			if !selfLogin {
 				// Same reply, accounting, and password-verification work as a bad credential (#846).
-				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKey)
+				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKeys)
 			}
 			// A self-login: answered by regular authentication below (see above).
 		} else {
@@ -423,7 +423,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 			// master SASL password. It holds for every username, or the reply
 			// would single out the master SASL one.
 			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 			}
 			metrics.AuthenticationAttempts.WithLabelValues("pop3", s.server.name, s.server.hostname, "failure").Inc()
 			return 0, errAuthFailed
@@ -434,16 +434,16 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 		// password. Any other password in that form is the base address's own login,
 		// checked by regular authentication below exactly as under any other suffix: a
 		// distinct reply, a quicker one (#801), or a refusal of the account's own password
-		// (#949) confirms the master username. Its failure is still recorded under authKey,
-		// the master credential's key; only a success is the account's.
+		// (#949) confirms the master username. Its failure is recorded under authKeys, the
+		// suffix's key among them; its success clears only the account's key.
 		masterForm = len(s.server.masterUsername) > 0 && userAddress.HasSuffix() && checkMasterCredential(userAddress.Suffix(), s.server.masterUsername)
 		if masterForm && len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
 			// Every refusal of the correct master password below costs what a wrong one
 			// costs (refuseLikeWrongPassword), or its response time confirms the guessed
 			// password, here to a peer the gate keeps out. No limiter: the helper records
 			// the failure, once.
-			if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master username") {
-				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKey)
+			if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master username") {
+				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKeys)
 			}
 			s.DebugLog("master username authentication successful", "base_address", userAddress.BaseAddress(), "master_username", userAddress.Suffix())
 
@@ -456,7 +456,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 				// Same reply, accounting and password-verification work as a bad
 				// credential: see the master SASL path above.
 				s.WarnLog("impersonation target rejected (address not in the correct format)", "target_user", targetUser, "error", err)
-				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKey)
+				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKeys)
 			}
 
 			accountID, err = s.server.rdb.GetMasterLoginTargetWithRetry(ctx, targetAddr.BaseAddress())
@@ -475,7 +475,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 				// Same reply, accounting and password-verification work as a bad
 				// credential (see above).
 				s.WarnLog("impersonation target rejected (account not found)", "target_user", targetAddr.BaseAddress(), "error", err)
-				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKey)
+				return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKeys)
 			}
 			authSuccess = true
 			method = "master"
@@ -510,7 +510,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 				s.WarnLog("master username authentication failed (invalid master password)")
 			}
 			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 			}
 			metrics.AuthenticationAttempts.WithLabelValues("pop3", s.server.name, s.server.hostname, "failure").Inc()
 			return 0, errAuthFailed
@@ -530,12 +530,11 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 		authSuccess = true
 	}
 
-	// Record successful attempt: a master login under the master credential's key, any
-	// other under the account's, the master form with its own password too (#949): under
-	// the master key it would clear the failed guesses at the master password.
-	if s.server.authLimiter != nil {
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, server.AuthSuccessRateLimitKey(username, password, s.server.masterUsername, s.server.masterPassword), true)
-	}
+	// Record successful attempt. Only a master login clears the suffix's key; the master
+	// form with the account's own password (#949) is the account's login and clears only
+	// its key, or it would clear the failed guesses at the master password.
+	server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo,
+		server.AuthSuccessRateLimitKeys(username, server.IsMasterUsernameLogin(username, password, s.server.masterUsername, s.server.masterPassword)), true)
 
 	// Ensure default mailboxes exist
 	// The credentials checked out, so a failure from here on is the login's result: logged
@@ -602,7 +601,7 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 // form (gate, target), which must cost what a wrong one costs (#801).
 // The caller logs why the login is refused; only a check that could not be made is
 // logged here, because it changes the reply.
-func (s *POP3Session) refuseLikeWrongPassword(ctx context.Context, username, password string, netConn net.Conn, proxyInfo *server.ProxyProtocolInfo, authKey string) error {
+func (s *POP3Session) refuseLikeWrongPassword(ctx context.Context, username, password string, netConn net.Conn, proxyInfo *server.ProxyProtocolInfo, authKeys []string) error {
 	if authnAddr, err := server.NewAddress(username); err == nil {
 		if _, method, reason, authErr := s.server.Authenticate(ctx, authnAddr.BaseAddress(), password); authErr != nil {
 			// In the regular login's order (authenticateUser).
@@ -618,7 +617,7 @@ func (s *POP3Session) refuseLikeWrongPassword(ctx context.Context, username, pas
 		}
 	}
 	if s.server.authLimiter != nil {
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+		server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 	}
 	metrics.AuthenticationAttempts.WithLabelValues("pop3", s.server.name, s.server.hostname, "failure").Inc()
 	return errAuthFailed

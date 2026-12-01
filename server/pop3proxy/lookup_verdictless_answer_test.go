@@ -32,6 +32,14 @@ func (l *verdictlessLimiter) RecordAuthAttemptWithProxy(_ context.Context, _ net
 		l.failures.Add(1)
 	}
 }
+
+// RecordAuthAttemptKeysWithProxy counts a failed attempt once, however many keys it is
+// recorded under (a suffixed name has two, see server.AuthRateLimitKeys).
+func (l *verdictlessLimiter) RecordAuthAttemptKeysWithProxy(_ context.Context, _ net.Conn, _ *server.ProxyProtocolInfo, _ []string, success bool) {
+	if !success {
+		l.failures.Add(1)
+	}
+}
 func (l *verdictlessLimiter) IsIPBlocked(net.Addr) bool { return false }
 func (l *verdictlessLimiter) IsIPBlockedWithProxy(net.Conn, *server.ProxyProtocolInfo) bool {
 	return false

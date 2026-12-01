@@ -136,26 +136,29 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 		s.username = username
 	}
 
-	// Rate-limit key for this attempt. Canonicalised from the submitted username so
+	// Rate-limit keys for this attempt. Canonicalised from the submitted username so
 	// that the CanAttemptAuth* check and every RecordAuthAttempt* call below use the
-	// SAME key. Checking the raw string while recording a mix of raw username,
+	// SAME keys. Checking the raw string while recording a mix of raw username,
 	// base address and resolved email let an attacker vary the case or the +detail
 	// to sidestep Tier 1 entirely, and landed the recorded block on the canonical
 	// address of the victim.
 	//
-	// WithMaster, because this proxy also accepts the "user@domain.com@MASTERUSER"
-	// master form and validates the master password itself (see below). That form
-	// canonicalises to the TARGET's address, so keying on it charged an arbitrary
-	// account for an attempt that merely named it - a lockout primitive needing only
-	// the master USERNAME - and handed every master-password guess a fresh Tier-1
-	// bucket by varying the target, leaving the proxy's tenant-wide password unmetered.
-	// Decided here, from the raw identity, so check site and record sites cannot drift.
-	authKey := server.AuthRateLimitKeyWithMaster(username, []byte(s.server.masterUsername))
-	// A success is recorded under the master credential's key only for a master
-	// login. The master form with any other password is the base address's own login
-	// (#949), and its success, recorded under the master credential's key, would
-	// clear that key's failed guesses at the master password.
-	successKey := server.AuthSuccessRateLimitKey(username, password, []byte(s.server.masterUsername), []byte(s.server.masterPassword))
+	// A suffixed name, "user@domain.com@SUFFIX", is counted under its base address and
+	// under its suffix (AuthRateLimitKeys), whatever the suffix is: the master username
+	// (whose password this proxy validates itself, see below) or a remote lookup token.
+	// The suffix's key meters guesses at the master password or at a token across
+	// targets; the base address's meters guesses at the account's own password across
+	// suffixes. Neither depends on the configuration, so the throttling does not reveal
+	// whether a suffix is the master username, and one token's failures do not count
+	// against another token. Decided here, from the raw identity, so check site and
+	// record sites cannot drift.
+	authKeys := server.AuthRateLimitKeys(username)
+	// A success clears the suffix's key only when the suffix's credential authorized
+	// it: the master password, or the remote lookup answering for the suffixed name
+	// (see the success sites). Any other success is the base address's own login (#949,
+	// or a suffix ignored by the database login), and clearing the suffix's key would
+	// let any account holder reset the failed guesses at that suffix's credential.
+	masterLogin := server.IsMasterUsernameLogin(username, password, []byte(s.server.masterUsername), []byte(s.server.masterPassword))
 
 	// Use configured remotelookup timeout instead of hardcoded value
 	authTimeout := s.server.connManager.GetRemoteLookupTimeout()
@@ -184,7 +187,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 	// Before the lookup cache: a blocked address or IP+username pair is refused whether or
 	// not the answer is cached (the cache only saves the database work), and a cached
 	// success must not be recorded for an attempt the limiter would have refused.
-	if err := s.server.authLimiter.CanAttemptAuthWithProxy(ctx, s.clientConn, s.proxyInfo, authKey); err != nil {
+	if err := server.CanAttemptAuthKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys); err != nil {
 		// Check if this is a rate limit error
 		var rateLimitErr *server.RateLimitError
 		if errors.As(err, &rateLimitErr) {
@@ -214,7 +217,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 	// like one guessing passwords. Valid UTF-8 is compared as sent, without SASLprep.
 	if password == "" || !utf8.ValidString(username) || !utf8.ValidString(password) {
 		s.InfoLog("login refused: empty password, or user name or password not valid UTF-8")
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+		server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 		metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 		return consts.ErrAuthenticationFailed
 	}
@@ -237,7 +240,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 					// by rate limiting, not by extending cache TTL.
 					s.DebugLog("cache hit - negative entry with same password", "username", username, "age", time.Since(cached.CreatedAt))
 					metrics.LookupCacheResults.WithLabelValues("pop3_proxy", "hit_negative").Inc()
-					s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+					server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 					metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 					return consts.ErrAuthenticationFailed
 				} else {
@@ -269,8 +272,13 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 						s.username = cached.ActualEmail
 					}
 
-					// Use resolved username for rate limiting and metrics
-					s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, successKey, true)
+					// The entry was written by a login under this exact submitted name with this
+					// password. From the remote lookup (FromRemoteLookup) it is a lookup answer for
+					// the suffixed name, token included, or a master login (route-only, written
+					// only after the master password checked out); from the database it is the
+					// base address's own login unless it is a master login.
+					server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo,
+						server.AuthSuccessRateLimitKeys(username, masterLogin || cached.FromRemoteLookup), true)
 					metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "success").Inc()
 
 					// Track domain and user activity using resolved email
@@ -324,7 +332,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 						// Cost what a failed login for an unknown address costs, or the instant
 						// answer shows that this address has an account. (#346)
 						db.DummyVerifyPassword(password)
-						s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+						server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 						metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 						return consts.ErrAuthenticationFailed
 					}
@@ -353,9 +361,8 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 				// verification and lookup-cache entry, and under the same submitted name
 				// (the lookup service may route or refuse tokens differently). A distinct
 				// reply, a quicker one (#801), or a refusal of the account's own password
-				// (#949) confirms a guessed master username. Its failure is still recorded
-				// under authKey, the master credential's key; only a success is the
-				// account's (successKey).
+				// (#949) confirms a guessed master username. Its failure is recorded under
+				// authKeys, the suffix's key among them, like any suffixed failure.
 				s.DebugLog("master username without the master password, checked like another suffix", "address", parsedAddr.BaseAddress())
 				usernameForRemoteLookup = username
 			} else {
@@ -462,8 +469,13 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 				}
 
 				s.authenticated = true
-				// Use resolvedEmail for rate limiting (not submitted username with token)
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, successKey, true)
+				// The lookup answered for the name as submitted, a suffix (token) included,
+				// and the password matched the hash it returned (or, route-only, the master
+				// password checked out above): the suffix's credential authorized this
+				// login, so its key is cleared too. Successes under a token thus reset the
+				// token's count, as they reset the mailbox's.
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo,
+					server.AuthSuccessRateLimitKeys(username, true), true)
 				metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "success").Inc()
 
 				// For metrics, use resolvedEmail for accurate tracking
@@ -503,7 +515,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 					})
 				}
 
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 				metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 
 				// Single consolidated log for authentication failure
@@ -542,7 +554,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 					}
 					s.InfoLog("user not found in remotelookup, local lookup disabled - rejecting")
 					metrics.RemoteLookupResult.WithLabelValues("pop3", "user_not_found_rejected").Inc()
-					s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+					server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 					metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 					return consts.ErrAuthenticationFailed
 				}
@@ -557,7 +569,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 	// A username that does not parse names no account: a failed login like any
 	// other, recorded and counted. Every login without a remote lookup gets here.
 	if parseErr != nil {
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+		server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 		metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 		return fmt.Errorf("invalid address format: %w", parseErr)
 	}
@@ -587,7 +599,7 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 				return server.ErrAuthServiceUnavailable
 			}
 
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 			metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 			return fmt.Errorf("account not found: %w", err)
 		}
@@ -635,13 +647,16 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 				s.InfoLog("authentication failed", "reason", reason, "cached", false, "method", "main_db")
 			}
 
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, authKey, false)
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
 			metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
 			return fmt.Errorf("%w: %w", consts.ErrAuthenticationFailed, err)
 		}
 	}
 
-	s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, s.clientConn, s.proxyInfo, successKey, true)
+	// The database checked the base address's own password, the suffix ignored,
+	// unless this is a master login.
+	server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo,
+		server.AuthSuccessRateLimitKeys(username, masterAuthValidated), true)
 
 	// Track successful authentication.
 	metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "success").Inc()

@@ -144,10 +144,10 @@ func TestIMAP_MasterSASLGate_RefusalIsMetered(t *testing.T) {
 		// charging it to the named account lets anyone who can reach the port lock that
 		// account out, and hands each guess a fresh bucket by varying the target.
 		//
-		// Note this is NOT a check for the "master:" namespace. That prefix exists for the
-		// user@domain@MASTERUSER suffix form, whose canonical key would otherwise resolve
-		// to the target. A master SASL username is a bare non-address token, so it is
-		// already a bucket of its own and is used verbatim.
+		// Note this is NOT a check for the "sfx:" namespace. That prefix is the key of
+		// the suffix of user@domain@SUFFIX, counted beside the target's own key. A master
+		// SASL username is a bare non-address token, so it is already a bucket of its
+		// own ("name:" + the username).
 		if rec.key == account.Email {
 			t.Errorf("gate refusal recorded under the impersonation target %q rather than the "+
 				"master credential - that account can be locked out by anyone naming it", rec.key)

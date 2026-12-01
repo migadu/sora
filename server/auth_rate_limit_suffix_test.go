@@ -27,22 +27,79 @@ func suffixTestLimiter(maxAttempts int) *AuthRateLimiter {
 	})
 }
 
+func suffixTestConn(ip string) *testAuthConn {
+	return &testAuthConn{localAddr: "192.0.2.1:143", remoteAddr: ip + ":40000"}
+}
+
 // loginBlocked reports whether a login as username from ip is refused before any
 // credential is checked.
 func loginBlocked(l *AuthRateLimiter, ip, username string) bool {
-	return l.CanAttemptAuth(context.Background(), &StringAddr{Addr: ip}, AuthRateLimitKeyWithMaster(username, suffixTestMaster)) != nil
+	return CanAttemptAuthKeys(context.Background(), l, suffixTestConn(ip), nil, AuthRateLimitKeys(username)) != nil
 }
 
 // loginFailed records a failed login as username from ip.
 func loginFailed(l *AuthRateLimiter, ip, username string) {
-	l.RecordAuthAttempt(context.Background(), &StringAddr{Addr: ip}, AuthRateLimitKeyWithMaster(username, suffixTestMaster), false)
+	RecordAuthAttemptKeys(context.Background(), l, suffixTestConn(ip), nil, AuthRateLimitKeys(username), false)
 }
 
 // loginSucceeded records a successful login as username with password from ip.
 // tokenVerified: a remote lookup answered for the suffixed name and the password
 // matched the hash it returned, so the suffix (a token) was part of the credential.
 func loginSucceeded(l *AuthRateLimiter, ip, username, password string, tokenVerified bool) {
-	l.RecordAuthAttempt(context.Background(), &StringAddr{Addr: ip}, AuthSuccessRateLimitKey(username, password, suffixTestMaster, suffixTestMasterPassword), true)
+	bySuffix := tokenVerified || IsMasterUsernameLogin(username, password, suffixTestMaster, suffixTestMasterPassword)
+	RecordAuthAttemptKeys(context.Background(), l, suffixTestConn(ip), nil, AuthSuccessRateLimitKeys(username, bySuffix), true)
+}
+
+// TestSuffixKeys_MatchingSuffixIsThrottledLikeAnyOther: with a master username
+// configured, whether a suffix equals it must not change how failed logins are
+// grouped. When a matching suffix shared one bucket across targets and any other
+// suffix got a bucket per target, a few failed logins naming different accounts under
+// one guessed suffix were throttled only if the guess was the master username.
+func TestSuffixKeys_MatchingSuffixIsThrottledLikeAnyOther(t *testing.T) {
+	const ip = "203.0.113.20"
+	blockedAfterSpray := func(suffix string) bool {
+		l := suffixTestLimiter(3)
+		defer l.Stop()
+		for i := 0; i < 3; i++ {
+			loginFailed(l, ip, fmt.Sprintf("target%d@example.com@%s", i, suffix))
+		}
+		return loginBlocked(l, ip, "target9@example.com@"+suffix)
+	}
+	matching, other := blockedAfterSpray(string(suffixTestMaster)), blockedAfterSpray("notadmin")
+	if matching != other {
+		t.Fatalf("after failures across different targets, the master username suffix is blocked=%v and another suffix blocked=%v: the throttling confirms the master username", matching, other)
+	}
+	if !matching {
+		t.Fatal("failures across different targets under one suffix are not metered: varying the target gives every guess a fresh Tier 1 bucket")
+	}
+}
+
+// TestSuffixKeys_OneAttemptCountsOnceForTheIP: a suffixed failure is counted under two
+// keys but is one attempt, so the IP-wide count (Tier 2) and the progressive delay see
+// it once.
+func TestSuffixKeys_OneAttemptCountsOnceForTheIP(t *testing.T) {
+	const ip = "203.0.113.21"
+	l := NewAuthRateLimiter("test", "", "", AuthRateLimiterConfig{
+		Enabled:                  true,
+		MaxAttemptsPerIPUsername: 100,
+		IPUsernameBlockDuration:  15 * time.Minute,
+		IPUsernameWindowDuration: 10 * time.Minute,
+		MaxAttemptsPerIP:         4,
+		IPBlockDuration:          15 * time.Minute,
+		IPWindowDuration:         10 * time.Minute,
+		CleanupInterval:          time.Hour,
+	})
+	defer l.Stop()
+	for i := 0; i < 3; i++ {
+		loginFailed(l, ip, fmt.Sprintf("target%d@example.com@x", i))
+	}
+	if l.IsIPBlocked(&StringAddr{Addr: ip}) {
+		t.Fatal("three suffixed failures blocked the IP at a threshold of four: each was counted once per key")
+	}
+	loginFailed(l, ip, "target3@example.com@x")
+	if !l.IsIPBlocked(&StringAddr{Addr: ip}) {
+		t.Fatal("four failures did not block the IP at a threshold of four")
+	}
 }
 
 // TestSuffixKeys_UnparseableNameCannotReachASuffixBucket: a name that does not parse

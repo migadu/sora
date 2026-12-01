@@ -129,28 +129,29 @@ func TestAdmitMasterLogin(t *testing.T) {
 	ctx := context.Background()
 
 	limiter := &recordOnlyLimiter{}
-	if !s.AdmitMasterLogin(ctx, gate, limiter, inside, nil, "master:admin", "master username") {
+	keys := AuthRateLimitKeys("user@example.com@admin")
+	if !s.AdmitMasterLogin(ctx, gate, limiter, inside, nil, keys, "master username") {
 		t.Fatal("a peer inside the gate was refused")
 	}
 	if len(limiter.records) != 0 {
 		t.Fatalf("an admitted login recorded %v; its outcome is the caller's to record", limiter.records)
 	}
 
-	if s.AdmitMasterLogin(ctx, gate, limiter, outside, nil, "master:admin", "master username") {
+	if s.AdmitMasterLogin(ctx, gate, limiter, outside, nil, keys, "master username") {
 		t.Fatal("a peer outside the gate was admitted")
 	}
-	if want := []string{"master:admin:false"}; !reflect.DeepEqual(limiter.records, want) {
-		t.Fatalf("refusal recorded %v, want %v (one failure under the master credential's key)", limiter.records, want)
+	if want := []string{"user@example.com:false", "sfx:admin:false"}; !reflect.DeepEqual(limiter.records, want) {
+		t.Fatalf("refusal recorded %v, want %v (one failure under each key of the submitted name)", limiter.records, want)
 	}
 
 	// No limiter configured: still refused, nothing to record.
-	if s.AdmitMasterLogin(ctx, gate, nil, outside, nil, "master:admin", "master SASL") {
+	if s.AdmitMasterLogin(ctx, gate, nil, outside, nil, keys, "master SASL") {
 		t.Fatal("a peer outside the gate was admitted without a limiter")
 	}
 
 	// A disabled gate admits everyone.
 	open, _ := NewMasterSASLNetworkGate(nil)
-	if !s.AdmitMasterLogin(ctx, open, limiter, outside, nil, "master:admin", "master SASL") {
+	if !s.AdmitMasterLogin(ctx, open, limiter, outside, nil, keys, "master SASL") {
 		t.Fatal("a disabled gate refused a login")
 	}
 }

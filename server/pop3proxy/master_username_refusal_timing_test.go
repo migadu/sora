@@ -75,13 +75,22 @@ func (l *successKeyLimiter) RecordAuthAttemptWithProxy(ctx context.Context, conn
 	}
 }
 
+func (l *successKeyLimiter) RecordAuthAttemptKeysWithProxy(ctx context.Context, conn net.Conn, proxyInfo *server.ProxyProtocolInfo, keys []string, success bool) {
+	l.verdictlessLimiter.RecordAuthAttemptKeysWithProxy(ctx, conn, proxyInfo, keys, success)
+	if success {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.successKeys = append(l.successKeys, keys...)
+	}
+}
+
 // TestPOP3ProxyWrongMasterPasswordLooksLikeAnotherSuffix (#801): a wrong password in the
 // master username form "user@domain.com@MASTERUSER" is refused like a wrong password
 // under any other suffix: after one lookup and one password verification, cached, and
 // answered from the cache when repeated. The proxy used to compare the master password
 // and refuse at once, so the response time confirmed a guessed master username. The
 // account's own password logs in through the master form as through any other suffix,
-// its success recorded under the account's key, not the master credential's (#949).
+// with the same rate-limit accounting as under any other suffix (#949).
 // Verifications are counted, not timed (#782).
 func TestPOP3ProxyWrongMasterPasswordLooksLikeAnotherSuffix(t *testing.T) {
 	origCost := db.BcryptCost
@@ -157,12 +166,19 @@ func TestPOP3ProxyWrongMasterPasswordLooksLikeAnotherSuffix(t *testing.T) {
 			}
 
 			// The account's own password, accepted by the lookup service for a known
-			// address, logs in under the master suffix as under any other (#949).
+			// address, logs in under the master suffix as under any other (#949). The
+			// lookup answered for the suffixed name, so the success clears the suffix's
+			// rate-limit key as well as the account's, the same for every suffix: whether
+			// a success clears it must not depend on whether the suffix is the master
+			// username. (This lookup accepts any suffix; a lookup with tokens refuses one
+			// it does not know, see docs/PROXY.md section 4.)
 			own := refuse("anna@example.com@other", "own-password")
-			if lookup.name == "known_address" && own.successKeys != "anna@example.com,anna@example.com" {
-				t.Fatalf("own password under another suffix: %+v; want two successes recorded under the account's key", own)
+			if lookup.name == "known_address" && own.successKeys != "anna@example.com,sfx:other,anna@example.com,sfx:other" {
+				t.Fatalf("own password under another suffix: %+v; want two successes recorded under the account's key and the suffix's", own)
 			}
-			if got := refuse("anna@example.com@"+testMasterUsername, "own-password"); got != own {
+			got := refuse("anna@example.com@"+testMasterUsername, "own-password")
+			got.successKeys = strings.ReplaceAll(got.successKeys, server.SuffixAuthRateLimitKey(testMasterUsername), server.SuffixAuthRateLimitKey("other"))
+			if got != own {
 				t.Errorf("own password under the master suffix: %+v\nunder another suffix: %+v", got, own)
 			}
 		})

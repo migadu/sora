@@ -424,8 +424,8 @@ a1 LOGIN user@example.com@support a-long-random-secret
   counted.
 - Any other password is not a master login. The name is then handled like a name with any other
   suffix (section 3): the user's own password logs in as the user, and anything else gets the
-  bad-credentials reply. The failure is counted under the master credential's key, like a failure
-  under any other suffix, and the success under the user's (section 10.2).
+  bad-credentials reply. The failure is counted like a failure under any other suffix, under the
+  user's key and the suffix's; the success clears only the user's key (section 10.2).
 
 ### 8.2 Master SASL: `master_sasl_username` and `master_sasl_password`
 
@@ -490,11 +490,14 @@ master_sasl_allowed_networks = ["10.20.0.5", "10.20.0.6"]
   does not parse, a target with no account) is checked the same way before the refusal, so it costs
   the same. The response time therefore cannot confirm a guessed master username or password
   either.
-- Rate limiting counts master attempts under the master credential's own key, never under the
-  account they name (section 10.2). A wrong master password therefore cannot lock out the user it
-  names, and each source IP gets the normal number of guesses at the master password. Every other
-  suffix is counted under that same key, so the rate limiter does not reveal whether a suffix is
-  the master username either.
+- Rate limiting counts a master username attempt under the suffix's key as well as under the
+  account it names (section 10.2), so each source IP gets the normal number of guesses at the
+  master password, however many accounts the guesses name. Every suffix is counted the same way,
+  whether or not it is the master username, so the rate limiter does not reveal the master
+  username either. A wrong password in the master username form is also a guess at the named
+  account's own password (section 8.1), so from that IP it counts against that account exactly as a
+  wrong password for it does, no more. A master SASL attempt is counted under the master SASL
+  username, never under the account it names.
 - On SIGHUP, `master_sasl_username`, `master_sasl_password` and `master_sasl_allowed_networks` are
   reloaded on backends, and `master_sasl_username` and `master_sasl_password` on the IMAP, POP3 and
   ManageSieve proxies. `master_username` and `master_password` need a restart. See
@@ -604,19 +607,38 @@ durations.
 
 - the base address of the login name, lower case, without `+tag` (section 3). `User@Example.com`,
   `user+a@example.com` and `user@example.com` are one key, so varying them does not get more tries;
-- on a server with `master_username` set (say `support`), for every name with a suffix, the key
-  `master:support`: `user@example.com@support`, `user@example.com@anything-else` and
-  `other@example.com@x` are all one key. A master login attempt is thus charged to the master
-  credential and not to `user@example.com`, and the key does not depend on whether the suffix is the
-  master username, so the rate limiter cannot be used to confirm a guessed master username. Varying
-  the suffix or the address does not get more tries. The price: from one IP, every login with a
-  suffix (remote lookup tokens included) shares one Tier 1 count. Only a master login, the master
-  username with the master password, is recorded under `master:support` when it succeeds. A success
-  with the user's own password under any suffix (section 8.1) is the user's login: it is recorded
-  under `user@example.com`, so it cannot clear the failed guesses at the master password. Without
-  `master_username` a suffix is ignored and the key is the base address, as above;
-- for a master SASL login, the master SASL username;
-- for a name that does not parse, the name itself, trimmed and lower-cased.
+- for a name that does not parse, `name:` and the name, trimmed and lower-cased. A master SASL
+  username that is not an address is such a name (`name:proxyuser`).
+
+A name with a suffix (`user@example.com@SUFFIX`, section 3) is counted under **two** keys, and is
+refused if either is blocked:
+
+- the base address, `user@example.com`, because the password may be the account's own (a suffix
+  that is not the master username is ignored outside the remote lookup). Varying the suffix does not
+  get more tries at one account's password;
+- `sfx:` and the suffix, lower-cased, for example `sfx:support`, because the password may be the
+  suffix's credential: the master password (section 8.1) or what a remote lookup accepts under a
+  token ([PROXY.md](PROXY.md#4-remote-lookup)). Varying the account does not get more tries at the
+  master password or at a token.
+
+Both keys come from the name the client sent and nothing else, on every server, with or without
+`master_username`. So whether the suffix is the master username does not change how failures are
+counted, and the rate limiter cannot confirm a guessed master username. One token's failures do not
+count against another token, the master username, or a plain login of another account: tenants
+behind one NAT, each with its own token, do not block each other. The key classes cannot meet: an
+address key never contains `:` (no address can), and a name that does not parse is always under
+`name:`, so a name such as `sfx:support` or `master:support` lands in `name:sfx:support` and
+`name:master:support`, not in the master username's count.
+
+The keys a success clears (see **Success** below) depend on what the success proved. A success
+clears the base address's key. It clears the suffix's key only when the suffix's credential
+authenticated it: a master login (the master username with the master password), or, on a proxy
+with remote lookup, a login the lookup service answered for the suffixed name and whose password
+matched the hash it returned. Successes under a token thus reset the token's count, so a domain
+administrator who meets a few disabled mailboxes between successful logins is not blocked. Any other
+success under a suffix is the account's own login, such as the user's own password in the master
+username form (section 8.1): it clears only `user@example.com`, so an account holder cannot clear the
+failed guesses at the master password.
 
 For a client behind a trusted host that forwards its address (PROXY protocol, XCLIENT or IMAP ID),
 the IP is the forwarded client address. See section 11.
@@ -627,7 +649,8 @@ reaches `max_attempts_per_ip_username`, that name is blocked from that IP for
 affected. This protects shared addresses such as office gateways: one user who mistypes cannot block
 the office. When the block ends, the count starts again from zero.
 
-**Tier 2, IP.** Each failure from the IP, whatever the name, adds one to the IP's count. When it
+**Tier 2, IP.** Each failure from the IP, whatever the name, adds one to the IP's count, once per
+attempt even when the name has two keys. When it
 reaches `max_attempts_per_ip`, the whole IP is blocked for `ip_block_duration`. This catches one
 address trying many names.
 
@@ -637,8 +660,8 @@ so the real time can be up to one interval longer. An IP's Tier 2 count is not r
 ends: if a failure comes in after the block ends but before the count is forgotten, the IP is blocked
 again at once.
 
-**Success.** A successful login clears the failure counts of that IP (Tier 2), of that IP and name
-(Tier 1), and the name's statistics. A user behind a shared address who logs in correctly therefore
+**Success.** A successful login clears the failure counts of that IP (Tier 2), of that IP and each
+key the success clears (Tier 1, see above), and those keys' statistics. A user behind a shared address who logs in correctly therefore
 resets the shared address's count. While an address is blocked, every login from it is refused,
 cached or not, so a success never lifts a block.
 
@@ -766,7 +789,8 @@ sora-admin --config config.toml stats blocked --protocol imap_proxy
 This asks the Admin API at `[admin_cli] addr` (`GET /admin/auth/blocked`, optionally
 `?protocol=...`), so it shows the blocks of that one node. Protocol names are `imap`, `pop3`,
 `managesieve`, `imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `userapi` and `userapi_proxy`. Each
-entry has the IP, the name for a Tier 1 block, `blocked_until`, the failure count, the first and
+entry has the IP, the name key for a Tier 1 block (section 10.2: an address, `name:...` or
+`sfx:...`), `blocked_until`, the failure count, the first and
 last failure and the type (`ip_username` or `ip`). A Tier 2 block that several listeners of one
 protocol share (section 10.8) is listed once. There is no command to lift a block early; a restart
 of the node clears them all. See [ADMIN_API.md](ADMIN_API.md#16-authentication-statistics).
@@ -944,7 +968,7 @@ Per-address detail is in the logs and, for blocks, in `GET /admin/auth/blocked` 
 | [server/managesieve/session.go](../server/managesieve/session.go) | ManageSieve backend logins. |
 | [server/imapproxy/session.go](../server/imapproxy/session.go), [server/pop3proxy/session.go](../server/pop3proxy/session.go), [server/managesieveproxy/session.go](../server/managesieveproxy/session.go) | Proxy logins and the login to the backend. |
 | [server/auth_rate_limiter.go](../server/auth_rate_limiter.go) | The two tiers, exemptions, size caps, blocked-entry listing. |
-| [server/auth_rate_limit_key.go](../server/auth_rate_limit_key.go) | The rate-limit key, including the master keys. |
+| [server/auth_rate_limit_key.go](../server/auth_rate_limit_key.go) | The rate-limit keys of a login name: the base address, `name:` and `sfx:` (section 10.2). |
 | [server/auth_delay_helper.go](../server/auth_delay_helper.go) | Progressive delays and the per-IP limit on waiting logins. |
 | [server/master_sasl_gate.go](../server/master_sasl_gate.go) | `master_sasl_allowed_networks`. |
 | [db/password_hash.go](../db/password_hash.go) | Parsing stored hashes: schemes, encodings, the check of a supplied hash. |

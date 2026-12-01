@@ -27,6 +27,14 @@ func (l *verdictlessLimiter) RecordAuthAttemptWithProxy(_ context.Context, _ net
 	}
 }
 
+// RecordAuthAttemptKeysWithProxy counts a failed attempt once, however many keys it is
+// recorded under (a suffixed name has two, see server.AuthRateLimitKeys).
+func (l *verdictlessLimiter) RecordAuthAttemptKeysWithProxy(_ context.Context, _ net.Conn, _ *server.ProxyProtocolInfo, _ []string, success bool) {
+	if !success {
+		l.failures.Add(1)
+	}
+}
+
 // verdictlessOutcome is what two logins with the same password leave behind.
 type verdictlessOutcome struct {
 	errs     [2]string

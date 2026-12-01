@@ -130,13 +130,11 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 		netConn := s.conn
 		proxyInfo := s.proxyInfo()
 		// The master form "user@domain.com@MASTERUSER" carries the impersonation
-		// target INSIDE the authentication identity, so its canonical key
-		// (AuthRateLimitKey) is the TARGET's address. Key on the master credential
-		// instead: an attempt at the master password must never charge the account
-		// it named — that would let anyone who can reach the port block an arbitrary
-		// account, and hand every guess a fresh bucket by varying the target. The
-		// same key as regular authentication below gives any other suffix.
-		authKey := server.AuthRateLimitKeyWithMaster(authnID, s.server.masterUsername)
+		// target INSIDE the authentication identity. It is counted under the target's
+		// base address and the suffix (AuthRateLimitKeys), like any suffixed name and
+		// like regular authentication below: the suffix's key meters guesses at the
+		// master password across targets, whatever target each one names.
+		authKeys := server.AuthRateLimitKeys(authnID)
 		remoteAddr := &server.StringAddr{Addr: s.RemoteIP}
 		if err := server.ApplyAuthenticationDelay(ctx, s.server.authLimiter, remoteAddr, "managesieve"); err != nil {
 			outcome = ""
@@ -147,7 +145,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			return errAuthFailedClose
 		}
 		if s.server.authLimiter != nil {
-			if err := s.server.authLimiter.CanAttemptAuthWithProxy(ctx, netConn, proxyInfo, authKey); err != nil {
+			if err := server.CanAttemptAuthKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys); err != nil {
 				outcome = ""
 				s.DebugLog("rate limited", "error", err)
 				// Same response as bad credentials so rate-limit state isn't an oracle.
@@ -161,8 +159,8 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			// costs (refuseLikeWrongPassword), or its response time confirms the guessed
 			// password, here to a peer the gate keeps out. No limiter: the helper records
 			// the failure, once.
-			if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master username") {
-				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, nil, password, netConn, proxyInfo, authKey)
+			if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master username") {
+				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, nil, password, netConn, proxyInfo, authKeys)
 				outcome = out
 				return refusalErr
 			}
@@ -186,7 +184,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			address, err := server.NewAddress(targetUserToImpersonate)
 			if err != nil {
 				// A rejected impersonation target is answered exactly like a bad
-				// credential, recorded exactly like one under authKey, and after the
+				// credential, recorded exactly like one under authKeys, and after the
 				// same password-verification work. This site is reachable ONLY with the
 				// correct master password, so a distinguishable reply, a failure the
 				// master credential is not charged for (which diverges from a wrong
@@ -194,7 +192,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 				// tenant-wide password without completing an authentication. The real
 				// reason stays in the log.
 				s.WarnLog("impersonation target rejected (address not in the correct format)", "target_user", targetUserToImpersonate, "error", err)
-				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, nil, password, netConn, proxyInfo, authKey)
+				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, nil, password, netConn, proxyInfo, authKeys)
 				outcome = out
 				return refusalErr
 			}
@@ -212,15 +210,14 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 				// Same reply, accounting and password-verification work as a bad
 				// credential (see above).
 				s.WarnLog("impersonation target rejected (account not found)", "target_user", targetUserToImpersonate, "error", err)
-				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, nil, password, netConn, proxyInfo, authKey)
+				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, nil, password, netConn, proxyInfo, authKeys)
 				outcome = out
 				return refusalErr
 			}
 
-			// The impersonation is complete, so this attempt really did succeed.
-			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, true)
-			}
+			// The impersonation is complete, so this attempt really did succeed: a
+			// master login, which clears the master username's key too.
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, server.AuthSuccessRateLimitKeys(authnID, true), true)
 
 			targetAddress = &address
 			impersonating = true
@@ -230,10 +227,10 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			// authentication below exactly as under any other suffix: a distinct reply, a
 			// quicker one (#801), or a refusal of the account's own password (#949)
 			// confirms the configured master username. Already delayed and checked here
-			// under authKey, the master credential's own bucket, where regular
-			// authentication also records its failure (AuthRateLimitKeyWithMaster), so the
-			// tenant-wide master password cannot be brute-forced and the account it names
-			// is not locked out; only a success is the account's.
+			// under authKeys, the same keys regular authentication records its failure
+			// under, the master username's among them, so the tenant-wide master password
+			// cannot be brute-forced across targets; its success clears only the
+			// account's key.
 			gated = true
 		}
 	}
@@ -259,13 +256,13 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 	if !impersonating && authzID != "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
 		checkMasterCredential(authnID, settings.masterSASLUsername) &&
 		checkMasterCredential(password, settings.masterSASLPassword) &&
-		(!selfLogin || s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, s.conn, s.proxyInfo(), server.AuthRateLimitKey(authnID), "master SASL self-login")) {
+		(!selfLogin || s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, s.conn, s.proxyInfo(), server.AuthRateLimitKeys(authnID), "master SASL self-login")) {
 		netConn := s.conn
 		proxyInfo := s.proxyInfo()
 		// The master SASL username is not an address, so it keeps a stable
 		// rate-limiting key of its own — never the impersonation target's, which
 		// would let failed master credentials lock the victim out.
-		authKey := server.AuthRateLimitKey(authnID)
+		authKeys := server.AuthRateLimitKeys(authnID)
 
 		// Apply progressive authentication delay BEFORE any other checks
 		remoteAddr := &server.StringAddr{Addr: s.RemoteIP}
@@ -278,7 +275,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			return errAuthFailedClose
 		}
 		if s.server.authLimiter != nil {
-			if err := s.server.authLimiter.CanAttemptAuthWithProxy(ctx, netConn, proxyInfo, authKey); err != nil {
+			if err := server.CanAttemptAuthKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys); err != nil {
 				outcome = ""
 				s.DebugLog("rate limited", "error", err)
 				// Same response as bad credentials so rate-limit state isn't an oracle.
@@ -286,8 +283,8 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			}
 		}
 
-		if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master SASL") {
-			err, out := s.refuseLikeWrongPassword(ctx, authnParsed, parseErr, password, netConn, proxyInfo, authKey)
+		if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL") {
+			err, out := s.refuseLikeWrongPassword(ctx, authnParsed, parseErr, password, netConn, proxyInfo, authKeys)
 			outcome = out
 			return err
 		}
@@ -298,7 +295,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 		if err != nil {
 			// Same reply, accounting, and password-verification work as a bad credential (#846).
 			s.WarnLog("impersonation target rejected (address not in the correct format)", "target_user", authzID, "error", err)
-			refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, parseErr, password, netConn, proxyInfo, authKey)
+			refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, parseErr, password, netConn, proxyInfo, authKeys)
 			outcome = out
 			return refusalErr
 		}
@@ -317,7 +314,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			s.WarnLog("impersonation target rejected (account not found)", "target_user", authzID, "error", err)
 			if !selfLogin {
 				// Same reply, accounting, and password-verification work as a bad credential (#846).
-				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, parseErr, password, netConn, proxyInfo, authKey)
+				refusalErr, out := s.refuseLikeWrongPassword(ctx, authnParsed, parseErr, password, netConn, proxyInfo, authKeys)
 				outcome = out
 				return refusalErr
 			}
@@ -360,11 +357,10 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 		// Rate-limit key for this attempt. Canonicalised so the check and the failure
 		// records below use the SAME key: keying on FullAddress() kept the "+detail", so
 		// a different +tag per attempt gave every attempt its own bucket and Tier 1
-		// never engaged. The master username form handed on from above keeps the master
-		// credential's key (AuthRateLimitKeyWithMaster), under which it was checked: its
-		// failures are guesses at the master password and must not charge the account
-		// it names.
-		authKey := server.AuthRateLimitKeyWithMaster(authnID, s.server.masterUsername)
+		// never engaged. A suffixed name, the master username form handed on from above
+		// among them, is counted under its base address and its suffix
+		// (AuthRateLimitKeys), the keys it was checked under above.
+		authKeys := server.AuthRateLimitKeys(authnID)
 
 		// Apply progressive authentication delay BEFORE any other checks - including
 		// before the identity is parsed. An unparseable identity is recorded as a failed
@@ -388,7 +384,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 
 		// Check authentication rate limiting after delay
 		if s.server.authLimiter != nil && !gated {
-			if err := s.server.authLimiter.CanAttemptAuthWithProxy(ctx, netConn, proxyInfo, authKey); err != nil {
+			if err := server.CanAttemptAuthKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys); err != nil {
 				outcome = ""
 				s.DebugLog("rate limited", "error", err)
 				// Same response as a bad-credential failure so the rate-limit
@@ -404,7 +400,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 		if password == "" || !utf8.ValidString(authzID) || !utf8.ValidString(authnID) || !utf8.ValidString(password) {
 			s.InfoLog("authentication refused: empty password, or SASL PLAIN field not valid UTF-8")
 			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 			}
 			return errAuthFailed
 		}
@@ -421,7 +417,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			// master SASL password. It holds for every username, or the reply
 			// would single out the master SASL one.
 			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 			}
 			return errAuthFailed
 		}
@@ -443,7 +439,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 				s.WarnLog("master username authentication failed (invalid master password)")
 			}
 			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 			}
 			return errAuthFailed
 		}
@@ -461,12 +457,10 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			return &managesieveserver.Error{Message: msieve.Quote("Proxy authentication requires master credentials")}
 		}
 
-		// Record successful attempt under the account's key, the master username form
-		// with the account's own password too (#949): under the master credential's key
-		// it would clear the failed guesses at the master password.
-		if s.server.authLimiter != nil {
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, server.AuthRateLimitKey(authnID), true)
-		}
+		// Record successful attempt under the account's key only, the master username
+		// form with the account's own password too (#949): clearing the suffix's key it
+		// would clear the failed guesses at the master password.
+		server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, server.AuthSuccessRateLimitKeys(authnID, false), true)
 
 		targetAddress = &address
 	}
@@ -491,7 +485,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 // which must cost what a wrong one costs (#801).
 // The caller logs why the login is refused; only a check that could not be made is
 // logged here, because it changes the reply.
-func (s *ManageSieveSession) refuseLikeWrongPassword(ctx context.Context, authnParsed server.Address, parseErr error, password string, netConn net.Conn, proxyInfo *server.ProxyProtocolInfo, authKey string) (error, string) {
+func (s *ManageSieveSession) refuseLikeWrongPassword(ctx context.Context, authnParsed server.Address, parseErr error, password string, netConn net.Conn, proxyInfo *server.ProxyProtocolInfo, authKeys []string) (error, string) {
 	if parseErr == nil {
 		if _, method, reason, authErr := s.server.Authenticate(ctx, authnParsed.BaseAddress(), password); authErr != nil {
 			if authUnavailable(authErr) {
@@ -501,7 +495,7 @@ func (s *ManageSieveSession) refuseLikeWrongPassword(ctx context.Context, authnP
 		}
 	}
 	if s.server.authLimiter != nil {
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+		server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 	}
 	return errAuthFailed, "failure"
 }
@@ -518,12 +512,12 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 	// Rate-limit key for this attempt. Canonicalised so the check and every
 	// RecordAuthAttempt* call below use the SAME key: keying on FullAddress()
 	// kept the "+detail", so a different +tag per attempt gave every attempt its
-	// own bucket and Tier 1 never engaged. The master form
-	// "user@domain.com@MASTERUSER" carries the impersonation target INSIDE the
-	// username and canonicalises to it, so it is keyed on the master credential
-	// instead (AuthRateLimitKeyWithMaster) — an attempt at the master password
-	// must never charge the account it named.
-	authKey := server.AuthRateLimitKeyWithMaster(username, s.server.masterUsername)
+	// own bucket and Tier 1 never engaged. A suffixed name such as the master form
+	// "user@domain.com@MASTERUSER" is counted under its base address and its suffix
+	// (AuthRateLimitKeys), whatever the suffix is, so guesses at the master password
+	// are metered across targets and the grouping does not reveal whether the suffix
+	// is the master username.
+	authKeys := server.AuthRateLimitKeys(username)
 
 	// Apply progressive authentication delay BEFORE any other checks - including
 	// before the username is parsed, as in AuthenticatePlain: an unparseable username
@@ -542,7 +536,7 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 
 	// Check authentication rate limiting after delay
 	if s.server.authLimiter != nil {
-		if err := s.server.authLimiter.CanAttemptAuthWithProxy(ctx, netConn, proxyInfo, authKey); err != nil {
+		if err := server.CanAttemptAuthKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys); err != nil {
 			var rateLimitErr *server.RateLimitError
 			if errors.As(err, &rateLimitErr) {
 				s.InfoLog("rate limit exceeded",
@@ -565,7 +559,7 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 	if password == "" {
 		s.InfoLog("login refused: empty password")
 		if s.server.authLimiter != nil {
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 		}
 		metrics.AuthenticationAttempts.WithLabelValues("managesieve", s.server.name, s.server.hostname, "failure").Inc()
 		return errAuthFailed
@@ -577,7 +571,7 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 		// A failed login like any other: recorded, counted and answered exactly
 		// like a wrong password, as in AuthenticatePlain.
 		if s.server.authLimiter != nil {
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 		}
 		metrics.AuthenticationAttempts.WithLabelValues("managesieve", s.server.name, s.server.hostname, "failure").Inc()
 		return errAuthFailed
@@ -589,15 +583,15 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 	// Master username authentication: user@domain.com@MASTER_USERNAME, with the master
 	// password. Any other password in that form is the base address's own login, checked
 	// by regular authentication below exactly as under any other suffix (see
-	// AuthenticatePlain, #801, #949). Its failure is recorded under authKey, the master
-	// credential's key; only a success is the account's.
+	// AuthenticatePlain, #801, #949). Its failure is recorded under authKeys, the
+	// suffix's key among them; its success clears only the account's key.
 	masterForm := len(s.server.masterUsername) > 0 && address.HasSuffix() && checkMasterCredential(address.Suffix(), s.server.masterUsername)
 	if masterForm && len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
 		// Every refusal of the correct master password below costs what a wrong one
 		// costs (refuseLikeWrongPassword, see AuthenticatePlain). No limiter: the helper
 		// records the failure, once.
-		if !s.AdmitMasterLogin(ctx, s.server.settings.Load().masterSASLGate, nil, netConn, proxyInfo, authKey, "master username") {
-			refusalErr, out := s.refuseLikeWrongPassword(ctx, address, nil, password, netConn, proxyInfo, authKey)
+		if !s.AdmitMasterLogin(ctx, s.server.settings.Load().masterSASLGate, nil, netConn, proxyInfo, authKeys, "master username") {
+			refusalErr, out := s.refuseLikeWrongPassword(ctx, address, nil, password, netConn, proxyInfo, authKeys)
 			metrics.AuthenticationAttempts.WithLabelValues("managesieve", s.server.name, s.server.hostname, out).Inc()
 			return refusalErr
 		}
@@ -616,7 +610,7 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 			// Same reply, accounting and password-verification work as a bad
 			// credential, see AuthenticatePlain.
 			s.WarnLog("failed to get account id", "address", address.BaseAddress(), "error", err)
-			refusalErr, out := s.refuseLikeWrongPassword(ctx, address, nil, password, netConn, proxyInfo, authKey)
+			refusalErr, out := s.refuseLikeWrongPassword(ctx, address, nil, password, netConn, proxyInfo, authKeys)
 			metrics.AuthenticationAttempts.WithLabelValues("managesieve", s.server.name, s.server.hostname, out).Inc()
 			return refusalErr
 		}
@@ -651,19 +645,18 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 				s.WarnLog("master username authentication failed (invalid master password)")
 			}
 			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 			}
 			metrics.AuthenticationAttempts.WithLabelValues("managesieve", s.server.name, s.server.hostname, "failure").Inc()
 			return errAuthFailed
 		}
 	}
 
-	// Record successful attempt: a master login under the master credential's key, any
-	// other under the account's, the master form with its own password too (#949): under
-	// the master key it would clear the failed guesses at the master password.
-	if s.server.authLimiter != nil {
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, server.AuthSuccessRateLimitKey(username, password, s.server.masterUsername, s.server.masterPassword), true)
-	}
+	// Record successful attempt. Only a master login clears the suffix's key; the master
+	// form with the account's own password (#949) is the account's login and clears only
+	// its key, or it would clear the failed guesses at the master password.
+	server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo,
+		server.AuthSuccessRateLimitKeys(username, server.IsMasterUsernameLogin(username, password, s.server.masterUsername, s.server.masterPassword)), true)
 
 	return s.completeAuthentication(ctx, address, accountID, method, start)
 }

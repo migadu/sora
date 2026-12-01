@@ -73,16 +73,15 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 			// from the authorization identity: the latter is the account being
 			// impersonated, so keying on it would make a failed master credential land
 			// a block on the victim. A master SASL username is not an address and
-			// keeps a stable key of its own; the master form
-			// "user@domain.com@MASTERUSER" carries the target INSIDE the
-			// authentication identity and canonicalises to it, so it is keyed on the
-			// master credential instead (AuthRateLimitKeyWithMaster). Must match every
-			// RecordAuthAttempt* key used below.
-			authKey := server.AuthRateLimitKeyWithMaster(username, s.server.masterUsername)
+			// keeps a stable key of its own; a suffixed name such as the master form
+			// "user@domain.com@MASTERUSER" is counted under its base address and its
+			// suffix (AuthRateLimitKeys), so guesses at the master password are metered
+			// across targets. Must match every RecordAuthAttempt* key used below.
+			authKeys := server.AuthRateLimitKeys(username)
 
 			// Check authentication rate limiting after delay
 			if s.server.authLimiter != nil {
-				if err := s.server.authLimiter.CanAttemptAuthWithProxy(s.ctx, netConn, proxyInfo, authKey); err != nil {
+				if err := server.CanAttemptAuthKeys(s.ctx, s.server.authLimiter, netConn, proxyInfo, authKeys); err != nil {
 					s.DebugLog("SASL PLAIN rate limited", "error", err)
 					// Same response as a bad-credential failure (matches Login below) so the
 					// rate-limit state isn't an observable oracle. (security-audit M14)
@@ -98,7 +97,7 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 			if !utf8.ValidString(identity) || !utf8.ValidString(username) || !utf8.ValidString(password) {
 				s.InfoLog("authentication refused: SASL PLAIN field not valid UTF-8")
 				if s.server.authLimiter != nil {
-					s.server.authLimiter.RecordAuthAttemptWithProxy(s.ctx, netConn, proxyInfo, authKey, false)
+					server.RecordAuthAttemptKeys(s.ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 				}
 				metrics.AuthenticationAttempts.WithLabelValues("imap", s.server.name, s.server.hostname, "failure").Inc()
 				return authFailedError()
@@ -116,8 +115,8 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 					// Every refusal of the correct master password below costs what a
 					// wrong one costs (refuseLikeWrongPassword, see login.go). No
 					// limiter: the helper records the failure, once.
-					if !s.AdmitMasterLogin(s.ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master username") {
-						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKey)
+					if !s.AdmitMasterLogin(s.ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master username") {
+						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKeys)
 					}
 					// Determine target user to impersonate
 					targetUserToImpersonate := identity
@@ -140,7 +139,7 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 						// guessed tenant-wide password without completing an authentication.
 						// The real reason stays in the log for the operator.
 						s.WarnLog("impersonation target rejected (address not in the correct format)", "target_user", targetUserToImpersonate, "error", err)
-						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKey)
+						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKeys)
 					}
 
 					AccountID, err := s.server.rdb.GetMasterLoginTargetWithRetry(s.ctx, address.BaseAddress())
@@ -174,7 +173,7 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 						// Same reply, accounting and password-verification work as a bad
 						// credential (see above).
 						s.WarnLog("impersonation target rejected (account not found)", "target_user", targetUserToImpersonate, "error", err)
-						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKey)
+						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKeys)
 					}
 
 					// Get primary email address for this account
@@ -189,12 +188,16 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 						return s.loginSetupError("failed to prepare impersonated user session", address.BaseAddress(), "master", dbErr)
 					}
 
+					// A master login, as with LOGIN (login.go): it clears the master
+					// username's key as well as the account's.
+					server.RecordAuthAttemptKeys(s.ctx, s.server.authLimiter, netConn, proxyInfo, server.AuthSuccessRateLimitKeys(username, true), true)
+
 					return s.completeAuthentication(AccountID, address, primaryAddr, "master", authStart, false)
 				}
 
 				// Any other password is the base address's own login, answered by regular
 				// authentication exactly as under any other suffix (see login.go, #801,
-				// #949). Already gated above, under the same authKey.
+				// #949). Already gated above, under the same authKeys.
 				return s.login(s.ctx, username, password, identity, false)
 			}
 
@@ -222,14 +225,14 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 				// Check if the provided authentication identity and password match the server's master SASL credentials
 				if checkMasterCredential(username, settings.masterSASLUsername) &&
 					checkMasterCredential(password, settings.masterSASLPassword) &&
-					(!selfLogin || s.AdmitMasterLogin(s.ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master SASL self-login")) {
+					(!selfLogin || s.AdmitMasterLogin(s.ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL self-login")) {
 
 					// Network gate, anchored to the real socket peer (NetConn().RemoteAddr()),
 					// which PROXY/XCLIENT/ID forwarding cannot rewrite. Pass nil limiter so
 					// failure accounting happens once in refuseLikeWrongPassword after
 					// equalizing password-verification work with regular authentication.
-					if !s.AdmitMasterLogin(s.ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKey, "master SASL") {
-						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKey)
+					if !s.AdmitMasterLogin(s.ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL") {
+						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKeys)
 					}
 
 					// Master SASL credentials match. The user to log in as is the
@@ -244,7 +247,7 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 					if err != nil {
 						// Same reply, accounting, and password-verification work as a bad credential.
 						s.WarnLog("impersonation target rejected (address not in the correct format)", "target_user", targetUserToImpersonate, "error", err)
-						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKey)
+						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKeys)
 					}
 
 					AccountID, err := s.server.rdb.GetMasterLoginTargetWithRetry(s.ctx, address.BaseAddress())
@@ -280,7 +283,7 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 							return s.login(s.ctx, username, password, identity, false)
 						}
 						// Same reply, accounting, and password-verification work as a bad credential.
-						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKey)
+						return s.refuseLikeWrongPassword(s.ctx, username, password, netConn, proxyInfo, authKeys)
 					}
 
 					// Get primary email address for this account
@@ -302,7 +305,7 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 					// but the master SASL one, it falls through to regular
 					// authentication, which verifies these credentials like any other
 					// username's and answers and records their failure under the same
-					// authKey (login.go). A reply or accounting of its own, beside the
+					// authKeys (login.go). A reply or accounting of its own, beside the
 					// authorization refusal any other username got, confirmed the master
 					// SASL username to anyone who could reach the port. Logged for the
 					// operator debugging a proxy with the wrong master SASL password.
@@ -389,7 +392,7 @@ func (p *plainServer) Next(response []byte) ([]byte, bool, error) {
 // form (gate, target), which must cost what a wrong one costs (#801).
 // The caller logs why the login is refused; only a check that could not be made is
 // logged here, because it changes the reply.
-func (s *IMAPSession) refuseLikeWrongPassword(ctx context.Context, username, password string, netConn net.Conn, proxyInfo *server.ProxyProtocolInfo, authKey string) error {
+func (s *IMAPSession) refuseLikeWrongPassword(ctx context.Context, username, password string, netConn net.Conn, proxyInfo *server.ProxyProtocolInfo, authKeys []string) error {
 	if authnAddr, err := server.NewAddress(username); err == nil {
 		if _, method, reason, authErr := s.server.Authenticate(ctx, authnAddr.BaseAddress(), password); authErr != nil {
 			// In the regular login's order (login.go), so the reply is the same.
@@ -414,7 +417,7 @@ func (s *IMAPSession) refuseLikeWrongPassword(ctx context.Context, username, pas
 	}
 	metrics.AuthenticationAttempts.WithLabelValues("imap", s.server.name, s.server.hostname, "failure").Inc()
 	if s.server.authLimiter != nil {
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+		server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 	}
 	return authFailedError()
 }
