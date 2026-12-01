@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/integration_tests/common"
 	"github.com/migadu/sora/pkg/resilient"
@@ -138,4 +140,66 @@ func TestGetOrCreateMailboxByNameCappedWithRetry_Concurrent(t *testing.T) {
 	assert.Equal(t, room, createdN, "exactly the room below the cap is created")
 	assert.Equal(t, workers-room, capped)
 	assert.Equal(t, limit, liveMailboxCount(t, rdb, accountID), "the cap must never be exceeded")
+}
+
+// An account already at the cap is refused without the per-account create lock, so
+// deliveries for new +details do not queue on it, each holding a write connection.
+// Here another transaction holds that lock throughout: the capped calls must still
+// come back at once with ErrMailboxLimitReached, for a flat name and for a nested
+// one whose missing levels do not fit. A create that fits still takes the lock.
+func TestGetOrCreateMailboxByNameCappedWithRetry_RefusesAtCapWithoutLock(t *testing.T) {
+	rdb := common.SetupTestDatabase(t)
+	ctx := context.Background()
+
+	account := common.CreateTestAccount(t, rdb)
+	accountID, err := rdb.GetAccountIDByAddressWithRetry(ctx, account.Email)
+	require.NoError(t, err)
+	live := liveMailboxCount(t, rdb, accountID)
+
+	holder, err := rdb.BeginTxWithRetry(ctx, pgx.TxOptions{})
+	require.NoError(t, err)
+	defer holder.Rollback(context.Background())
+	_, err = holder.Exec(ctx, "SELECT pg_advisory_xact_lock($1::int4, hashint8($2::int8))",
+		consts.SoraMailboxCreateLimitLockClassID, accountID)
+	require.NoError(t, err)
+
+	refusedPromptly := func(name string, limit int) {
+		t.Helper()
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		started := time.Now()
+		_, err := rdb.GetOrCreateMailboxByNameCappedWithRetry(callCtx, accountID, name, limit)
+		assert.ErrorIs(t, err, consts.ErrMailboxLimitReached, "%q with a cap of %d", name, limit)
+		assert.Less(t, time.Since(started), 2*time.Second, "%q must not wait for the create lock", name)
+	}
+	refusedPromptly("at-cap", live)         // at the cap
+	refusedPromptly("over-cap", live-1)     // over it
+	refusedPromptly("nested/child", live+1) // two missing levels, room for one
+
+	// An existing mailbox is found at the cap without the lock too.
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	inbox, err := rdb.GetOrCreateMailboxByNameCappedWithRetry(callCtx, accountID, consts.MailboxInbox, live)
+	require.NoError(t, err)
+	assert.Equal(t, consts.MailboxInbox, inbox.Name)
+
+	// Below the cap the create waits for the lock, and goes ahead once it is free.
+	done := make(chan error, 1)
+	go func() {
+		_, err := rdb.GetOrCreateMailboxByNameCappedWithRetry(ctx, accountID, "fits", live+1)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("a create below the cap returned while the lock was held: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	require.NoError(t, holder.Rollback(ctx))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the create below the cap did not finish after the lock was released")
+	}
+	assert.Equal(t, live+1, liveMailboxCount(t, rdb, accountID))
 }
