@@ -601,7 +601,7 @@ func (s *Server) setupHandler() http.Handler {
 		}
 		if err != nil {
 			if errors.Is(err, errAuthBodyTooLarge) {
-				s.writeError(w, r, "Request body too large", http.StatusRequestEntityTooLarge)
+				s.writeError(w, r, server.UserAPIBodyTooLarge, http.StatusRequestEntityTooLarge)
 				return
 			}
 			if errors.Is(err, errRefreshTokenRefused) {
@@ -712,7 +712,7 @@ func (s *Server) routeNameless(r *http.Request) (backendRoute, error) {
 const writeTimeout = 30 * time.Second
 
 // maxAuthBodyBytes bounds how much of an auth request body the proxy reads to find the
-// user it is for; the backend decodes no more of one either.
+// user it is for; the backend reads no more of one either.
 const maxAuthBodyBytes = server.UserAPIMaxAuthBodyBytes
 
 var errAuthBodyTooLarge = errors.New("auth request body too large")

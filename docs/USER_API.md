@@ -144,7 +144,7 @@ or POP3 login does.
 |---|---|---|
 | 400 | `Invalid request body` | Not JSON. |
 | 400 | `Email and password are required` | A field is missing or empty. |
-| 413 | `Request body exceeds maximum size` | The body is over 64 KiB. |
+| 413 | `Request body too large` | The body is over 64 KiB. |
 | 401 | `Invalid credentials` | Unknown or unparseable address, deleted account, wrong password, or the client is blocked by the rate limiter. These look the same on purpose, `WWW-Authenticate: Bearer realm="user-api"` included (section 3.2). |
 | 429 | `Too many concurrent authentication attempts. Please try again later.` | Too many logins are waiting out a progressive delay at once. |
 | 503 | `Service unavailable` | Database error (including a failure to create the default mailboxes), a stored password hash that cannot be verified, or the request was cancelled while it waited out a delay. Not counted as a failed login. |
@@ -228,7 +228,7 @@ client must log in again.
 |---|---|
 | 400 | `Invalid request body`, `Token is required` |
 | 401 | `Invalid or expired token`, with `WWW-Authenticate: Bearer realm="user-api", error="invalid_token"` |
-| 413 | `Request body exceeds maximum size` (the body is over 64 KiB) |
+| 413 | `Request body too large` (the body is over 64 KiB) |
 | 503 | `Service unavailable` (database error while checking the account) |
 | 500 | `Token generation failed` |
 
@@ -325,9 +325,12 @@ client address is the TCP peer, or the address from a PROXY protocol header when
 no rate limit on requests other than logins.
 
 A JSON request body is read no further than its limit, and a body over it is
-`413 {"error":"Request body exceeds maximum size"}`, whether the client sent a
-`Content-Length` or sent it chunked. The limit is 64 KiB for a login, a refresh, a new mailbox
-and a flag change, and 6 × 65536 + 1024 bytes for a Sieve script (section 9.3).
+`413 {"error":"Request body too large"}`, whether the client sent a
+`Content-Length` or sent it chunked. The limit is on the whole body: data after the JSON
+value counts toward it, and is otherwise ignored. The limit is 64 KiB for a login, a
+refresh, a new mailbox and a flag change, and 6 × 65536 + 1024 bytes for a Sieve script
+(section 9.3). The User API proxy answers a login or refresh body over 64 KiB with the same
+413 (section 12.3).
 
 ---
 
@@ -422,7 +425,7 @@ Response `201 {"message":"Mailbox created successfully","name":"Projects/Acme"}`
 | 400 | `Invalid request body`, `Mailbox name is required`, `mailbox name contains invalid characters` (NUL, CR or LF), `mailbox name too long (max 255 characters)`, `Invalid mailbox name` |
 | 403 | `Mailboxes in the shared namespace cannot be created through the User API` |
 | 409 | `Mailbox already exists` |
-| 413 | `Request body exceeds maximum size` (the body is over 64 KiB) |
+| 413 | `Request body too large` (the body is over 64 KiB) |
 | 500 | `Failed to create mailbox` |
 
 ### 6.3 Delete a mailbox
@@ -582,7 +585,7 @@ change, the answer is `{"message": "Message flags updated successfully", "id": 9
 | 400 | `Invalid message ID`, `Invalid request body`, `At least one of add_flags or remove_flags must be specified`, `Invalid flag: ...` |
 | 403 | `Not permitted to change these flags in this mailbox`: a shared mailbox where the account may change none of the flags asked for. Flags it may not change are otherwise left alone. |
 | 404 | `Message not found` |
-| 413 | `Request body exceeds maximum size` (the body is over 64 KiB) |
+| 413 | `Request body too large` (the body is over 64 KiB) |
 | 422 | `Too many keywords on a message (maximum 50)` |
 | 500 | `Failed to update message flags` |
 
@@ -709,7 +712,7 @@ Response `200`: the stored script, in the shape of 9.2.
 | 400 | `Invalid script name`, `Script name is required`, `Invalid request body`, `Script content is required`, `script name contains invalid characters`, `script name too long (max 128 characters)`, `Script validation failed: ...` (also for a script with a NUL byte or invalid UTF-8) |
 | 409 | `Too many Sieve scripts (maximum 100); delete one first`: a new script on an account that already has 100. |
 | 413 | `Script exceeds maximum size`: the decoded script is over 65536 bytes. |
-| 413 | `Request body exceeds maximum size`: the request body is over 6 × 65536 + 1024 bytes, the most a 65536-byte script can take with every character JSON-escaped. |
+| 413 | `Request body too large`: the request body is over 6 × 65536 + 1024 bytes, the most a 65536-byte script can take with every character JSON-escaped. |
 | 500 | `Failed to save script` |
 
 ### 9.4 Delete a script

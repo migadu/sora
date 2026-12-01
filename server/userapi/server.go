@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -644,14 +645,23 @@ const maxJSONBodyBytes = 64 << 10
 // limit bytes of it, so that no request makes the decoder buffer more than limit. When
 // it cannot, it answers the request and returns false: 413 for a body over the limit (a
 // body too large is not malformed, RFC 9110 section 15.5.14), 400 for anything else.
+//
+// The limit is on the whole body, not on its JSON value: the rest of the body is read
+// (and discarded, no further than the limit) before anything is answered, so a small
+// value followed by enough data to take the body over the limit is 413 too, as is a body
+// over the limit that fails to decode. The User API proxy counts a login or refresh body
+// the same way, so both answer a body alike. Data after the value that keeps the body
+// within the limit is ignored, as json.Decoder always ignored it.
 func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			s.writeError(w, http.StatusRequestEntityTooLarge, "Request body exceeds maximum size")
-			return false
-		}
+	decodeErr := json.NewDecoder(r.Body).Decode(dst)
+	_, drainErr := io.Copy(io.Discard, r.Body)
+	var tooLarge *http.MaxBytesError
+	if errors.As(decodeErr, &tooLarge) || errors.As(drainErr, &tooLarge) {
+		s.writeError(w, http.StatusRequestEntityTooLarge, server.UserAPIBodyTooLarge)
+		return false
+	}
+	if decodeErr != nil {
 		s.writeError(w, http.StatusBadRequest, "Invalid request body")
 		return false
 	}

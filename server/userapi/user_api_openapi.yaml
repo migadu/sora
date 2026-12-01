@@ -1066,8 +1066,9 @@ components:
 
     PayloadTooLarge:
       description: |
-        The request body is over 64 KiB. The server reads no more of it than that,
-        whether it was sent with a Content-Length or chunked.
+        The request body is over 64 KiB, counting any data after its JSON value. The
+        server reads no more of it than that, whether it was sent with a Content-Length
+        or chunked.
       content:
         application/json:
           schema:
@@ -1075,7 +1076,7 @@ components:
             properties:
               error:
                 type: string
-                example: Request body exceeds maximum size
+                example: Request body too large
 
     ServiceUnavailable:
       description: |
