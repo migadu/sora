@@ -21,6 +21,10 @@ var (
 	ErrInvalidFlag            = errors.New("not a valid IMAP flag")
 	ErrAuthenticationFailed   = errors.New("authentication failed")
 
+	// ErrMailboxLimitReached: a capped get-or-create (Sieve fileinto :create at
+	// delivery) did not create the mailbox because the account is at its cap.
+	ErrMailboxLimitReached = errors.New("mailbox limit reached")
+
 	ErrDBNotFound        = errors.New("not found")
 	ErrDBUniqueViolation = errors.New("unique violation")
 	// ErrUIDConflict is a unique violation on (mailbox_id, uid): a caller asked for a UID

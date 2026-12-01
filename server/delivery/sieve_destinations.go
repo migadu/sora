@@ -13,6 +13,10 @@ import (
 	"github.com/migadu/sora/server/sieveengine"
 )
 
+// MaxMailboxesForFileintoCreate caps the mailboxes a Sieve fileinto :create may
+// create at delivery.
+const MaxMailboxesForFileintoCreate = 1000
+
 // ResolvedSieveDestination binds a copy's flags to the physical mailbox resolved
 // for this delivery. Storage uses Target directly, without looking its name up again.
 type ResolvedSieveDestination struct {

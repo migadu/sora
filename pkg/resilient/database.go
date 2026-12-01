@@ -1736,6 +1736,12 @@ func (rd *ResilientDatabase) reportPools(checkExhaustion bool) {
 	}
 }
 
+// GetOrCreateMailboxByNameCappedWithRetry is GetOrCreateMailboxByNameWithRetry for
+// delivery. The cap is not enforced yet.
+func (rd *ResilientDatabase) GetOrCreateMailboxByNameCappedWithRetry(ctx context.Context, AccountID int64, name string, maxMailboxes int) (*db.DBMailbox, error) {
+	return rd.GetOrCreateMailboxByNameWithRetry(ctx, AccountID, name)
+}
+
 // GetOrCreateMailboxByNameWithRetry retrieves a mailbox by name, creating it if it doesn't exist.
 // This is more efficient than separate get and create calls as it aims to do it in a single transaction.
 func (rd *ResilientDatabase) GetOrCreateMailboxByNameWithRetry(ctx context.Context, AccountID int64, name string) (*db.DBMailbox, error) {
