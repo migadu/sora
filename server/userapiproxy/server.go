@@ -712,8 +712,8 @@ func (s *Server) routeNameless(r *http.Request) (backendRoute, error) {
 const writeTimeout = 30 * time.Second
 
 // maxAuthBodyBytes bounds how much of an auth request body the proxy reads to find the
-// user it is for; a login or refresh body is a few hundred bytes.
-const maxAuthBodyBytes = 64 << 10
+// user it is for; the backend decodes no more of one either.
+const maxAuthBodyBytes = server.UserAPIMaxAuthBodyBytes
 
 var errAuthBodyTooLarge = errors.New("auth request body too large")
 

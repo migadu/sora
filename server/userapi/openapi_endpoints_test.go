@@ -86,16 +86,16 @@ func TestOpenAPIDeleteMessageResponse(t *testing.T) {
 }
 
 // The statuses the token handlers answer, but 500 (which no operation in the spec
-// lists): login a bad body (400), bad credentials (401), a full delay queue (429) and
-// an account it cannot check (503); refresh the same but 429. The spec listed neither
+// lists): login a bad body (400), bad credentials (401), a body over the cap (413), a
+// full delay queue (429) and an account it cannot check (503); refresh the same but 429. The spec listed neither
 // 429 nor 503 for login.
 func TestOpenAPITokenEndpointStatuses(t *testing.T) {
 	for _, tc := range []struct {
 		path string
 		want []string
 	}{
-		{"/auth/login", []string{"'200'", "'400'", "'401'", "'429'", "'503'"}},
-		{"/auth/refresh", []string{"'200'", "'400'", "'401'", "'503'"}},
+		{"/auth/login", []string{"'200'", "'400'", "'401'", "'413'", "'429'", "'503'"}},
+		{"/auth/refresh", []string{"'200'", "'400'", "'401'", "'413'", "'503'"}},
 	} {
 		if got := openAPIStatuses(t, tc.path, "post"); !slices.Equal(got, tc.want) {
 			t.Errorf("POST %s lists %v, want %v", tc.path, got, tc.want)

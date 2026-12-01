@@ -144,6 +144,7 @@ or POP3 login does.
 |---|---|---|
 | 400 | `Invalid request body` | Not JSON. |
 | 400 | `Email and password are required` | A field is missing or empty. |
+| 413 | `Request body exceeds maximum size` | The body is over 64 KiB. |
 | 401 | `Invalid credentials` | Unknown or unparseable address, deleted account, wrong password, or the client is blocked by the rate limiter. These look the same on purpose, `WWW-Authenticate: Bearer realm="user-api"` included (section 3.2). |
 | 429 | `Too many concurrent authentication attempts. Please try again later.` | Too many logins are waiting out a progressive delay at once. |
 | 503 | `Service unavailable` | Database error (including a failure to create the default mailboxes), a stored password hash that cannot be verified, or the request was cancelled while it waited out a delay. Not counted as a failed login. |
@@ -227,6 +228,7 @@ client must log in again.
 |---|---|
 | 400 | `Invalid request body`, `Token is required` |
 | 401 | `Invalid or expired token`, with `WWW-Authenticate: Bearer realm="user-api", error="invalid_token"` |
+| 413 | `Request body exceeds maximum size` (the body is over 64 KiB) |
 | 503 | `Service unavailable` (database error while checking the account) |
 | 500 | `Token generation failed` |
 
@@ -308,7 +310,7 @@ header listing the methods it does serve; a path no endpoint has is
 | 405 | Wrong method for the path; `Allow` lists the methods it serves. |
 | 409 | Mailbox already exists, or has child mailboxes; the account already has the most Sieve scripts allowed. |
 | 410 | The message body is gone for good. |
-| 413 | Sieve script over 65536 bytes, or its request body far over that. |
+| 413 | A request body over its limit (section 4, Limits); a Sieve script over 65536 bytes. |
 | 422 | A message would have more than 50 keywords. |
 | 429 | Too many logins waiting on a delay. |
 | 500 | Server error. |
@@ -321,6 +323,11 @@ client address is the TCP peer, or the address from a PROXY protocol header when
 
 **Limits.** Message lists return at most 1000 messages per request, searches 100. There is
 no rate limit on requests other than logins.
+
+A JSON request body is read no further than its limit, and a body over it is
+`413 {"error":"Request body exceeds maximum size"}`, whether the client sent a
+`Content-Length` or sent it chunked. The limit is 64 KiB for a login, a refresh, a new mailbox
+and a flag change, and 6 × 65536 + 1024 bytes for a Sieve script (section 9.3).
 
 ---
 
@@ -415,6 +422,7 @@ Response `201 {"message":"Mailbox created successfully","name":"Projects/Acme"}`
 | 400 | `Invalid request body`, `Mailbox name is required`, `mailbox name contains invalid characters` (NUL, CR or LF), `mailbox name too long (max 255 characters)`, `Invalid mailbox name` |
 | 403 | `Mailboxes in the shared namespace cannot be created through the User API` |
 | 409 | `Mailbox already exists` |
+| 413 | `Request body exceeds maximum size` (the body is over 64 KiB) |
 | 500 | `Failed to create mailbox` |
 
 ### 6.3 Delete a mailbox
@@ -574,6 +582,7 @@ change, the answer is `{"message": "Message flags updated successfully", "id": 9
 | 400 | `Invalid message ID`, `Invalid request body`, `At least one of add_flags or remove_flags must be specified`, `Invalid flag: ...` |
 | 403 | `Not permitted to change these flags in this mailbox`: a shared mailbox where the account may change none of the flags asked for. Flags it may not change are otherwise left alone. |
 | 404 | `Message not found` |
+| 413 | `Request body exceeds maximum size` (the body is over 64 KiB) |
 | 422 | `Too many keywords on a message (maximum 50)` |
 | 500 | `Failed to update message flags` |
 

@@ -6,6 +6,12 @@ import "net/http"
 // the User API proxy answer a refused token alike, so both send this one.
 const UserAPIRealm = "user-api"
 
+// UserAPIMaxAuthBodyBytes caps a User API login or refresh request body. The proxy reads
+// at most this much to find the user a request is for, and the backend decodes at most
+// this much, so the two refuse the same bodies with 413. Either body is a few hundred
+// bytes.
+const UserAPIMaxAuthBodyBytes = 64 << 10
+
 // The RFC 6750 section 3.1 error codes a Bearer challenge carries for a presented token
 // that was refused.
 const (

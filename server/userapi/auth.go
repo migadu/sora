@@ -2,7 +2,6 @@ package userapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -62,8 +61,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	var req LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+	if !s.decodeJSONBody(w, r, server.UserAPIMaxAuthBodyBytes, &req) {
 		return
 	}
 
@@ -224,8 +222,7 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	var req RefreshTokenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+	if !s.decodeJSONBody(w, r, server.UserAPIMaxAuthBodyBytes, &req) {
 		return
 	}
 

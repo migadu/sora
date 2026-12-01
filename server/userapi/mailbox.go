@@ -2,7 +2,6 @@ package userapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -144,8 +143,7 @@ func (s *Server) handleCreateMailbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req CreateMailboxRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+	if !s.decodeJSONBody(w, r, maxJSONBodyBytes, &req) {
 		return
 	}
 

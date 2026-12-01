@@ -2,7 +2,6 @@ package userapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -118,11 +117,6 @@ func (s *Server) handlePutFilter(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	ctx := r.Context()
 
-	// Bound the request body before decoding so a huge PUT cannot exhaust memory.
-	// Allow worst-case JSON string escaping plus the envelope. The actual script
-	// limit is checked against its decoded byte length below.
-	r.Body = http.MaxBytesReader(w, r.Body, maxSieveScriptRequestSize)
-
 	accountID, err := getAccountIDFromContext(ctx)
 	if err != nil {
 		s.writeError(w, http.StatusUnauthorized, "Unauthorized")
@@ -141,15 +135,10 @@ func (s *Server) handlePutFilter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The body cap allows worst-case JSON string escaping plus the envelope; the script
+	// limit is checked against its decoded byte length below.
 	var req SieveScriptRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		// A body over the read cap is too large, not malformed (RFC 9110 section 15.5.14).
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			s.writeError(w, http.StatusRequestEntityTooLarge, "Request body exceeds maximum size")
-			return
-		}
-		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+	if !s.decodeJSONBody(w, r, maxSieveScriptRequestSize, &req) {
 		return
 	}
 

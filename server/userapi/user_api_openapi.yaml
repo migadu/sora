@@ -60,6 +60,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '429':
           description: Too many logins are waiting out a progressive delay at once.
         '503':
@@ -98,6 +100,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '503':
           description: The account could not be checked (database error).
 
@@ -185,6 +189,8 @@ paths:
             mailboxes.
         '409':
           description: Mailbox already exists
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
 
@@ -469,6 +475,8 @@ paths:
             Flags it may not change are otherwise left alone.
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
 
@@ -1055,6 +1063,19 @@ components:
               error:
                 type: string
                 example: Invalid or expired token
+
+    PayloadTooLarge:
+      description: |
+        The request body is over 64 KiB. The server reads no more of it than that,
+        whether it was sent with a Content-Length or chunked.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: Request body exceeds maximum size
 
     ServiceUnavailable:
       description: |

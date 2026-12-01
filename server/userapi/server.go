@@ -636,6 +636,28 @@ func (s *Server) writeError(w http.ResponseWriter, status int, message string) {
 	s.writeJSON(w, status, map[string]string{"error": message})
 }
 
+// maxJSONBodyBytes caps a JSON request body other than a login, a refresh or a Sieve
+// script: a mailbox name or a list of flags, each far smaller.
+const maxJSONBodyBytes = 64 << 10
+
+// decodeJSONBody decodes the first JSON value of r's body into dst, reading at most
+// limit bytes of it, so that no request makes the decoder buffer more than limit. When
+// it cannot, it answers the request and returns false: 413 for a body over the limit (a
+// body too large is not malformed, RFC 9110 section 15.5.14), 400 for anything else.
+func (s *Server) decodeJSONBody(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, "Request body exceeds maximum size")
+			return false
+		}
+		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+		return false
+	}
+	return true
+}
+
 // writeTokenRefused answers 401 for a bearer token the request presented and that was
 // refused: expired, malformed, badly signed, or no longer valid for its account, in the
 // Authorization header or as the token of a refresh. The challenge says
