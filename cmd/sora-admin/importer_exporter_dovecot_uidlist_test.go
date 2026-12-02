@@ -218,8 +218,9 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 		// Import with UID preservation
 		t.Log("Importing testdata/Maildir with --preserve-uids...")
 		importOpts := ImporterOptions{
-			Dovecot:      true,
-			PreserveUIDs: true,
+			Dovecot:       true,
+			PreserveUIDs:  true,
+			PreserveFlags: true,
 		}
 		importer, err := NewImporter(ctx, originalMaildir, testEmailFixture, 4, rdb, s3Storage, importOpts)
 		if err != nil {
