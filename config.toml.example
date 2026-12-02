@@ -1682,6 +1682,10 @@ timeouts.min_bytes_per_minute = 512         # Slowloris guard (bytes/min, 0 = di
 # Write an IPv6 backend with an explicit port as "[2001:db8::10:20]:143";
 # a bare "2001:db8::10:20" is one IP and receives the proxy's remote_port.
 #
+# A backend without a port gets the pool's remote_ports entry for the dialing
+# proxy's protocol (imap, pop3, managesieve, lmtp, user_api), else that proxy's
+# remote_port. A port written on the backend always wins.
+#
 # [[pool]]
 # name = "sora0"
 # backends = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]
@@ -1707,6 +1711,8 @@ timeouts.min_bytes_per_minute = 512         # Slowloris guard (bytes/min, 0 = di
 # [[pool]]
 # name = "dovecot1"
 # backends = ["10.0.2.1"]
+# remote_tls = true                     # implicit TLS on the ports below
+# remote_ports = { imap = 993, pop3 = 995, managesieve = 4190 }  # LMTP keeps the proxy's remote_port
 # remote_use_proxy_protocol = true
 # remote_use_id_command = true
 # remote_use_xclient = true

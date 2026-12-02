@@ -15,7 +15,7 @@ func TestPools_BareIPv6RetainsEveryAddressGroup(t *testing.T) {
 			if err := cfg.ValidatePools(); err != nil {
 				t.Fatal(err)
 			}
-			cm, err := NewConnectionManagerWithPools(PoolSpecsFromConfig(cfg.Pools), port, 0, nil, "ipv6", true)
+			cm, err := NewConnectionManagerWithPools(PoolSpecsFromConfig(cfg.Pools, "imap"), port, 0, nil, "ipv6", true)
 			if err != nil {
 				t.Fatal(err)
 			}

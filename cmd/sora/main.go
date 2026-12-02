@@ -1937,7 +1937,7 @@ func startDynamicIMAPProxyServer(ctx context.Context, deps *serverDependencies, 
 		Name:                                  serverConfig.Name,
 		Addr:                                  serverConfig.Addr,
 		RemoteAddrs:                           serverConfig.RemoteAddrs,
-		Pools:                                 proxy.PoolSpecsFromConfig(deps.config.Pools),
+		Pools:                                 proxy.PoolSpecsFromConfig(deps.config.Pools, config.PoolProtocol(serverConfig.Type)),
 		RemotePort:                            remotePort,
 		MasterUsername:                        serverConfig.MasterUsername,
 		MasterPassword:                        serverConfig.MasterPassword,
@@ -2069,7 +2069,7 @@ func startDynamicPOP3ProxyServer(ctx context.Context, deps *serverDependencies, 
 	server, err := pop3proxy.New(ctx, deps.hostname, serverConfig.Addr, deps.resilientDB, pop3proxy.POP3ProxyServerOptions{
 		Name:                                  serverConfig.Name,
 		RemoteAddrs:                           serverConfig.RemoteAddrs,
-		Pools:                                 proxy.PoolSpecsFromConfig(deps.config.Pools),
+		Pools:                                 proxy.PoolSpecsFromConfig(deps.config.Pools, config.PoolProtocol(serverConfig.Type)),
 		RemotePort:                            remotePort,
 		MasterUsername:                        serverConfig.MasterUsername,
 		MasterPassword:                        serverConfig.MasterPassword,
@@ -2198,7 +2198,7 @@ func startDynamicManageSieveProxyServer(ctx context.Context, deps *serverDepende
 		Name:                     serverConfig.Name,
 		Addr:                     serverConfig.Addr,
 		RemoteAddrs:              serverConfig.RemoteAddrs,
-		Pools:                    proxy.PoolSpecsFromConfig(deps.config.Pools),
+		Pools:                    proxy.PoolSpecsFromConfig(deps.config.Pools, config.PoolProtocol(serverConfig.Type)),
 		RemotePort:               remotePort,
 		InsecureAuth:             serverConfig.InsecureAuth || !serverConfig.TLS, // Ignored when TLS not configured
 		MasterUsername:           serverConfig.MasterUsername,
@@ -2319,7 +2319,7 @@ func startDynamicLMTPProxyServer(ctx context.Context, deps *serverDependencies, 
 		Name:                     serverConfig.Name,
 		Addr:                     serverConfig.Addr,
 		RemoteAddrs:              serverConfig.RemoteAddrs,
-		Pools:                    proxy.PoolSpecsFromConfig(deps.config.Pools),
+		Pools:                    proxy.PoolSpecsFromConfig(deps.config.Pools, config.PoolProtocol(serverConfig.Type)),
 		RemotePort:               remotePort,
 		TLS:                      serverConfig.TLS,
 		TLSUseStartTLS:           serverConfig.TLSUseStartTLS,
@@ -2445,15 +2445,16 @@ func buildAdminAPIServerOptions(deps *serverDependencies, serverConfig config.Se
 			continue
 		}
 		validBackends[protocol] = append(validBackends[protocol], srv.RemoteAddrs...)
-		// Named pools: every member of every pool, with this proxy's port, as the
-		// connection manager keys them.
+		// Named pools: every member of every pool, with this proxy's port (its pool's
+		// remote_ports entry, else the proxy's remote_port), as the connection manager
+		// keys them.
 		if deps.config.HasPools() {
 			port, err := srv.GetRemotePort()
 			if err != nil {
 				port = 0
 			}
 			for _, pool := range deps.config.Pools {
-				for _, backend := range pool.Backends {
+				for _, backend := range pool.BackendsFor(protocol) {
 					validBackends[protocol] = append(validBackends[protocol], proxy.NormalizeBackendAddr(backend, port))
 				}
 			}
@@ -2635,7 +2636,7 @@ func startDynamicUserAPIProxyServer(ctx context.Context, deps *serverDependencie
 		Name:                     serverConfig.Name,
 		Addr:                     serverConfig.Addr,
 		RemoteAddrs:              serverConfig.RemoteAddrs,
-		Pools:                    proxy.PoolSpecsFromConfig(deps.config.Pools),
+		Pools:                    proxy.PoolSpecsFromConfig(deps.config.Pools, config.PoolProtocol(serverConfig.Type)),
 		RemotePort:               remotePort,
 		JWTSecret:                serverConfig.JWTSecret,
 		AllowedOrigins:           serverConfig.AllowedOrigins,

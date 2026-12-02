@@ -33,7 +33,7 @@ func TestPools_DNSCollisionRefusesRoutingAndTLS(t *testing.T) {
 	if err := cfg.ValidatePools(); err != nil {
 		t.Fatal(err)
 	}
-	cm := newPoolsCM(t, PoolSpecsFromConfig(cfg.Pools))
+	cm := newPoolsCM(t, PoolSpecsFromConfig(cfg.Pools, "imap"))
 	if err := cm.ResolveAddresses(); !errors.Is(err, ErrAmbiguousBackendPool) {
 		t.Fatalf("DNS overlap: %v", err)
 	}

@@ -160,6 +160,7 @@ func TestConfigRestartRequiredChanges(t *testing.T) {
 			c.DynamicServers = append(c.DynamicServers, ServerConfig{Type: "pop3", Name: "pop3-1", Addr: ":110"})
 		}, nil},
 		{"[[pool]] members", func(c *Config) { c.Pools[0].Backends = []string{"10.0.0.2:143"} }, []string{"pool"}},
+		{"[[pool]] remote_ports", func(c *Config) { c.Pools[0].RemotePorts = map[string]int{"imap": 993} }, []string{"pool"}},
 		{"relay.smtp_host", func(c *Config) { c.Relay.SMTPHost = "smtp2.example.com:587" }, []string{"relay.smtp_host"}},
 		{"bcrypt_cost", func(c *Config) { c.BcryptCost = &cost }, []string{"bcrypt_cost"}},
 		{"logging.output and logging.format", func(c *Config) {

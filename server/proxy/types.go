@@ -179,14 +179,16 @@ func NewConnectionManagerFromOptions(o ManagerOptions) (*ConnectionManager, erro
 	return cm, nil
 }
 
-// PoolSpecsFromConfig converts the [[pool]] blocks of a config file into pool specs.
-func PoolSpecsFromConfig(pools []config.PoolConfig) []PoolSpec {
+// PoolSpecsFromConfig converts the [[pool]] blocks of a config file into the pool specs of
+// the proxy of protocol (a config.PoolProtocols key). A port-less backend gets its pool's
+// remote_ports entry for protocol here, and is otherwise left for the proxy's remote_port.
+func PoolSpecsFromConfig(pools []config.PoolConfig, protocol string) []PoolSpec {
 	specs := make([]PoolSpec, 0, len(pools))
 	for i := range pools {
 		p := &pools[i]
 		specs = append(specs, PoolSpec{
 			Name:     p.Name,
-			Backends: append([]string(nil), p.Backends...),
+			Backends: p.BackendsFor(protocol),
 			Default:  p.Default,
 			Settings: BackendSettings{
 				TLS:                             p.RemoteTLS,

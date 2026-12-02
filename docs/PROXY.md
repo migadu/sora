@@ -578,7 +578,8 @@ remote_tls_ca_file = "/etc/sora/pool-b-ca.pem"
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | none (required) | Unique, no whitespace. The lookup API uses it in `pool`. |
-| `backends` | list of strings | none (required) | `host`, `host:port`, an IP, or `[IPv6]:port`. A backend without a port gets each proxy's `remote_port`. A bare IPv6 address is one host, not host and port. |
+| `backends` | list of strings | none (required) | `host`, `host:port`, an IP, or `[IPv6]:port`. A backend without a port gets `remote_ports` for the dialing proxy's protocol, else that proxy's `remote_port`. A bare IPv6 address is one host, not host and port. |
+| `remote_ports` | table | none | Port per protocol for the backends written without a port: `{ imap = 993, pop3 = 995, managesieve = 4190, lmtp = 24, user_api = 8443 }`. A protocol left out uses the proxy's `remote_port`. |
 | `default` | bool | `false` | Route users without a pool name here. At most one pool. |
 | `remote_tls` | bool | `false` | TLS to these backends. |
 | `remote_tls_use_starttls` | bool | `false` | Plaintext connect, then the protocol's STARTTLS (IMAP, POP3, ManageSieve, LMTP). The User API proxy always uses TLS from the start. Needs `remote_tls`. |
@@ -595,6 +596,24 @@ configuration for its members. Writing backends without ports is what lets one p
 proxies of a node: the IMAP proxy with `remote_port = 143` dials `10.0.1.21:143`, the LMTP proxy
 with `remote_port = 24` dials `10.0.1.21:24`.
 
+When a pool's backends listen on other ports than the proxies' `remote_port`, for example an older
+server on the implicit-TLS ports next to Sora pools on the plaintext ones, give the pool
+`remote_ports`. It keeps one block for all the proxies, where a port written on the backend would
+hold for every protocol:
+
+```toml
+[[pool]]
+name = "legacy"
+backends = ["192.0.2.30", "192.0.2.31"]
+remote_tls = true
+remote_ports = { imap = 993, pop3 = 995, managesieve = 4190 }
+```
+
+The IMAP proxy dials `192.0.2.30:993`, the POP3 proxy `192.0.2.30:995`. The LMTP proxy, which
+`remote_ports` does not name, dials its own `remote_port`. A port written on a backend always
+wins. The keys are the proxy server types without `_proxy`: `imap`, `pop3`, `managesieve`, `lmtp`,
+`user_api`.
+
 ### 5.2 Validation
 
 Sora checks the pools at startup and refuses to start when:
@@ -606,9 +625,12 @@ Sora checks the pools at startup and refuses to start when:
   canonical form. A backend without a port stands for its host on every port, so it clashes with
   any other entry for that host. Entries with different explicit ports may share a host;
 - `remote_tls_use_starttls` or `remote_tls_ca_file` is set without `remote_tls`;
+- `remote_ports` names another protocol than `imap`, `pop3`, `managesieve`, `lmtp` or `user_api`,
+  or a port outside 1-65535;
 - more than one pool has `default = true`;
 - any proxy server lists `remote_addrs` (pools and `remote_addrs` cannot be mixed in one file);
-- a pool backend has no port and a proxy server has no `remote_port`;
+- a pool backend has no port, its pool's `remote_ports` does not name a proxy server's protocol,
+  and that server has no `remote_port`;
 - there is no default pool and a proxy server has no enabled remote lookup (then every user comes
   without a pool name), or sets `lookup_local_users = true` (local users have no pool name).
 

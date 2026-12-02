@@ -32,7 +32,7 @@ func TestForwardingPolicyLookupPoolAndCachePropagation(t *testing.T) {
 			CacheRoute(e, pin)
 			require.Equal(t, skip, RouteFromCache(e).RemoteSkipForwardingWithProxyProtocol, "cache must copyfalse too, replacing an oldertrue policy")
 			specs := PoolSpecsFromConfig([]config.PoolConfig{{Name: "p", Backends: []string{"127.0.0.1:143"}, Default: true,
-				RemoteUseProxyProtocol: true, RemoteUseIDCommand: true, RemoteSkipForwardingWithProxyProtocol: skip}})
+				RemoteUseProxyProtocol: true, RemoteUseIDCommand: true, RemoteSkipForwardingWithProxyProtocol: skip}}, "imap")
 			require.Equal(t, skip, specs[0].Settings.SkipForwardingWithProxyProtocol)
 			cm := newPoolsCM(t, specs)
 			route := &UserRoutingInfo{PoolName: "p", IsRemoteLookupAccount: true, RemoteSkipForwardingWithProxyProtocol: !skip}

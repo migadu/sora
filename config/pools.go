@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -15,9 +17,10 @@ import (
 // confined to that pool. A one-member pool therefore behaves like an explicit server.
 //
 // Every block repeats the full backend-leg settings for its hosts; nothing is inherited
-// from the [[server]] that dials them. A backend written without a port gets the dialing
-// proxy's remote_port, which is what lets one block serve the IMAP, POP3, ManageSieve,
-// LMTP and User API proxies alike.
+// from the [[server]] that dials them. A backend written without a port gets the pool's
+// remote_ports entry for the dialing proxy's protocol, else that proxy's remote_port,
+// which is what lets one block serve the IMAP, POP3, ManageSieve, LMTP and User API
+// proxies alike.
 type PoolConfig struct {
 	Name     string   `toml:"name"`
 	Backends []string `toml:"backends"`
@@ -39,6 +42,58 @@ type PoolConfig struct {
 	// RemoteTLSCAFile is a PEM file of CA certificates this pool's backends are verified
 	// against (private-CA or self-signed backends), on every proxy; empty = system roots.
 	RemoteTLSCAFile string `toml:"remote_tls_ca_file"`
+
+	// RemotePorts is the port each protocol's proxy dials this pool's port-less backends
+	// at, keyed by PoolProtocols ({ imap = 993, pop3 = 995 }). It is for backends whose
+	// ports differ from the proxies' remote_port, such as an older server on implicit-TLS
+	// ports next to Sora pools on plaintext ones. A protocol it does not name keeps the
+	// proxy's remote_port, and a port written on a backend always wins.
+	RemotePorts map[string]int `toml:"remote_ports"`
+}
+
+// PoolProtocols are the keys of a pool's remote_ports: the protocol of each proxy server
+// type, its type without the "_proxy" suffix (see PoolProtocol).
+var PoolProtocols = []string{"imap", "pop3", "managesieve", "lmtp", "user_api"}
+
+// PoolProtocol is the remote_ports key of a proxy server type ("imap_proxy" -> "imap",
+// "user_api_proxy" -> "user_api"); "" for a server type that is not a proxy.
+func PoolProtocol(serverType string) string {
+	protocol, ok := strings.CutSuffix(serverType, "_proxy")
+	if !ok || !slices.Contains(PoolProtocols, protocol) {
+		return ""
+	}
+	return protocol
+}
+
+// BackendsFor returns the pool's backends as the proxy of protocol (a PoolProtocols key)
+// dials them: a backend written without a port gets remote_ports[protocol] when the pool
+// sets one, and is otherwise returned as written, for the proxy's remote_port to complete.
+func (p *PoolConfig) BackendsFor(protocol string) []string {
+	backends := append([]string(nil), p.Backends...)
+	port := p.RemotePorts[protocol]
+	if port <= 0 {
+		return backends
+	}
+	for i, b := range backends {
+		b = strings.TrimSpace(b)
+		if _, hasPort := poolBackendHost(b); hasPort != "" {
+			continue
+		}
+		// A bare IPv6 literal is one host; JoinHostPort brackets it.
+		host := strings.TrimSuffix(strings.TrimPrefix(b, "["), "]")
+		backends[i] = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	return backends
+}
+
+// hasPortlessBackend reports whether a backend of the pool is written without a port.
+func (p *PoolConfig) hasPortlessBackend() bool {
+	for _, b := range p.Backends {
+		if _, port := poolBackendHost(b); port == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // GetRemoteTLSVerify returns whether backend certificates are verified (default true).
@@ -48,6 +103,9 @@ func (p *PoolConfig) GetRemoteTLSVerify() bool {
 
 // WarnUnusedConfigOptions logs warnings for [[pool]] options that have no effect.
 func (p *PoolConfig) WarnUnusedConfigOptions(logger func(format string, args ...any)) {
+	if len(p.RemotePorts) > 0 && !p.hasPortlessBackend() {
+		logger("WARNING: [[pool]] %q has 'remote_ports' configured, but every backend has a port of its own, so it has no effect", p.Name)
+	}
 	if !p.RemoteSkipForwardingWithProxyProtocol {
 		return
 	}
@@ -93,12 +151,15 @@ func (c *Config) DefaultPool() *PoolConfig {
 //   - no backend is empty or contains whitespace;
 //   - a backend belongs to exactly one pool and appears once, whatever letter case or IP
 //     spelling it is written with. A backend without a port stands for its host on every
-//     proxy's remote_port, so it clashes with any other entry for that host; entries with
-//     explicit, different ports may share a host (one pool per protocol on one machine);
+//     proxy's remote_port (or its pool's remote_ports), so it clashes with any other entry
+//     for that host; entries with explicit, different ports may share a host (one pool
+//     per protocol on one machine);
+//   - remote_ports names only PoolProtocols, with ports from 1 to 65535;
 //   - remote_tls_use_starttls only comes with remote_tls;
 //   - at most one pool is the default;
 //   - a proxy server lists remote_addrs OR the file declares pools, never both;
-//   - a proxy server has a remote_port when a pool backend is written without a port;
+//   - a proxy server has a remote_port when a pool backend is written without a port and
+//     its pool's remote_ports does not name the server's protocol;
 //   - a proxy that routes users without a pool name has a default pool to route them
 //     into: one that falls back to local users (lookup_local_users), and one without a
 //     remote lookup at all, whose every user comes with no pool name.
@@ -111,7 +172,7 @@ func (c *Config) ValidatePools() error {
 	bareHosts := make(map[string]string)   // host -> pool, for backends written without a port
 	portedHosts := make(map[string]string) // host -> first pool listing it with a port
 	ported := make(map[string]string)      // host:port -> pool
-	var portless []string                  // backends written without a port: each proxy's remote_port completes them
+	var portless []portlessBackend         // backends written without a port: remote_ports or each proxy's remote_port completes them
 	defaults := 0
 	for i := range c.Pools {
 		p := &c.Pools[i]
@@ -154,12 +215,20 @@ func (c *Config) ValidatePools() error {
 			}
 			if port == "" {
 				bareHosts[host] = p.Name
-				portless = append(portless, b)
+				portless = append(portless, portlessBackend{pool: p, addr: b})
 			} else {
 				ported[net.JoinHostPort(host, port)] = p.Name
 				if _, seen := portedHosts[host]; !seen {
 					portedHosts[host] = p.Name
 				}
+			}
+		}
+		for _, protocol := range slices.Sorted(maps.Keys(p.RemotePorts)) {
+			if !slices.Contains(PoolProtocols, protocol) {
+				return fmt.Errorf("[[pool]] %q: remote_ports: unknown protocol %q (one of %s)", p.Name, protocol, strings.Join(PoolProtocols, ", "))
+			}
+			if port := p.RemotePorts[protocol]; port < 1 || port > 65535 {
+				return fmt.Errorf("[[pool]] %q: remote_ports.%s = %d is not a port (1-65535)", p.Name, protocol, port)
 			}
 		}
 		if p.RemoteTLSUseStartTLS && !p.RemoteTLS {
@@ -185,9 +254,12 @@ func (c *Config) ValidatePools() error {
 		if len(s.RemoteAddrs) > 0 {
 			return fmt.Errorf("server %q: remote_addrs cannot be combined with [[pool]] blocks; list its backends in a pool instead", s.Name)
 		}
-		if len(portless) > 0 {
-			if port, err := s.GetRemotePort(); err == nil && port == 0 {
-				return fmt.Errorf("server %q: remote_port is required, since pool backend %q has no port", s.Name, portless[0])
+		if port, err := s.GetRemotePort(); err == nil && port == 0 {
+			protocol := PoolProtocol(s.Type)
+			for _, b := range portless {
+				if b.pool.RemotePorts[protocol] == 0 {
+					return fmt.Errorf("server %q: remote_port is required, since pool backend %q has no port and pool %q has no remote_ports.%s", s.Name, b.addr, b.pool.Name, protocol)
+				}
 			}
 		}
 		if defaults == 0 {
@@ -200,6 +272,12 @@ func (c *Config) ValidatePools() error {
 		}
 	}
 	return nil
+}
+
+// portlessBackend is a pool backend written without a port, with the pool it is in.
+type portlessBackend struct {
+	pool *PoolConfig
+	addr string
 }
 
 // poolBackendHost splits a pool backend address for the one-pool-per-backend check: the
