@@ -1,7 +1,6 @@
 package userapi
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -42,8 +41,7 @@ func (s *Server) handleUpdateMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req UpdateMessageRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+	if !s.decodeJSONBody(w, r, maxJSONBodyBytes, &req) {
 		return
 	}
 

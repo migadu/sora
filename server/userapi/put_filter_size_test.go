@@ -18,7 +18,7 @@ func TestPutFilterOversizedScriptIs413(t *testing.T) {
 		message string
 	}{
 		"script over max_script_size":    {maxSieveScriptSize + 1, "Script exceeds maximum size"},
-		"request body over the read cap": {maxSieveScriptRequestSize + 1, "Request body exceeds maximum size"},
+		"request body over the read cap": {maxSieveScriptRequestSize + 1, "Request body too large"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := `{"script":"` + strings.Repeat("a", tc.size) + `"}`
