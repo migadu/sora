@@ -236,7 +236,7 @@ func TestImporter_DovecotUIDPreservation(t *testing.T) {
 	}
 
 	// Calculate the actual preservation rate based on messages that were actually imported
-	// Since we limit to 10 messages but the uidlist has 278 entries, we should only expect
+	// Since we copy only 5 messages but the uidlist has 128 entries, we should only expect
 	// preservation for the files that were actually copied and imported
 	if len(messages) > 0 && preservedCount > 0 {
 		actualPreservationRate := float64(preservedCount) / float64(len(messages))

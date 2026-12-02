@@ -183,8 +183,10 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 		t.Logf("✓ Complete round-trip test passed - Dovecot files recreated correctly")
 	})
 
-	t.Run("RoundTripWithRealTestData", func(t *testing.T) {
-		// Use real testdata/Maildir with 278 messages and actual Dovecot files
+	t.Run("RoundTripWithMaildirFixture", func(t *testing.T) {
+		// Use testdata/Maildir: 128 generated messages with Dovecot files
+		// (dovecot-uidlist with UID gaps, dovecot-keywords, subscriptions; see
+		// testdata/gen-maildir)
 		testdataSource := "../../testdata/Maildir"
 
 		// Verify testdata exists
@@ -204,14 +206,14 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 
 		exportedMaildir := filepath.Join(t.TempDir(), "export")
 
-		// Use a DIFFERENT test email for real testdata to avoid conflicts with synthetic test
-		testEmailReal := fmt.Sprintf("dovecot-realdata-%d@example.com", time.Now().Unix())
-		createCacheTestAccount(t, rdb, testEmailReal, "test-password")
+		// Use a DIFFERENT test email for the fixture to avoid conflicts with the synthetic test above
+		testEmailFixture := fmt.Sprintf("dovecot-fixture-%d@example.com", time.Now().Unix())
+		createCacheTestAccount(t, rdb, testEmailFixture, "test-password")
 
-		t.Logf("Using real testdata from: %s", testdataSource)
+		t.Logf("Using maildir fixture from: %s", testdataSource)
 		t.Logf("Import working directory: %s", originalMaildir)
 		t.Logf("Exporting to: %s", exportedMaildir)
-		t.Logf("Test account: %s", testEmailReal)
+		t.Logf("Test account: %s", testEmailFixture)
 
 		// Import with UID preservation
 		t.Log("Importing testdata/Maildir with --preserve-uids...")
@@ -219,7 +221,7 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 			Dovecot:      true,
 			PreserveUIDs: true,
 		}
-		importer, err := NewImporter(ctx, originalMaildir, testEmailReal, 4, rdb, s3Storage, importOpts)
+		importer, err := NewImporter(ctx, originalMaildir, testEmailFixture, 4, rdb, s3Storage, importOpts)
 		if err != nil {
 			t.Fatalf("Failed to create importer: %v", err)
 		}
@@ -237,7 +239,7 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 			Dovecot:       true,
 			ExportUIDList: true,
 		}
-		exporter, err := NewExporter(ctx, exportedMaildir, testEmailReal, 4, rdb, s3Storage, exportOpts)
+		exporter, err := NewExporter(ctx, exportedMaildir, testEmailFixture, 4, rdb, s3Storage, exportOpts)
 		if err != nil {
 			t.Fatalf("Failed to create exporter: %v", err)
 		}
@@ -277,7 +279,7 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 		t.Log("Comparing dovecot-keywords file...")
 		compareDovecotKeywords(t, originalMaildir, exportedMaildir)
 
-		t.Logf("✓ Real testdata round-trip test passed")
+		t.Logf("✓ Maildir fixture round-trip test passed")
 		t.Logf("  - %d message files in testdata", len(copiedFiles))
 		t.Logf("  - %d unique messages imported (after content deduplication)", importer.importedMessages)
 		t.Logf("  - %d messages exported with UIDs preserved", exporter.exportedMessages)

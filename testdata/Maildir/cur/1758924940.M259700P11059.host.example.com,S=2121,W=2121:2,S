@@ -1,0 +1,52 @@
+Return-Path: <bounce-147@lists.example.org>
+Delivered-To: user@example.com
+Received: from mx.example.net (mx.example.net [192.0.2.25])
+	by host.example.com with LMTP; Fri, 26 Sep 2025 22:15:40 +0000
+From: Notifications <notify@example.net>
+To: Test User <user@example.com>
+Subject: Notification 147: weekly status
+Date: Fri, 26 Sep 2025 22:14:23 +0000
+Message-ID: <gen-147.1758924940.259700@mail.example.net>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_gen_147_259700"
+
+This is a multi-part message in MIME format.
+
+--=_gen_147_259700
+Content-Type: text/plain; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+Hello,
+
+This is paragraph 1 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 2 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 3 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+This is paragraph 4 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.
+
+More at https://www.example.com/messages/147
+
+--=_gen_147_259700
+Content-Type: text/html; charset=us-ascii
+Content-Transfer-Encoding: 7bit
+
+<html><body>
+<p>Hello,</p>
+<p>This is paragraph 1 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 2 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 3 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p>This is paragraph 4 of generated test message 147. It has no meaning
+beyond giving the maildir importer a body of a realistic shape to read.</p>
+<p><a href="https://www.example.com/messages/147">More</a></p>
+</body></html>
+
+--=_gen_147_259700--
