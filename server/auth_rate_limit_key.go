@@ -1,9 +1,6 @@
 package server
 
-import (
-	"crypto/subtle"
-	"strings"
-)
+import "strings"
 
 // Tier 1 of the auth rate limiter is keyed on ip + "|" + key. A login is checked, and
 // its failure recorded, under every key AuthRateLimitKeys returns for the name the
@@ -104,8 +101,7 @@ func AuthSuccessRateLimitKeys(username string, bySuffixCredential bool) []string
 
 // IsMasterUsernameLogin reports whether username and password are a master login: the
 // "user@domain@MASTERUSER" form with the configured master username as its suffix and
-// the master password. Constant-time, like every comparison against a master
-// credential.
+// the master password. Both credential checks compare fixed-size digests.
 func IsMasterUsernameLogin(username, password string, masterUsername, masterPassword []byte) bool {
 	if len(masterUsername) == 0 || len(masterPassword) == 0 {
 		return false
@@ -114,7 +110,7 @@ func IsMasterUsernameLogin(username, password string, masterUsername, masterPass
 	if err != nil || !addr.HasSuffix() {
 		return false
 	}
-	suffixMatches := subtle.ConstantTimeCompare([]byte(addr.Suffix()), masterUsername)
-	passwordMatches := subtle.ConstantTimeCompare([]byte(password), masterPassword)
-	return suffixMatches&passwordMatches == 1
+	suffixMatches := CheckMasterCredential(addr.Suffix(), masterUsername)
+	passwordMatches := CheckMasterCredential(password, masterPassword)
+	return suffixMatches && passwordMatches
 }

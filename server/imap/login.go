@@ -2,7 +2,6 @@ package imap
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"time"
@@ -234,8 +233,8 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 	// configured master username, the precondition for every other master-form attack.
 	// Its failure is recorded under authKeys, the suffix's key among them, so guesses
 	// at the master password stay metered; its success clears only the account's key.
-	masterForm := len(s.server.masterUsername) > 0 && addressParsed.HasSuffix() && checkMasterCredential(addressParsed.Suffix(), s.server.masterUsername)
-	if masterForm && len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
+	masterForm := len(s.server.masterUsername) > 0 && addressParsed.HasSuffix() && server.CheckMasterCredential(addressParsed.Suffix(), s.server.masterUsername)
+	if masterForm && len(s.server.masterPassword) > 0 && server.CheckMasterCredential(password, s.server.masterPassword) {
 		// Every refusal of the correct master password below costs what a wrong one
 		// costs (refuseLikeWrongPassword), or its response time confirms the guessed
 		// password, here to a peer the gate keeps out. No limiter: the helper records
@@ -432,8 +431,4 @@ func (s *IMAPSession) completeAuthentication(accountID int64, address, primaryAd
 	s.triggerCacheWarmup()
 
 	return nil
-}
-
-func checkMasterCredential(provided string, actual []byte) bool {
-	return subtle.ConstantTimeCompare([]byte(provided), actual) == 1
 }

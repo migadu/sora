@@ -1,8 +1,6 @@
 package proxy
 
 import (
-	"crypto/subtle"
-
 	"github.com/migadu/sora/pkg/lookupcache"
 	"github.com/migadu/sora/server"
 )
@@ -66,8 +64,8 @@ func MasterFormOtherCredential(username, password string, cached lookupcache.Pas
 		return false
 	}
 	addr, err := server.NewAddress(username)
-	masterForm := err == nil && addr.HasSuffix() && subtle.ConstantTimeCompare([]byte(addr.Suffix()), masterUsername) == 1
-	masterPresented := subtle.ConstantTimeCompare([]byte(password), masterPassword) == 1
+	masterForm := err == nil && addr.HasSuffix() && server.CheckMasterCredential(addr.Suffix(), masterUsername)
+	masterPresented := server.CheckMasterCredential(password, masterPassword)
 	masterCached := cached.Matches(string(masterPassword))
 	return masterForm && masterPresented != masterCached
 }
