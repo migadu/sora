@@ -23,7 +23,7 @@ func TestImporter_Resilience(t *testing.T) {
 	defer rdb.Close()
 
 	// Create test account
-	testEmail := "resilience@demo.com"
+	testEmail := "resilience@example.com"
 	testPassword := "testpassword123"
 	createSimpleTestAccount(t, rdb, testEmail, testPassword)
 

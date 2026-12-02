@@ -26,7 +26,7 @@ func TestImporter_DovecotUIDPreservation_Simple(t *testing.T) {
 	defer rdb.Close()
 
 	// Create test account
-	testEmail := "user@demo.com"
+	testEmail := "user@example.com"
 	testPassword := "testpassword123"
 	createSimpleTestAccount(t, rdb, testEmail, testPassword)
 

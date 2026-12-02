@@ -23,7 +23,7 @@ func TestRecoverOrphanedSQLiteState_AllUploadedRows(t *testing.T) {
 	rdb := setupSimpleTestDatabase(t)
 	defer rdb.Close()
 
-	testEmail := "orphan-recovery@demo.com"
+	testEmail := "orphan-recovery@example.com"
 	createSimpleTestAccount(t, rdb, testEmail, "testpassword123")
 
 	maildirPath := filepath.Join(t.TempDir(), "testmaildir")

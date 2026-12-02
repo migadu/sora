@@ -27,7 +27,7 @@ func TestImportExportCycle(t *testing.T) {
 	defer rdb.Close()
 
 	// Create test account
-	testEmail := "user@demo.com"
+	testEmail := "user@example.com"
 	testPassword := "testpassword123"
 	createCacheTestAccount(t, rdb, testEmail, testPassword)
 

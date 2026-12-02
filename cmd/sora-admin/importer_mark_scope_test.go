@@ -26,7 +26,7 @@ func TestMarkBatchInSQLiteIsScopedToTheMailbox(t *testing.T) {
 	rdb := setupSimpleTestDatabase(t)
 	defer rdb.Close()
 
-	testEmail := "mark-scope@demo.com"
+	testEmail := "mark-scope@example.com"
 	createSimpleTestAccount(t, rdb, testEmail, "testpassword123")
 
 	maildirPath := filepath.Join(t.TempDir(), "testmaildir")
