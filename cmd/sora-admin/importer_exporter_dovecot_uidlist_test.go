@@ -218,8 +218,9 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 		// Import with UID preservation
 		t.Log("Importing testdata/Maildir with --preserve-uids...")
 		importOpts := ImporterOptions{
-			Dovecot:      true,
-			PreserveUIDs: true,
+			Dovecot:       true,
+			PreserveUIDs:  true,
+			PreserveFlags: true,
 		}
 		importer, err := NewImporter(ctx, originalMaildir, testEmailFixture, 4, rdb, s3Storage, importOpts)
 		if err != nil {
@@ -275,9 +276,10 @@ func TestDovecotUIDListCompleteRoundTrip(t *testing.T) {
 		t.Log("Comparing subscriptions file...")
 		compareSubscriptionsFile(t, originalMaildir, exportedMaildir)
 
-		// Compare dovecot-keywords file
-		t.Log("Comparing dovecot-keywords file...")
-		compareDovecotKeywords(t, originalMaildir, exportedMaildir)
+		// The fixture's INBOX messages use NonJunk. The export only writes keywords
+		// used by messages, so the fixture's unused unknown-0 entry may be absent.
+		requireDovecotKeyword(t, originalMaildir, "NonJunk")
+		requireDovecotKeyword(t, exportedMaildir, "NonJunk")
 
 		t.Logf("✓ Maildir fixture round-trip test passed")
 		t.Logf("  - %d message files in testdata", len(copiedFiles))
@@ -901,72 +903,20 @@ func compareSubscriptionsFile(t *testing.T, originalPath, exportedPath string) {
 	t.Logf("✓ Subscriptions file comparison passed")
 }
 
-// compareDovecotKeywords compares the dovecot-keywords files
-func compareDovecotKeywords(t *testing.T, originalPath, exportedPath string) {
+func requireDovecotKeyword(t *testing.T, maildirPath, keyword string) {
 	t.Helper()
 
-	originalKeywordsPath := filepath.Join(originalPath, "dovecot-keywords")
-	exportedKeywordsPath := filepath.Join(exportedPath, "dovecot-keywords")
-
-	// Read original keywords
-	originalContent, err := os.ReadFile(originalKeywordsPath)
+	keywordsPath := filepath.Join(maildirPath, "dovecot-keywords")
+	keywords, err := parseKeywordsFile(keywordsPath, os.Open)
 	if err != nil {
-		if os.IsNotExist(err) {
-			t.Logf("No original dovecot-keywords file - skipping comparison")
+		t.Fatalf("Failed to read %s: %v", keywordsPath, err)
+	}
+	for _, name := range keywords {
+		if name == keyword {
 			return
 		}
-		t.Fatalf("Failed to read original dovecot-keywords file: %v", err)
 	}
-
-	// Read exported keywords
-	exportedContent, err := os.ReadFile(exportedKeywordsPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			t.Logf("No exported dovecot-keywords file (original had %d bytes)", len(originalContent))
-			return
-		}
-		t.Fatalf("Failed to read exported dovecot-keywords file: %v", err)
-	}
-
-	// Parse both files (format: "0 keyword1\n1 keyword2\n")
-	originalKeywords := parseKeywords(string(originalContent))
-	exportedKeywords := parseKeywords(string(exportedContent))
-
-	t.Logf("Original keywords: %d, Exported keywords: %d", len(originalKeywords), len(exportedKeywords))
-
-	// Check that all original keywords are preserved
-	for idx, keyword := range originalKeywords {
-		found := false
-		for expIdx, expKeyword := range exportedKeywords {
-			if keyword == expKeyword {
-				found = true
-				t.Logf("✓ Keyword %d '%s' preserved (exported as %d)", idx, keyword, expIdx)
-				break
-			}
-		}
-		if !found {
-			t.Errorf("Missing keyword in exported: %d '%s'", idx, keyword)
-		}
-	}
-
-	t.Logf("✓ dovecot-keywords comparison passed")
-}
-
-// parseKeywords extracts keyword names from dovecot-keywords file content
-func parseKeywords(content string) []string {
-	keywords := []string{}
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		// Format: "0 keyword" - extract the keyword part
-		parts := strings.SplitN(line, " ", 2)
-		if len(parts) == 2 {
-			keywords = append(keywords, parts[1])
-		}
-	}
-	return keywords
+	t.Fatalf("Missing keyword %q in %s; found %v", keyword, keywordsPath, keywords)
 }
 
 // parseSubscriptions extracts mailbox names from subscriptions file content
