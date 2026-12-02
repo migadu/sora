@@ -27,7 +27,7 @@ func TestImporter_DuplicateMessageHandling(t *testing.T) {
 	defer rdb.Close()
 
 	// Create test account
-	testEmail := "duplicates@demo.com"
+	testEmail := "duplicates@example.com"
 	testPassword := "testpassword123"
 	createSimpleTestAccount(t, rdb, testEmail, testPassword)
 
@@ -144,7 +144,7 @@ func TestImporter_ReimportExistingMessages(t *testing.T) {
 	defer rdb.Close()
 
 	// Create test account
-	testEmail := "reimport@demo.com"
+	testEmail := "reimport@example.com"
 	testPassword := "testpassword123"
 	createSimpleTestAccount(t, rdb, testEmail, testPassword)
 

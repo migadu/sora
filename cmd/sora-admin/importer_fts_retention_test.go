@@ -36,7 +36,7 @@ func TestImporter_FTSRetentionSkipsOldMessages(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stamp := time.Now().UnixNano()
-			email := fmt.Sprintf("ftsret%d@demo.com", stamp)
+			email := fmt.Sprintf("ftsret%d@example.com", stamp)
 			createSimpleTestAccount(t, rdb, email, "testpassword123")
 
 			maildir := filepath.Join(t.TempDir(), "Maildir")

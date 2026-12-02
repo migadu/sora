@@ -24,7 +24,7 @@ func TestImporter_DovecotKeywordCaseInsensitive(t *testing.T) {
 
 	s3Storage := setupTestS3Storage(t)
 
-	const testEmail = "user@demo.com"
+	const testEmail = "user@example.com"
 	createTestAccount(t, rdb, testEmail, "testpassword123")
 
 	ctx := context.Background()

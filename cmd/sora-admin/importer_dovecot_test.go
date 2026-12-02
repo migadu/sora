@@ -32,7 +32,7 @@ func TestImporter_DovecotUIDPreservation(t *testing.T) {
 	s3Storage := setupTestS3Storage(t)
 
 	// Create test account
-	testEmail := "user@demo.com"
+	testEmail := "user@example.com"
 	testPassword := "testpassword123"
 	createTestAccount(t, rdb, testEmail, testPassword)
 
@@ -320,7 +320,7 @@ func TestImporter_PendingUploads(t *testing.T) {
 	defer rdb.Close()
 
 	// Create test account
-	testEmail := "user@demo.com"
+	testEmail := "user@example.com"
 	testPassword := "testpassword123"
 	createTestAccount(t, rdb, testEmail, testPassword)
 

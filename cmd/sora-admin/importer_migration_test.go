@@ -26,7 +26,7 @@ func TestSQLiteMigration(t *testing.T) {
 	rdb := setupMigrationTestDatabase(t)
 	defer rdb.Close()
 
-	testEmail := "user@demo.com"
+	testEmail := "user@example.com"
 	testPassword := "testpassword123"
 	createMigrationTestAccount(t, rdb, testEmail, testPassword)
 

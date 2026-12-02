@@ -70,7 +70,7 @@ func newMaildirWithPreMigrationCache(t *testing.T) (string, string) {
 func scanAndReadUploadedFlag(t *testing.T, maildirPath, filename string) int {
 	t.Helper()
 
-	importer, err := NewImporter(context.Background(), maildirPath, "migration-default@demo.com", 1, nil, nil, ImporterOptions{Incremental: true})
+	importer, err := NewImporter(context.Background(), maildirPath, "migration-default@example.com", 1, nil, nil, ImporterOptions{Incremental: true})
 	if err != nil {
 		t.Fatalf("Failed to create importer: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestExporterMigrationLeavesNewlyScannedFilesUnimported(t *testing.T) {
 	maildirPath, newFilename := newMaildirWithPreMigrationCache(t)
 
 	// Migrate the legacy cache through the exporter, not the importer.
-	exporter, err := NewExporter(context.Background(), maildirPath, "migration-default@demo.com", 1, nil, nil, ExporterOptions{})
+	exporter, err := NewExporter(context.Background(), maildirPath, "migration-default@example.com", 1, nil, nil, ExporterOptions{})
 	if err != nil {
 		t.Fatalf("Failed to create exporter: %v", err)
 	}
