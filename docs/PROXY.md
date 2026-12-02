@@ -510,6 +510,41 @@ An LMTP lookup for `anna@example.com` carries `route_only=true` and may be answe
 {"address": "anna@example.com", "pool": "pool-a"}
 ```
 
+### 4.8 Tokens and rate limiting
+
+A login name with a suffix, `mailbox@example.com@TOKEN`, is sent to the lookup with the suffix
+(section 4.1), so the API can treat the suffix as a token: for example a per-domain token that lets
+a domain administrator log in to any mailbox of the domain. The only suffix the proxy checks itself
+is its own `master_username` with `master_password`; with any other password that suffix goes to the
+lookup like any other.
+
+The IMAP, POP3 and ManageSieve proxies' auth rate limiter counts a failed login with a suffix
+under two keys ([AUTHENTICATION.md](AUTHENTICATION.md#102-the-two-tiers)): the mailbox
+(`mailbox@example.com`) and the suffix (`sfx:token`, lower-cased). A login is refused if either is
+blocked. So:
+
+- failures under one token across many mailboxes count together, from one IP, and block that token
+  from that IP at `max_attempts_per_ip_username`;
+- failures under one token do not count against another token, the proxy's master username, or a
+  plain login of another mailbox. Tenants behind one NAT with their own tokens do not block each
+  other;
+- a successful login the lookup answered for the suffixed name (a `200` whose `password_hash` the
+  password matched) clears the token's count as well as the mailbox's. A domain administrator who
+  meets a few disabled mailboxes (`403`) or unknown ones (`404`) between successful logins under the
+  same token is therefore not blocked. A success answered from the proxy's lookup cache counts the
+  same, since the entry was written by such an answer.
+
+Every refusal by the lookup (`401`, `403`, and `404` without `lookup_local_users`), and a password
+that does not match the returned hash, is a failure under both keys. When the lookup says "not
+found" and `lookup_local_users = true`, the proxy checks the mailbox's own password in PostgreSQL;
+the suffix is then ignored, and a success clears only the mailbox's count.
+
+Because a success the lookup answered for `mailbox@example.com@TOKEN` resets the count of `TOKEN`,
+**the API must refuse a suffix it does not accept as a token** (`401`, `403` or `404`) rather than
+ignore it and answer for the mailbox. An API that ignores suffixes lets any user with a password
+reset the count of any suffix from their IP by logging in under it, including the proxy's master
+username, whose count limits guesses at the master password.
+
 ---
 
 ## 5. Named backend pools

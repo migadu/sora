@@ -87,22 +87,26 @@ func masterUsernameRateLimit() server.AuthRateLimiterConfig {
 	}
 }
 
-// TestIMAP_MasterUsername_FailuresDoNotLockOutImpersonationTarget proves that a
-// failed MASTER password attempt is charged to the master credential, never to
-// the account it named.
+// TestIMAP_MasterUsername_FailuresCountLikeWrongPasswordsForTheTarget: failures in the
+// master username form naming an account count against that account exactly like wrong
+// passwords for it, from the same IP.
 //
-// "user@domain.com@MASTERUSER" needs no secret to submit: the master password is
-// checked only after the rate-limit key has already been derived from the
-// submitted identity, and that identity canonicalises to the target's address.
-// Recording the failure there hands anyone who can reach the port a lockout
-// primitive against an arbitrary account (Tier 1 is ip+username, so the block
-// lands on every login that account makes from the same observed source IP — a
-// shared egress, a NAT, or a proxy that does not forward the client address).
-func TestIMAP_MasterUsername_FailuresDoNotLockOutImpersonationTarget(t *testing.T) {
+// Since #949 the master username form with any password but the master password is the
+// named account's own login: "user@domain.com@MASTERUSER" with a wrong password is a
+// guess at the master password AND at that account's password. Its failure is counted
+// under the account's key and the suffix's (server.AuthRateLimitKeys), like a failure
+// under any other suffix. Charging the account only for suffixes other than the master
+// username would make the grouping reveal the master username (an account holder fails
+// a few times under a guessed suffix, then logs in plainly: refused only for a non-master
+// suffix). So the named account is charged exactly as a wrong password for it is, which
+// anyone could already do: no more, no less. Guesses at the master password are metered
+// across targets by the suffix's key (the BruteForce/MeteredAcrossTargets test).
+func TestIMAP_MasterUsername_FailuresCountLikeWrongPasswordsForTheTarget(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
 	rdb := common.SetupTestDatabase(t)
-	account := common.CreateTestAccount(t, rdb)
+	named := common.CreateTestAccount(t, rdb)
+	plain := common.CreateTestAccount(t, rdb)
 
 	masterUser := fmt.Sprintf("masteruser-%d", time.Now().UnixNano())
 	const masterPass = "master_secret_pw"
@@ -111,21 +115,20 @@ func TestIMAP_MasterUsername_FailuresDoNotLockOutImpersonationTarget(t *testing.
 		t.Run(verb.name, func(t *testing.T) {
 			address := startIMAPWithMasterUsername(t, rdb, masterUsernameRateLimit(), masterUser, masterPass)
 
-			// Burn the Tier-1 budget with WRONG master passwords, every attempt
-			// naming the victim as the impersonation target.
 			for i := 0; i < 3; i++ {
-				resp := verb.probe(t, address, account.Email+"@"+masterUser, fmt.Sprintf("wrong-master-pw-%d", i))
-				if strings.HasPrefix(resp, "A001 OK") {
+				if resp := verb.probe(t, address, named.Email+"@"+masterUser, fmt.Sprintf("wrong-master-pw-%d", i)); strings.HasPrefix(resp, "A001 OK") {
 					t.Fatalf("attempt %d: a wrong master password must not authenticate, got %q", i+1, resp)
+				}
+				if resp := verb.probe(t, address, plain.Email, fmt.Sprintf("wrong-pw-%d", i)); strings.HasPrefix(resp, "A001 OK") {
+					t.Fatalf("attempt %d: a wrong password must not authenticate, got %q", i+1, resp)
 				}
 			}
 
-			// The victim must still be able to log in with its OWN password.
-			resp := imapRawCommand(t, address, fmt.Sprintf("LOGIN %q %q", account.Email, account.Password))
-			if !strings.HasPrefix(resp, "A001 OK") {
-				t.Fatalf("impersonation target locked out by failed master-password attempts that merely NAMED it: %q", resp)
+			namedResp := imapRawCommand(t, address, fmt.Sprintf("LOGIN %q %q", named.Email, named.Password))
+			plainResp := imapRawCommand(t, address, fmt.Sprintf("LOGIN %q %q", plain.Email, plain.Password))
+			if strings.HasPrefix(namedResp, "A001 OK") != strings.HasPrefix(plainResp, "A001 OK") {
+				t.Fatalf("after three failures, the account named in the master form: %q; the account with three wrong passwords: %q; want the same", namedResp, plainResp)
 			}
-			t.Logf("✓ impersonation target still able to log in: %s", resp)
 		})
 	}
 }

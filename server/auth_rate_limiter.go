@@ -450,6 +450,13 @@ func (a *AuthRateLimiter) CanAttemptAuthWithProxy(ctx context.Context, conn net.
 
 // RecordAuthAttemptWithProxy records an authentication attempt with proper proxy IP detection
 func (a *AuthRateLimiter) RecordAuthAttemptWithProxy(ctx context.Context, conn net.Conn, proxyInfo *ProxyProtocolInfo, username string, success bool) {
+	a.RecordAuthAttemptKeysWithProxy(ctx, conn, proxyInfo, []string{username}, success)
+}
+
+// RecordAuthAttemptKeysWithProxy records ONE authentication attempt counted under
+// several Tier 1 keys (see AuthRateLimitKeys): a failure is counted under each key and
+// once for the IP (Tier 2); a success clears each key and the IP's count.
+func (a *AuthRateLimiter) RecordAuthAttemptKeysWithProxy(ctx context.Context, conn net.Conn, proxyInfo *ProxyProtocolInfo, keys []string, success bool) {
 	if a == nil {
 		return
 	}
@@ -466,8 +473,10 @@ func (a *AuthRateLimiter) RecordAuthAttemptWithProxy(ctx context.Context, conn n
 
 		// Tier 1 & 2: Skip IP-based tracking for exempt networks (no blocking)
 		if !isExempt {
-			a.updateIPUsernameFailure(clientIP, username, now) // Tier 1: Fast IP+username blocking
-			a.updateFailureTracking(clientIP, now)             // Tier 2: Slow IP-only blocking
+			for _, key := range keys {
+				a.updateIPUsernameFailure(clientIP, key, now) // Tier 1: Fast IP+username blocking
+			}
+			a.updateFailureTracking(clientIP, now) // Tier 2: Slow IP-only blocking, once per attempt
 		} else {
 			if proxyIP != "" {
 				logger.Debug("Auth limiter: Skipping IP-based tracking for exempt client (tracking username only)", "protocol", a.protocol, "client", clientIP, "proxy", proxyIP)
@@ -478,14 +487,62 @@ func (a *AuthRateLimiter) RecordAuthAttemptWithProxy(ctx context.Context, conn n
 
 		// Username statistics: ALWAYS track (even from exempt networks)
 		// This is critical for detecting attacks through webmail/exempt hosts
-		a.updateUsernameFailure(username, now) // Statistics only
+		for _, key := range keys {
+			a.updateUsernameFailure(key, now) // Statistics only
+		}
 	} else {
 		// Successful authentication: clear all tracking
 		if !isExempt {
-			a.clearIPUsernameFailure(clientIP, username) // Clear Tier 1
-			a.clearFailureTracking(clientIP)             // Clear Tier 2
+			for _, key := range keys {
+				a.clearIPUsernameFailure(clientIP, key) // Clear Tier 1
+			}
+			a.clearFailureTracking(clientIP) // Clear Tier 2
 		}
-		a.clearUsernameFailure(username) // Clear statistics (always, even for exempt networks)
+		for _, key := range keys {
+			a.clearUsernameFailure(key) // Clear statistics (always, even for exempt networks)
+		}
+	}
+}
+
+// multiKeyAuthLimiter is the AuthLimiter that counts one attempt under several keys.
+type multiKeyAuthLimiter interface {
+	RecordAuthAttemptKeysWithProxy(ctx context.Context, conn net.Conn, proxyInfo *ProxyProtocolInfo, keys []string, success bool)
+}
+
+// CanAttemptAuthKeys checks a login counted under several Tier 1 keys (see
+// AuthRateLimitKeys): it is refused if any of them, or the IP, is blocked. A nil
+// limiter allows everything.
+func CanAttemptAuthKeys(ctx context.Context, limiter AuthLimiter, conn net.Conn, proxyInfo *ProxyProtocolInfo, keys []string) error {
+	if limiter == nil {
+		return nil
+	}
+	for _, key := range keys {
+		if err := limiter.CanAttemptAuthWithProxy(ctx, conn, proxyInfo, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RecordAuthAttemptKeys records one attempt under keys: a failure under every key of
+// the submitted name (AuthRateLimitKeys), a success under the keys it clears
+// (AuthSuccessRateLimitKeys). The IP-wide count (Tier 2) sees one attempt however many
+// keys there are. A limiter that only knows single keys is told about each key. A nil
+// limiter records nothing.
+func RecordAuthAttemptKeys(ctx context.Context, limiter AuthLimiter, conn net.Conn, proxyInfo *ProxyProtocolInfo, keys []string, success bool) {
+	if limiter == nil {
+		return
+	}
+	if len(keys) == 1 {
+		limiter.RecordAuthAttemptWithProxy(ctx, conn, proxyInfo, keys[0], success)
+		return
+	}
+	if m, ok := limiter.(multiKeyAuthLimiter); ok {
+		m.RecordAuthAttemptKeysWithProxy(ctx, conn, proxyInfo, keys, success)
+		return
+	}
+	for _, key := range keys {
+		limiter.RecordAuthAttemptWithProxy(ctx, conn, proxyInfo, key, success)
 	}
 }
 

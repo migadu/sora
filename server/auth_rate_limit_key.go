@@ -5,19 +5,34 @@ import (
 	"strings"
 )
 
-// masterKeyNamespace prefixes the master credentials' rate-limiting keys. ":" is
-// not a legal local-part character, so a namespaced key can never be produced by
-// AuthRateLimitKey for a parseable address, and an unparseable identity that
-// happens to collide only merges an attacker's own attempts into the master
-// bucket — it can never clear it, since clearing needs a successful login under
-// that identity and the identity does not parse.
-const masterKeyNamespace = "master:"
+// Tier 1 of the auth rate limiter is keyed on ip + "|" + key. A login is checked, and
+// its failure recorded, under every key AuthRateLimitKeys returns for the name the
+// client submitted. The keys live in disjoint namespaces:
+//
+//   - a parseable address: its base address, lower case, without +detail or suffix
+//     ("user@example.com"). It never contains ':', which neither a dot-string local
+//     part (atext, server/address.go) nor a domain name admits;
+//   - a name that does not parse: unparseableKeyNamespace + the name, trimmed and
+//     lower-cased ("name:proxyuser");
+//   - the suffix of "user@domain@SUFFIX": suffixKeyNamespace + the suffix, lower-cased
+//     ("sfx:admin").
+//
+// So no submitted name can produce another class's key: an unparseable name cannot
+// land in a suffix bucket by spelling one ("sfx:admin" is keyed "name:sfx:admin"), and
+// no address can either. Every key is derived from what the client submitted and
+// nothing else. A key that also depended on the configuration, such as one bucket for
+// the configured master username, made the grouping of failures differ between a
+// suffix (or an unparseable name) that matched the configuration and one that did not,
+// which confirmed a guessed master username to anyone who could count refusals.
+const (
+	unparseableKeyNamespace = "name:"
+	suffixKeyNamespace      = "sfx:"
+)
 
 // AuthRateLimitKey canonicalises a client-supplied authentication identity into
-// the username key used for authentication rate limiting (Tier 1 is keyed on
-// ip + "|" + username).
+// the key of the account it names (see the namespaces above).
 //
-// The SAME key must be used at the CanAttemptAuth* check site and at every
+// The SAME keys must be used at the CanAttemptAuth* check site and at every
 // RecordAuthAttempt* site of a protocol. Checking under the raw client string
 // while recording under the parsed address makes Tier 1 both bypassable (vary
 // the case or append a different +detail on each attempt and no key ever
@@ -27,64 +42,79 @@ const masterKeyNamespace = "master:"
 // Identities that are not addresses — a master SASL username such as
 // "proxyuser" — keep a stable key of their own rather than an empty one, which
 // would merge every unparseable identity into a single shared bucket.
+//
+// A login with a suffix is counted under more than this key; see AuthRateLimitKeys.
 func AuthRateLimitKey(username string) string {
 	if addr, err := NewAddress(username); err == nil {
 		return addr.BaseAddress()
 	}
-	return strings.ToLower(strings.TrimSpace(username))
+	return unparseableKeyNamespace + strings.ToLower(strings.TrimSpace(username))
 }
 
-// MasterAuthRateLimitKey returns the key for an attempt that verifies a MASTER
-// credential rather than an account's own password.
-//
-// It must never be derived from the impersonation target. The master forms name
-// the account to act as, so keying on it charges an arbitrary account for an
-// attempt that only mentioned it — a lockout primitive for anyone who can reach
-// the port — and lets the caller vary the target to get a fresh Tier 1 bucket per
-// guess, which stops the tenant-wide master password from being metered at all.
-// The credential keeps ONE bucket of its own, which is what makes its
-// brute-force accounting meaningful.
-//
-// masterID is the credential's own identifier: the master SASL username, or the
-// suffix of a "user@domain.com@MASTERUSER" submission.
-func MasterAuthRateLimitKey(masterID string) string {
-	return masterKeyNamespace + strings.ToLower(strings.TrimSpace(masterID))
+// SuffixAuthRateLimitKey is the key of the suffix of "user@domain@SUFFIX": the master
+// username, or a remote lookup token. Lower-cased, so varying the case of a suffix gives
+// no fresh bucket.
+func SuffixAuthRateLimitKey(suffix string) string {
+	return suffixKeyNamespace + strings.ToLower(suffix)
 }
 
-// AuthRateLimitKeyWithMaster is AuthRateLimitKey for the protocols that also
-// accept the "user@domain.com@MASTERUSER" master form. That form canonicalises
-// to the TARGET's address (see AuthRateLimitKey), which is precisely the key it
-// must not use, so a submission whose suffix is the configured master username
-// is keyed on the master credential instead.
+// AuthRateLimitKeys returns the keys a login as username is checked against (refused
+// if any of them is blocked) and its failure recorded under.
 //
-// Deciding the key here — before the rate-limit check, from the raw submitted
-// identity — is what keeps the check site and every RecordAuthAttempt* site of a
-// protocol on the SAME key: recording a master attempt in one bucket while
-// checking another would leave the master password unmetered.
-func AuthRateLimitKeyWithMaster(username string, masterUsername []byte) string {
-	if len(masterUsername) > 0 {
-		// Constant-time, like every other comparison against a master
-		// credential: the suffix is client-supplied.
-		if addr, err := NewAddress(username); err == nil && addr.HasSuffix() &&
-			subtle.ConstantTimeCompare([]byte(addr.Suffix()), masterUsername) == 1 {
-			return MasterAuthRateLimitKey(addr.Suffix())
+// A name without a suffix has one key, AuthRateLimitKey. "user@domain@SUFFIX" has two:
+//
+//   - the base address's, because the password may be the account's own (a suffix that
+//     is not the master username is ignored by the backends and by a proxy without
+//     remote lookup). Varying the suffix must not give guesses at one account's password
+//     a fresh bucket;
+//   - the suffix's, because the password may be the suffix's credential: the master
+//     password, or what a remote lookup accepts under a token. Varying the account must
+//     not give guesses at that credential a fresh bucket.
+//
+// Both keys depend only on the submitted name, never on the configuration, so whether
+// the suffix is the master username does not change how failures are grouped.
+// Failures under one token do not count against another token, the master username or
+// a plain login of another account.
+func AuthRateLimitKeys(username string) []string {
+	if addr, err := NewAddress(username); err == nil {
+		if addr.HasSuffix() {
+			return []string{addr.BaseAddress(), SuffixAuthRateLimitKey(addr.Suffix())}
 		}
+		return []string{addr.BaseAddress()}
 	}
-	return AuthRateLimitKey(username)
+	return []string{AuthRateLimitKey(username)}
 }
 
-// AuthSuccessRateLimitKey is the key a SUCCESSFUL login is recorded under, for the
-// protocols that accept the "user@domain.com@MASTERUSER" master form. Only the master
-// password makes that form a master login, a success of the master credential,
-// recorded under AuthRateLimitKeyWithMaster's key like its failures. With any other
-// password the form is the base address's own login, as under any other suffix
-// (#949), and its success belongs to that address (AuthRateLimitKey): recorded under
-// the master credential's key, it would let any account holder clear that key's
-// failed guesses at the master password. Any other username gets AuthRateLimitKey
-// either way.
-func AuthSuccessRateLimitKey(username, password string, masterUsername, masterPassword []byte) string {
-	if len(masterPassword) > 0 && subtle.ConstantTimeCompare([]byte(password), masterPassword) == 1 {
-		return AuthRateLimitKeyWithMaster(username, masterUsername)
+// AuthSuccessRateLimitKeys returns the keys a SUCCESSFUL login as username clears.
+// A success clears the base address's key. It clears the suffix's key only when the
+// suffix's credential is what authenticated it (bySuffixCredential): a master login
+// (IsMasterUsernameLogin), or a remote lookup that answered for the suffixed name and
+// whose password hash the password matched. Any other success under a suffix is the
+// account's own login, and clearing the suffix's key with it would let any account
+// holder reset the count of failed guesses at that suffix's credential: the account's
+// own password in the master username form (#949) would clear the guesses at the
+// master password.
+func AuthSuccessRateLimitKeys(username string, bySuffixCredential bool) []string {
+	keys := AuthRateLimitKeys(username)
+	if !bySuffixCredential {
+		return keys[:1]
 	}
-	return AuthRateLimitKey(username)
+	return keys
+}
+
+// IsMasterUsernameLogin reports whether username and password are a master login: the
+// "user@domain@MASTERUSER" form with the configured master username as its suffix and
+// the master password. Constant-time, like every comparison against a master
+// credential.
+func IsMasterUsernameLogin(username, password string, masterUsername, masterPassword []byte) bool {
+	if len(masterUsername) == 0 || len(masterPassword) == 0 {
+		return false
+	}
+	addr, err := NewAddress(username)
+	if err != nil || !addr.HasSuffix() {
+		return false
+	}
+	suffixMatches := subtle.ConstantTimeCompare([]byte(addr.Suffix()), masterUsername)
+	passwordMatches := subtle.ConstantTimeCompare([]byte(password), masterPassword)
+	return suffixMatches&passwordMatches == 1
 }

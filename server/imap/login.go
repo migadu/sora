@@ -123,15 +123,16 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 		}
 	}
 
-	// Rate-limit key for this attempt. Canonicalised from the submitted address so
+	// Rate-limit keys for this attempt. Canonicalised from the submitted address so
 	// that the check below and every RecordAuthAttempt* call in this function use
-	// the SAME key. Checking the raw string while recording the parsed address let
+	// the SAME keys. Checking the raw string while recording the parsed address let
 	// an attacker vary the case or the +detail to sidestep Tier 1 entirely, while
-	// the resulting block landed on the victim's canonical address. The master form
-	// "user@domain.com@MASTERUSER" canonicalises to the TARGET's address, so it is
-	// keyed on the master credential instead (AuthRateLimitKeyWithMaster) — an
-	// attempt at the master password must never charge the account it named.
-	authKey := server.AuthRateLimitKeyWithMaster(address, s.server.masterUsername)
+	// the resulting block landed on the victim's canonical address. A suffixed name
+	// "user@domain.com@SUFFIX" is counted under the base address AND the suffix
+	// (AuthRateLimitKeys), whatever the suffix is: guesses at the master password
+	// stay metered across targets, and the grouping does not reveal whether the
+	// suffix is the master username.
+	authKeys := server.AuthRateLimitKeys(address)
 
 	if applyGate {
 		// Apply progressive authentication delay BEFORE any other checks
@@ -156,7 +157,7 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 
 		// Check authentication rate limiting after delay using proxy-aware method
 		if s.server.authLimiter != nil {
-			if err := s.server.authLimiter.CanAttemptAuthWithProxy(ctx, netConn, proxyInfo, authKey); err != nil {
+			if err := server.CanAttemptAuthKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys); err != nil {
 				// Check if this is a rate limit error
 				var rateLimitErr *server.RateLimitError
 				if errors.As(err, &rateLimitErr) {
@@ -193,7 +194,7 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 		s.InfoLog("login refused: empty password")
 		metrics.AuthenticationAttempts.WithLabelValues("imap", s.server.name, s.server.hostname, "failure").Inc()
 		if s.server.authLimiter != nil {
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 		}
 		return authFailedError()
 	}
@@ -213,7 +214,7 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 		// every username, or the reply would single out the master SASL one.
 		metrics.AuthenticationAttempts.WithLabelValues("imap", s.server.name, s.server.hostname, "failure").Inc()
 		if s.server.authLimiter != nil {
-			s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+			server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 		}
 		return authFailedError()
 	}
@@ -231,16 +232,16 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 	// depend on whether the suffix is the master username: a distinct reply, a quicker
 	// one (#801), or a refusal of the account's own password (#949) confirms the
 	// configured master username, the precondition for every other master-form attack.
-	// Its failure is still recorded under authKey, the master credential's key, so
-	// guesses at the master password stay metered; only a success is the account's.
+	// Its failure is recorded under authKeys, the suffix's key among them, so guesses
+	// at the master password stay metered; its success clears only the account's key.
 	masterForm := len(s.server.masterUsername) > 0 && addressParsed.HasSuffix() && checkMasterCredential(addressParsed.Suffix(), s.server.masterUsername)
 	if masterForm && len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
 		// Every refusal of the correct master password below costs what a wrong one
 		// costs (refuseLikeWrongPassword), or its response time confirms the guessed
 		// password, here to a peer the gate keeps out. No limiter: the helper records
 		// the failure, once.
-		if !s.AdmitMasterLogin(ctx, s.server.settings.Load().masterSASLGate, nil, netConn, proxyInfo, authKey, "master username") {
-			return s.refuseLikeWrongPassword(ctx, address, password, netConn, proxyInfo, authKey)
+		if !s.AdmitMasterLogin(ctx, s.server.settings.Load().masterSASLGate, nil, netConn, proxyInfo, authKeys, "master username") {
+			return s.refuseLikeWrongPassword(ctx, address, password, netConn, proxyInfo, authKeys)
 		}
 		// Use base address (without suffix) to get account
 		AccountID, err = s.server.rdb.GetMasterLoginTargetWithRetry(ctx, addressParsed.BaseAddress())
@@ -278,7 +279,7 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 			// for, or a quicker one confirms a guessed tenant-wide password without
 			// completing an authentication.
 			s.WarnLog("impersonation target rejected (account not found)", "target_user", addressParsed.BaseAddress(), "error", err)
-			return s.refuseLikeWrongPassword(ctx, address, password, netConn, proxyInfo, authKey)
+			return s.refuseLikeWrongPassword(ctx, address, password, netConn, proxyInfo, authKeys)
 		}
 		method = "master"
 	} else {
@@ -329,7 +330,7 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 			// Record failed authentication
 			metrics.AuthenticationAttempts.WithLabelValues("imap", s.server.name, s.server.hostname, "failure").Inc()
 			if s.server.authLimiter != nil {
-				s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, authKey, false)
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo, authKeys, false)
 			}
 
 			return authFailedError()
@@ -367,13 +368,12 @@ func (s *IMAPSession) login(ctx context.Context, address, password, authzid stri
 		return s.loginSetupError("failed to get primary email", addressParsed.BaseAddress(), method, err)
 	}
 
-	// Record successful authentication: a master login under the master credential's
-	// key, any other under the account's, the master form with its own password too
-	// (#949): under the master key it would clear the failed guesses at the master
+	// Record successful authentication. Only a master login clears the suffix's key;
+	// the master form with the account's own password (#949) is the account's login
+	// and clears only its key, or it would clear the failed guesses at the master
 	// password.
-	if s.server.authLimiter != nil {
-		s.server.authLimiter.RecordAuthAttemptWithProxy(ctx, netConn, proxyInfo, server.AuthSuccessRateLimitKey(address, password, s.server.masterUsername, s.server.masterPassword), true)
-	}
+	server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, netConn, proxyInfo,
+		server.AuthSuccessRateLimitKeys(address, server.IsMasterUsernameLogin(address, password, s.server.masterUsername, s.server.masterPassword)), true)
 
 	return s.completeAuthentication(AccountID, addressParsed, primaryAddr, method, authStart, true)
 }

@@ -92,21 +92,19 @@ func (g *MasterSASLNetworkGate) Allowed(realPeer net.Addr) bool {
 // "master username").
 //
 // It reports whether the login may proceed. A refusal is logged and recorded under
-// authKey exactly like a wrong master password, and the caller must answer it exactly
+// authKeys exactly like a wrong master password, and the caller must answer it exactly
 // like one too: this point is reachable only with the CORRECT password, so a refusal
 // that is worded or charged differently (an uncharged failure diverges from a wrong
 // password at the block threshold) confirms a guessed password to a peer that is not
 // even allowed to use it.
 //
 // The gate reads conn's real socket peer, never a forwarded client address.
-func (s *Session) AdmitMasterLogin(ctx context.Context, gate *MasterSASLNetworkGate, limiter AuthLimiter, conn net.Conn, proxyInfo *ProxyProtocolInfo, authKey, form string) bool {
+func (s *Session) AdmitMasterLogin(ctx context.Context, gate *MasterSASLNetworkGate, limiter AuthLimiter, conn net.Conn, proxyInfo *ProxyProtocolInfo, authKeys []string, form string) bool {
 	if gate.Allowed(conn.RemoteAddr()) {
 		return true
 	}
 	s.WarnLog(form+" credentials valid but source not in master_sasl_allowed_networks; rejecting", "peer", GetAddrString(conn.RemoteAddr()))
-	if limiter != nil {
-		limiter.RecordAuthAttemptWithProxy(ctx, conn, proxyInfo, authKey, false)
-	}
+	RecordAuthAttemptKeys(ctx, limiter, conn, proxyInfo, authKeys, false)
 	return false
 }
 

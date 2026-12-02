@@ -88,31 +88,51 @@ func msProxyAuthPlain(t *testing.T, addr, username, password string) (bool, stri
 	return strings.HasPrefix(resp, "OK"), resp
 }
 
-// TestManageSieveProxy_MasterFailuresDoNotLockOutTheNamedAccount is the ManageSieve proxy
-// half of the master-credential keying contract. See the IMAP proxy test for the full
-// rationale: the proxy accepts "user@domain.com@MASTERUSER" and validates the master
-// password itself, so keying that attempt on the canonicalised TARGET charges an arbitrary
-// account for an attempt that only named it.
-func TestManageSieveProxy_MasterFailuresDoNotLockOutTheNamedAccount(t *testing.T) {
+// TestManageSieveProxy_MasterFailuresCountLikeWrongPasswordsForTheNamedAccount: failures in the
+// master username form naming an account count against that account exactly like wrong
+// passwords for it, from the same IP. The proxy validates the master password itself;
+// any other password in that form is the account's own login (#949).
+//
+// Since #949 the master username form with any password but the master password is the
+// named account's own login: "user@domain.com@MASTERUSER" with a wrong password is a
+// guess at the master password AND at that account's password. Its failure is counted
+// under the account's key and the suffix's (server.AuthRateLimitKeys), like a failure
+// under any other suffix. Charging the account only for suffixes other than the master
+// username would make the grouping reveal the master username (an account holder fails
+// a few times under a guessed suffix, then logs in plainly: refused only for a non-master
+// suffix). So the named account is charged exactly as a wrong password for it is, which
+// anyone could already do: no more, no less. Guesses at the master password are metered
+// across targets by the suffix's key (the BruteForce/MeteredAcrossTargets test).
+func TestManageSieveProxy_MasterFailuresCountLikeWrongPasswordsForTheNamedAccount(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
 	backendServer, account := common.SetupManageSieveServerWithMaster(t)
 	defer backendServer.Close()
+	plain := common.CreateTestAccount(t, backendServer.ResilientDB)
 
 	proxyAddress := common.GetRandomAddress(t)
 	proxy := setupManageSieveProxyWithMasterRateLimit(t, backendServer, proxyAddress, []string{backendServer.Address})
 	defer proxy.Close()
 
+	login := func(username, password string) error {
+		if ok, resp := msProxyAuthPlain(t, proxyAddress, username, password); !ok {
+			return fmt.Errorf("%s", resp)
+		}
+		return nil
+	}
+
 	for i := 0; i < 3; i++ {
-		if ok, resp := msProxyAuthPlain(t, proxyAddress, account.Email+"@"+proxyMasterUsername, fmt.Sprintf("wrong-master-pw-%d", i)); ok {
-			t.Fatalf("attempt %d: a wrong master password must not authenticate: %q", i+1, resp)
+		if err := login(account.Email+"@"+proxyMasterUsername, fmt.Sprintf("wrong-master-pw-%d", i)); err == nil {
+			t.Fatalf("attempt %d: a wrong master password must not authenticate", i+1)
+		}
+		if err := login(plain.Email, fmt.Sprintf("wrong-pw-%d", i)); err == nil {
+			t.Fatalf("attempt %d: a wrong password must not authenticate", i+1)
 		}
 	}
 
-	if ok, resp := msProxyAuthPlain(t, proxyAddress, account.Email, account.Password); !ok {
-		t.Errorf("the account was locked out of the proxy by master-password failures that merely NAMED it "+
-			"(%q) - the master form's rate-limit key canonicalises to the impersonation target, so anyone "+
-			"who can reach the port can lock out any account", resp)
+	named, wrong := login(account.Email, account.Password), login(plain.Email, plain.Password)
+	if (named == nil) != (wrong == nil) {
+		t.Errorf("after three failures, the account named in the master form: %v; the account with three wrong passwords: %v; want the same", named, wrong)
 	}
 }
 

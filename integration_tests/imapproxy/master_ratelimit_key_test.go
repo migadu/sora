@@ -72,58 +72,54 @@ func masterRateLimitConfig() server.AuthRateLimiterConfig {
 	}
 }
 
-// TestIMAPProxy_MasterFailuresDoNotLockOutTheNamedAccount is the proxy half of the
-// master-credential keying contract.
+// TestIMAPProxy_MasterFailuresCountLikeWrongPasswordsForTheNamedAccount: failures in the
+// master username form naming an account count against that account exactly like wrong
+// passwords for it, from the same IP. The proxy validates the master password itself;
+// any other password in that form is the account's own login (#949).
 //
-// The proxy accepts the same "user@domain.com@MASTERUSER" master form as the backends and
-// validates the master password locally (imapproxy/session.go). Its rate-limit key is
-// derived with server.AuthRateLimitKey, which canonicalises that form to the TARGET's
-// address - so a failed master-password attempt was charged to whichever account the
-// attacker chose to name. Reaching that record site needs only the master USERNAME, which
-// the proxy's own error behaviour discloses; no password is required.
-//
-// Two consequences, both asserted below:
-//   - anyone who can reach the port can lock an arbitrary account out of the proxy;
-//   - varying the target hands every master-password guess a fresh Tier-1 bucket, so the
-//     proxy's tenant-wide master password is never metered from a single IP.
-func TestIMAPProxy_MasterFailuresDoNotLockOutTheNamedAccount(t *testing.T) {
+// Since #949 the master username form with any password but the master password is the
+// named account's own login: "user@domain.com@MASTERUSER" with a wrong password is a
+// guess at the master password AND at that account's password. Its failure is counted
+// under the account's key and the suffix's (server.AuthRateLimitKeys), like a failure
+// under any other suffix. Charging the account only for suffixes other than the master
+// username would make the grouping reveal the master username (an account holder fails
+// a few times under a guessed suffix, then logs in plainly: refused only for a non-master
+// suffix). So the named account is charged exactly as a wrong password for it is, which
+// anyone could already do: no more, no less. Guesses at the master password are metered
+// across targets by the suffix's key (the BruteForce/MeteredAcrossTargets test).
+func TestIMAPProxy_MasterFailuresCountLikeWrongPasswordsForTheNamedAccount(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
 	backendServer, account := common.SetupIMAPServerWithMaster(t)
 	defer backendServer.Close()
+	plain := common.CreateTestAccount(t, backendServer.ResilientDB)
 
 	proxyAddress := common.GetRandomAddress(t)
 	proxy := setupIMAPProxyWithMasterAuthAndRateLimit(t, backendServer, proxyAddress,
 		[]string{backendServer.Address}, masterRateLimitConfig())
 	defer proxy.Close()
 
-	masterLogin := func(target, password string) error {
+	login := func(username, password string) error {
 		c, err := imapclient.DialInsecure(proxyAddress, nil)
 		if err != nil {
 			t.Fatalf("dial: %v", err)
 		}
 		defer c.Close()
-		return c.Login(target+"@"+proxyMasterUsername, password).Wait()
+		return c.Login(username, password).Wait()
 	}
 
-	// Three wrong master passwords, all naming the same victim.
 	for i := 0; i < 3; i++ {
-		if err := masterLogin(account.Email, fmt.Sprintf("wrong-master-pw-%d", i)); err == nil {
+		if err := login(account.Email+"@"+proxyMasterUsername, fmt.Sprintf("wrong-master-pw-%d", i)); err == nil {
 			t.Fatalf("attempt %d: a wrong master password must not authenticate", i+1)
+		}
+		if err := login(plain.Email, fmt.Sprintf("wrong-pw-%d", i)); err == nil {
+			t.Fatalf("attempt %d: a wrong password must not authenticate", i+1)
 		}
 	}
 
-	// The named account must be unaffected: those failures belong to the master
-	// credential, not to the address the attacker chose to type.
-	c, err := imapclient.DialInsecure(proxyAddress, nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer c.Logout()
-	if err := c.Login(account.Email, account.Password).Wait(); err != nil {
-		t.Errorf("the account was locked out of the proxy by master-password failures that merely NAMED it "+
-			"(%v) - the master form's rate-limit key canonicalises to the impersonation target, so anyone "+
-			"who can reach the port can lock out any account", err)
+	named, wrong := login(account.Email, account.Password), login(plain.Email, plain.Password)
+	if (named == nil) != (wrong == nil) {
+		t.Errorf("after three failures, the account named in the master form: %v; the account with three wrong passwords: %v; want the same", named, wrong)
 	}
 }
 
@@ -165,5 +161,50 @@ func TestIMAPProxy_MasterBruteForceIsMeteredAcrossTargets(t *testing.T) {
 		t.Error("the proxy's master password is still usable after 3 failed guesses spread across " +
 			"different targets - each guess got its own Tier-1 bucket, so the tenant-wide credential " +
 			"is not rate limited at all")
+	}
+}
+
+// TestIMAPProxy_SuffixThrottlingDoesNotRevealMasterUsername: whether a suffix is the
+// master username must not change how failed logins are throttled. When only the master
+// username suffix shared one bucket across targets, a few failures naming different
+// accounts under a guessed suffix, followed by a login that would otherwise succeed,
+// were refused only if the guess was the master username.
+func TestIMAPProxy_SuffixThrottlingDoesNotRevealMasterUsername(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+
+	backendServer, account := common.SetupIMAPServerWithMaster(t)
+	defer backendServer.Close()
+
+	// The account's own password under the suffix after failures naming other accounts
+	// under the same suffix. A fresh proxy per suffix, so each starts from no failures.
+	ownLoginAfterSpray := func(suffix string) error {
+		proxyAddress := common.GetRandomAddress(t)
+		proxy := setupIMAPProxyWithMasterAuthAndRateLimit(t, backendServer, proxyAddress,
+			[]string{backendServer.Address}, masterRateLimitConfig())
+		defer proxy.Close()
+
+		login := func(username, password string) error {
+			c, err := imapclient.DialInsecure(proxyAddress, nil)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer c.Close()
+			return c.Login(username, password).Wait()
+		}
+		for i := 0; i < 3; i++ {
+			if err := login(fmt.Sprintf("ghost%d@example.com@%s", i, suffix), fmt.Sprintf("wrong-pw-%d", i)); err == nil {
+				t.Fatalf("suffix %q, attempt %d: a wrong password must not authenticate", suffix, i+1)
+			}
+		}
+		return login(account.Email+"@"+suffix, account.Password)
+	}
+
+	master := ownLoginAfterSpray(proxyMasterUsername)
+	other := ownLoginAfterSpray("not-the-master-username")
+	if (master == nil) != (other == nil) {
+		t.Fatalf("after failures across different accounts, the account's own login under the master username suffix: %v, under another suffix: %v; the throttling confirms the master username", master, other)
+	}
+	if master == nil {
+		t.Fatal("failures across different accounts under one suffix are not metered: varying the account gives every guess a fresh Tier-1 bucket")
 	}
 }

@@ -1,6 +1,10 @@
 package server
 
-import "testing"
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
 
 // TestAuthRateLimitKey pins the contract every protocol relies on: the same key for
 // every submitted form of one account, and a stable, NON-EMPTY key for identities
@@ -20,10 +24,10 @@ func TestAuthRateLimitKey(t *testing.T) {
 		{"master username suffix", "user@example.com@admin", "user@example.com"},
 		{"suffix and detail", "user+tag@example.com@TOKEN", "user@example.com"},
 		{"surrounding space", "  user@example.com  ", "user@example.com"},
-		// Not addresses: they keep a bucket of their own.
-		{"master sasl username", "proxyuser", "proxyuser"},
-		{"master sasl username cased", "ProxyUser", "proxyuser"},
-		{"other non-address", "not an address", "not an address"},
+		// Not addresses: they keep a bucket of their own, in their own namespace.
+		{"master sasl username", "proxyuser", "name:proxyuser"},
+		{"master sasl username cased", "ProxyUser", "name:proxyuser"},
+		{"other non-address", "not an address", "name:not an address"},
 	}
 
 	for _, tt := range tests {
@@ -35,91 +39,121 @@ func TestAuthRateLimitKey(t *testing.T) {
 	}
 }
 
-// TestAuthRateLimitKeyWithMaster pins the property the plain key cannot provide:
-// "user@domain.com@MASTERUSER" verifies the MASTER password, not the account's, so
-// it must never be keyed on the account it names. Keying on the target charges an
-// arbitrary account for an attempt that only mentioned it, and hands the caller a
-// fresh bucket per target so the tenant-wide master password is never metered.
-func TestAuthRateLimitKeyWithMaster(t *testing.T) {
-	master := []byte("admin")
-
+// TestAuthRateLimitKeys: a suffixed name is counted under its base address and its
+// suffix, whatever the suffix is; any other name under its one key.
+func TestAuthRateLimitKeys(t *testing.T) {
 	tests := []struct {
-		name     string
 		username string
-		want     string
+		want     []string
 	}{
-		// The master form: keyed on the credential, NOT on "user@example.com".
-		{"master form", "user@example.com@admin", "master:admin"},
-		{"master form other target", "someone.else@example.com@admin", "master:admin"},
-		{"master form with detail", "user+tag@example.com@admin", "master:admin"},
-		// Suffix that is not the configured master username (a remotelookup token)
-		// is not a local master attempt and keeps the ordinary key.
-		{"non-master suffix", "user@example.com@TOKEN", "user@example.com"},
-		// Everything else is unchanged.
-		{"plain address", "user@example.com", "user@example.com"},
-		{"master sasl username", "proxyuser", "proxyuser"},
+		{"user@example.com", []string{"user@example.com"}},
+		{"User+tag@Example.com", []string{"user@example.com"}},
+		{"user@example.com@admin", []string{"user@example.com", "sfx:admin"}},
+		{"someone.else@example.com@admin", []string{"someone.else@example.com", "sfx:admin"}},
+		{"user+tag@example.com@ADMIN", []string{"user@example.com", "sfx:admin"}},
+		{"user@example.com@TOKEN", []string{"user@example.com", "sfx:token"}},
+		{"user@example.com@a@b", []string{"user@example.com", "sfx:a@b"}},
+		{"proxyuser", []string{"name:proxyuser"}},
+		{"master:admin", []string{"name:master:admin"}},
+		{"sfx:admin", []string{"name:sfx:admin"}},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := AuthRateLimitKeyWithMaster(tt.username, master); got != tt.want {
-				t.Errorf("AuthRateLimitKeyWithMaster(%q) = %q, want %q", tt.username, got, tt.want)
-			}
-		})
-	}
-
-	// Two different targets under the same master credential must share ONE bucket.
-	if a, b := AuthRateLimitKeyWithMaster("a@example.com@admin", master), AuthRateLimitKeyWithMaster("b@example.com@admin", master); a != b {
-		t.Fatalf("varying the impersonation target produced different keys (%q vs %q): every guess at the master password would get a fresh Tier 1 bucket", a, b)
-	}
-
-	// With no master username configured nothing is treated as a master attempt.
-	if got := AuthRateLimitKeyWithMaster("user@example.com@admin", nil); got != "user@example.com" {
-		t.Errorf("AuthRateLimitKeyWithMaster with no master configured = %q, want %q", got, "user@example.com")
+		if got := AuthRateLimitKeys(tt.username); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("AuthRateLimitKeys(%q) = %q, want %q", tt.username, got, tt.want)
+		}
 	}
 }
 
-// TestAuthSuccessRateLimitKey: a success in the master form is the master credential's
-// only with the master password. With the account's own password it is the account's
-// login (#949), and recording it under the master key would clear that key's failures.
-func TestAuthSuccessRateLimitKey(t *testing.T) {
-	master, masterPassword := []byte("admin"), []byte("master-secret")
+// TestAuthRateLimitKeys_NamespacesAreDisjoint: no submitted name may produce a key of
+// another class. A suffix's key is reachable only by submitting that suffix; a name
+// that does not parse, however it is spelled, cannot reach it, and no address can.
+// When an unparseable name was keyed on itself, "master:GUESS" reached the master
+// username's bucket exactly when GUESS was the master username.
+func TestAuthRateLimitKeys_NamespacesAreDisjoint(t *testing.T) {
+	suffixKey := SuffixAuthRateLimitKey("admin")
+	hostile := []string{
+		"sfx:admin", "SFX:Admin", " sfx:admin ", "master:admin", "name:sfx:admin",
+		"sfx:admin@example.com", "admin", "sfx:", "name:", ":admin",
+		"user@example.com", "user@example.com@sfx:admin", "user@example.com@name:x",
+	}
+	for _, name := range hostile {
+		for _, key := range AuthRateLimitKeys(name) {
+			if key == suffixKey {
+				t.Errorf("AuthRateLimitKeys(%q) contains %q, the key of the suffix \"admin\"", name, key)
+			}
+		}
+	}
 
+	// Every key carries its class: an address key has no ':' at all, every other key
+	// starts with its namespace.
+	for _, name := range append(hostile, "user@example.com@admin", "proxyuser") {
+		addr, err := NewAddress(name)
+		for i, key := range AuthRateLimitKeys(name) {
+			switch {
+			case err != nil:
+				if !strings.HasPrefix(key, unparseableKeyNamespace) {
+					t.Errorf("unparseable %q keyed %q, outside %q", name, key, unparseableKeyNamespace)
+				}
+			case i == 0:
+				if strings.Contains(key, ":") || key != addr.BaseAddress() {
+					t.Errorf("address %q keyed %q, want its base address, which has no ':'", name, key)
+				}
+			default:
+				if !strings.HasPrefix(key, suffixKeyNamespace) {
+					t.Errorf("suffix of %q keyed %q, outside %q", name, key, suffixKeyNamespace)
+				}
+			}
+		}
+	}
+}
+
+// TestAuthSuccessRateLimitKeys: a success clears the suffix's key only when the
+// suffix's credential authorized it.
+func TestAuthSuccessRateLimitKeys(t *testing.T) {
+	tests := []struct {
+		username string
+		bySuffix bool
+		want     []string
+	}{
+		{"user@example.com@admin", false, []string{"user@example.com"}},
+		{"user@example.com@admin", true, []string{"user@example.com", "sfx:admin"}},
+		{"user@example.com@TOKEN", true, []string{"user@example.com", "sfx:token"}},
+		{"user@example.com", true, []string{"user@example.com"}},
+		{"proxyuser", true, []string{"name:proxyuser"}},
+	}
+	for _, tt := range tests {
+		if got := AuthSuccessRateLimitKeys(tt.username, tt.bySuffix); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("AuthSuccessRateLimitKeys(%q, %v) = %q, want %q", tt.username, tt.bySuffix, got, tt.want)
+		}
+	}
+}
+
+// TestIsMasterUsernameLogin: only the configured master username as the suffix, with
+// the master password, is a master login.
+func TestIsMasterUsernameLogin(t *testing.T) {
+	master, masterPassword := []byte("admin"), []byte("master-secret")
 	tests := []struct {
 		name, username, password string
-		want                     string
+		want                     bool
 	}{
-		{"master login", "user@example.com@admin", "master-secret", "master:admin"},
-		{"account's own password in the master form", "user@example.com@admin", "own-password", "user@example.com"},
-		{"non-master suffix", "user@example.com@TOKEN", "own-password", "user@example.com"},
-		{"master password, no suffix", "user@example.com", "master-secret", "user@example.com"},
-		{"plain address", "User+tag@Example.com", "own-password", "user@example.com"},
-		{"master sasl username", "proxyuser", "sasl-secret", "proxyuser"},
+		{"master login", "user@example.com@admin", "master-secret", true},
+		{"master login with detail", "user+tag@example.com@admin", "master-secret", true},
+		{"account's own password in the master form", "user@example.com@admin", "own-password", false},
+		{"master username in another case", "user@example.com@ADMIN", "master-secret", false},
+		{"master password under another suffix", "user@example.com@TOKEN", "master-secret", false},
+		{"master password, no suffix", "user@example.com", "master-secret", false},
+		{"not an address", "admin", "master-secret", false},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := AuthSuccessRateLimitKey(tt.username, tt.password, master, masterPassword); got != tt.want {
-				t.Errorf("AuthSuccessRateLimitKey(%q, %q) = %q, want %q", tt.username, tt.password, got, tt.want)
-			}
-		})
+		if got := IsMasterUsernameLogin(tt.username, tt.password, master, masterPassword); got != tt.want {
+			t.Errorf("%s: IsMasterUsernameLogin(%q, %q) = %v, want %v", tt.name, tt.username, tt.password, got, tt.want)
+		}
 	}
-
-	// Without a master password nothing is a master login.
-	if got := AuthSuccessRateLimitKey("user@example.com@admin", "", master, nil); got != "user@example.com" {
-		t.Errorf("AuthSuccessRateLimitKey with no master password = %q, want %q", got, "user@example.com")
+	if IsMasterUsernameLogin("user@example.com@admin", "", master, nil) {
+		t.Error("a master login without a configured master password")
 	}
-}
-
-// TestMasterAuthRateLimitKey_CannotCollideWithAnAccount guards the namespace: a
-// master bucket must not be reachable as a parseable address, or a successful
-// login by that account would clear the master credential's failure count.
-func TestMasterAuthRateLimitKey_CannotCollideWithAnAccount(t *testing.T) {
-	key := MasterAuthRateLimitKey("admin")
-	if _, err := NewAddress(key); err == nil {
-		t.Fatalf("master key %q parses as an address: a successful login as it would clear the master credential's bucket", key)
-	}
-	if key == AuthRateLimitKey("user@example.com@admin") {
-		t.Fatalf("master key %q equals the impersonation target's key", key)
+	if IsMasterUsernameLogin("user@example.com@admin", "master-secret", nil, masterPassword) {
+		t.Error("a master login without a configured master username")
 	}
 }
 
