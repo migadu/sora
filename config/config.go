@@ -3244,11 +3244,8 @@ func (s *ServerConfig) Validate() error {
 		return fmt.Errorf("invalid server type '%s', must be one of: %s", s.Type, strings.Join(ServerTypes, ", "))
 	}
 
-	// Master credentials: a configured master username with an EMPTY master
-	// password is dangerous — auth uses subtle.ConstantTimeCompare, and
-	// ConstantTimeCompare("", "") == 1, so an empty client password would
-	// authenticate as ANY account via the user@domain@MASTER mechanism.
-	// Fail closed rather than start with a silent full-impersonation hole.
+	// Require a non-empty password when a master username is configured.
+	// Master credentials can impersonate any account.
 	if s.MasterUsername != "" && s.MasterPassword == "" {
 		return fmt.Errorf("server %q: master_username is set but master_password is empty; refusing to start (an empty password would allow impersonation of any account)", s.Name)
 	}

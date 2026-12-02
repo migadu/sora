@@ -109,9 +109,9 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 			usernameParsed, parseErr := server.NewAddress(username)
 
 			// 1. Check for Master Username Authentication (user@domain.com@MASTER_USERNAME)
-			if parseErr == nil && len(s.server.masterUsername) > 0 && usernameParsed.HasSuffix() && checkMasterCredential(usernameParsed.Suffix(), s.server.masterUsername) {
+			if parseErr == nil && len(s.server.masterUsername) > 0 && usernameParsed.HasSuffix() && server.CheckMasterCredential(usernameParsed.Suffix(), s.server.masterUsername) {
 				// Suffix matches MasterUsername, authenticate with MasterPassword
-				if len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
+				if len(s.server.masterPassword) > 0 && server.CheckMasterCredential(password, s.server.masterPassword) {
 					// Every refusal of the correct master password below costs what a
 					// wrong one costs (refuseLikeWrongPassword, see login.go). No
 					// limiter: the helper records the failure, once.
@@ -223,8 +223,8 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 			if identity != "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 {
 				selfLogin := identity == username
 				// Check if the provided authentication identity and password match the server's master SASL credentials
-				if checkMasterCredential(username, settings.masterSASLUsername) &&
-					checkMasterCredential(password, settings.masterSASLPassword) &&
+				if server.CheckMasterCredential(username, settings.masterSASLUsername) &&
+					server.CheckMasterCredential(password, settings.masterSASLPassword) &&
 					(!selfLogin || s.AdmitMasterLogin(s.ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL self-login")) {
 
 					// Network gate, anchored to the real socket peer (NetConn().RemoteAddr()),
@@ -299,7 +299,7 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 					}
 
 					return s.completeAuthentication(AccountID, address, primaryAddr, "master", authStart, false)
-				} else if checkMasterCredential(username, settings.masterSASLUsername) && identity != username {
+				} else if server.CheckMasterCredential(username, settings.masterSASLUsername) && identity != username {
 					// The master SASL username asking to act as somebody else, with a
 					// wrong password. Not answered from here: like any other password
 					// but the master SASL one, it falls through to regular
@@ -325,8 +325,8 @@ func (s *IMAPSession) Authenticate(mechanism string) (sasl.Server, error) {
 			// username log in with its own password. Logged for the operator
 			// debugging a proxy that forgot to send the target user.
 			if identity == "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
-				checkMasterCredential(username, settings.masterSASLUsername) &&
-				checkMasterCredential(password, settings.masterSASLPassword) {
+				server.CheckMasterCredential(username, settings.masterSASLUsername) &&
+				server.CheckMasterCredential(password, settings.masterSASLPassword) {
 				s.WarnLog("master SASL password presented without an authorization identity; not a master login, falling through to regular authentication", "peer", server.GetAddrString(netConn.RemoteAddr()))
 			}
 

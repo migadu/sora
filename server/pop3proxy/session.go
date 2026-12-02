@@ -3,7 +3,6 @@ package pop3proxy
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -353,9 +352,9 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 
 	if parseErr == nil && parsedAddr.HasSuffix() {
 		// Has suffix - check if it matches configured master username
-		if len(s.server.masterUsername) > 0 && checkMasterCredential(parsedAddr.Suffix(), []byte(s.server.masterUsername)) {
+		if len(s.server.masterUsername) > 0 && server.CheckMasterCredential(parsedAddr.Suffix(), []byte(s.server.masterUsername)) {
 			// Suffix matches master username - validate master password locally
-			if len(s.server.masterPassword) == 0 || !checkMasterCredential(password, []byte(s.server.masterPassword)) {
+			if len(s.server.masterPassword) == 0 || !server.CheckMasterCredential(password, []byte(s.server.masterPassword)) {
 				// Not the master password: the base address's own login, checked below
 				// exactly as under any other suffix, with the same lookup, password
 				// verification and lookup-cache entry, and under the same submitted name
@@ -1453,10 +1452,6 @@ func (s *POP3ProxySession) copyReaderToConnWithDeadline(dst net.Conn, src *bufio
 			return totalBytes, nil
 		}
 	}
-}
-
-func checkMasterCredential(provided string, actual []byte) bool {
-	return subtle.ConstantTimeCompare([]byte(provided), actual) == 1
 }
 
 // Implement pop3server.Session and related interfaces

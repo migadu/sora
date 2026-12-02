@@ -3,7 +3,6 @@ package pop3
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -336,8 +335,8 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 	// regular authentication, so the attempt is gated and recorded only once.
 	selfLogin := identity == username
 	if identity != "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
-		checkMasterCredential(username, settings.masterSASLUsername) &&
-		checkMasterCredential(password, settings.masterSASLPassword) &&
+		server.CheckMasterCredential(username, settings.masterSASLUsername) &&
+		server.CheckMasterCredential(password, settings.masterSASLPassword) &&
 		(!selfLogin || s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL self-login")) {
 		if !s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, netConn, proxyInfo, authKeys, "master SASL") {
 			return 0, s.refuseLikeWrongPassword(ctx, username, password, netConn, proxyInfo, authKeys)
@@ -387,14 +386,14 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 			userAddress = &targetAddr
 		}
 	} else if identity != "" && identity != username && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
-		checkMasterCredential(username, settings.masterSASLUsername) {
+		server.CheckMasterCredential(username, settings.masterSASLUsername) {
 		// The master SASL username asking to act as somebody else, with a wrong
 		// password: answered by regular authentication (see above). Logged for the
 		// operator debugging a proxy with the wrong master SASL password.
 		s.WarnLog("master SASL authentication failed (invalid password)", "peer", server.GetAddrString(netConn.RemoteAddr()))
 	} else if identity == "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
-		checkMasterCredential(username, settings.masterSASLUsername) &&
-		checkMasterCredential(password, settings.masterSASLPassword) {
+		server.CheckMasterCredential(username, settings.masterSASLUsername) &&
+		server.CheckMasterCredential(password, settings.masterSASLPassword) {
 		// Master SASL credentials submitted WITHOUT an authorization identity.
 		// There is nothing to impersonate, so this is not a master login and must
 		// not be answered differently from any other login by that username: the
@@ -436,8 +435,8 @@ func (s *POP3Session) authenticateUser(ctx context.Context, identity, username, 
 		// distinct reply, a quicker one (#801), or a refusal of the account's own password
 		// (#949) confirms the master username. Its failure is recorded under authKeys, the
 		// suffix's key among them; its success clears only the account's key.
-		masterForm = len(s.server.masterUsername) > 0 && userAddress.HasSuffix() && checkMasterCredential(userAddress.Suffix(), s.server.masterUsername)
-		if masterForm && len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
+		masterForm = len(s.server.masterUsername) > 0 && userAddress.HasSuffix() && server.CheckMasterCredential(userAddress.Suffix(), s.server.masterUsername)
+		if masterForm && len(s.server.masterPassword) > 0 && server.CheckMasterCredential(password, s.server.masterPassword) {
 			// Every refusal of the correct master password below costs what a wrong one
 			// costs (refuseLikeWrongPassword), or its response time confirms the guessed
 			// password, here to a peer the gate keeps out. No limiter: the helper records
@@ -1497,10 +1496,6 @@ func (s *POP3Session) startTerminationPoller() {
 			// Session ended normally
 		}
 	}()
-}
-
-func checkMasterCredential(provided string, actual []byte) bool {
-	return subtle.ConstantTimeCompare([]byte(provided), actual) == 1
 }
 
 // crlfNormalizedLen returns the byte length the body would have once every line

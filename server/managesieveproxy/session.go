@@ -3,7 +3,6 @@ package managesieveproxy
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -502,9 +501,9 @@ func (s *Session) authenticateUserWithAuthzID(authzID, username, password string
 
 	if parseErr == nil && parsedAddr.HasSuffix() {
 		// Has suffix - check if it matches configured master username
-		if len(s.server.masterUsername) > 0 && checkMasterCredential(parsedAddr.Suffix(), s.server.masterUsername) {
+		if len(s.server.masterUsername) > 0 && server.CheckMasterCredential(parsedAddr.Suffix(), s.server.masterUsername) {
 			// Suffix matches master username - validate master password locally
-			if len(s.server.masterPassword) == 0 || !checkMasterCredential(password, s.server.masterPassword) {
+			if len(s.server.masterPassword) == 0 || !server.CheckMasterCredential(password, s.server.masterPassword) {
 				// Not the master password: the base address's own login, checked below
 				// exactly as under any other suffix, with the same lookup, password
 				// verification and lookup-cache entry, and under the same submitted name
@@ -1512,10 +1511,4 @@ func (s *Session) copyBufferedReaderToConn(dst net.Conn, src *bufio.Reader) (int
 
 func isClosingError(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed)
-}
-
-// checkMasterCredential compares two credentials using constant-time comparison.
-
-func checkMasterCredential(provided string, expected []byte) bool {
-	return subtle.ConstantTimeCompare([]byte(provided), expected) == 1
 }

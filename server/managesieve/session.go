@@ -2,7 +2,6 @@ package managesieve
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -122,7 +121,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 	settings := s.server.settings.Load()
 
 	// 1. Check for Master Username Authentication (user@domain.com@MASTER_USERNAME)
-	masterForm := parseErr == nil && len(s.server.masterUsername) > 0 && authnParsed.HasSuffix() && checkMasterCredential(authnParsed.Suffix(), s.server.masterUsername)
+	masterForm := parseErr == nil && len(s.server.masterUsername) > 0 && authnParsed.HasSuffix() && server.CheckMasterCredential(authnParsed.Suffix(), s.server.masterUsername)
 	if masterForm {
 		// Rate-limit the master-password check. The master password is a
 		// tenant-wide credential, so it must not be brute-forceable
@@ -154,7 +153,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 		}
 
 		// Suffix matches MasterUsername, authenticate with MasterPassword
-		if len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
+		if len(s.server.masterPassword) > 0 && server.CheckMasterCredential(password, s.server.masterPassword) {
 			// Every refusal of the correct master password below costs what a wrong one
 			// costs (refuseLikeWrongPassword), or its response time confirms the guessed
 			// password, here to a peer the gate keeps out. No limiter: the helper records
@@ -254,8 +253,8 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 	// regular authentication, so the attempt is gated and recorded only once.
 	selfLogin := authzID == authnID
 	if !impersonating && authzID != "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
-		checkMasterCredential(authnID, settings.masterSASLUsername) &&
-		checkMasterCredential(password, settings.masterSASLPassword) &&
+		server.CheckMasterCredential(authnID, settings.masterSASLUsername) &&
+		server.CheckMasterCredential(password, settings.masterSASLPassword) &&
 		(!selfLogin || s.AdmitMasterLogin(ctx, settings.masterSASLGate, nil, s.conn, s.proxyInfo(), server.AuthRateLimitKeys(authnID), "master SASL self-login")) {
 		netConn := s.conn
 		proxyInfo := s.proxyInfo()
@@ -327,7 +326,7 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 			method = "master"
 		}
 	} else if !impersonating && authzID != "" && authzID != authnID && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
-		checkMasterCredential(authnID, settings.masterSASLUsername) {
+		server.CheckMasterCredential(authnID, settings.masterSASLUsername) {
 		// The master SASL username asking to act as somebody else, with a wrong
 		// password: answered by regular authentication (see above). Logged for the
 		// operator debugging a proxy with the wrong master SASL password.
@@ -345,8 +344,8 @@ func (s *ManageSieveSession) AuthenticatePlain(ctx context.Context, authzID, aut
 	// happens to be the master SASL username log in with its own password. Logged
 	// for the operator debugging a proxy that forgot to send the target user.
 	if !impersonating && authzID == "" && len(settings.masterSASLUsername) > 0 && len(settings.masterSASLPassword) > 0 &&
-		checkMasterCredential(authnID, settings.masterSASLUsername) &&
-		checkMasterCredential(password, settings.masterSASLPassword) {
+		server.CheckMasterCredential(authnID, settings.masterSASLUsername) &&
+		server.CheckMasterCredential(password, settings.masterSASLPassword) {
 		s.WarnLog("master SASL password presented without an authorization identity; not a master login, falling through to regular authentication", "peer", server.GetAddrString(s.conn.RemoteAddr()))
 	}
 
@@ -585,8 +584,8 @@ func (s *ManageSieveSession) Login(ctx context.Context, username, password strin
 	// by regular authentication below exactly as under any other suffix (see
 	// AuthenticatePlain, #801, #949). Its failure is recorded under authKeys, the
 	// suffix's key among them; its success clears only the account's key.
-	masterForm := len(s.server.masterUsername) > 0 && address.HasSuffix() && checkMasterCredential(address.Suffix(), s.server.masterUsername)
-	if masterForm && len(s.server.masterPassword) > 0 && checkMasterCredential(password, s.server.masterPassword) {
+	masterForm := len(s.server.masterUsername) > 0 && address.HasSuffix() && server.CheckMasterCredential(address.Suffix(), s.server.masterUsername)
+	if masterForm && len(s.server.masterPassword) > 0 && server.CheckMasterCredential(password, s.server.masterPassword) {
 		// Every refusal of the correct master password below costs what a wrong one
 		// costs (refuseLikeWrongPassword, see AuthenticatePlain). No limiter: the helper
 		// records the failure, once.
@@ -1174,8 +1173,4 @@ func (s *ManageSieveSession) startTerminationPoller() {
 			// Session ended normally
 		}
 	}()
-}
-
-func checkMasterCredential(provided string, actual []byte) bool {
-	return subtle.ConstantTimeCompare([]byte(provided), actual) == 1
 }
