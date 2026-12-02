@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -52,5 +53,22 @@ func TestWarningsIncludeInertPoolSkipForwardingWithoutServers(t *testing.T) {
 	warnings := cfg.Warnings()
 	if len(warnings) == 0 {
 		t.Fatal("expected warning for inert [[pool]] remote_skip_forwarding_with_proxy_protocol")
+	}
+}
+
+func TestWarningsIncludeInertPoolRemotePorts(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.Pools = []PoolConfig{{
+		Name:        "primary",
+		Backends:    []string{"10.0.0.1:143"},
+		Default:     true,
+		RemotePorts: map[string]int{"imap": 993},
+	}}
+	if !slices.ContainsFunc(cfg.Warnings(), func(w string) bool { return strings.Contains(w, `"primary" has 'remote_ports' configured`) }) {
+		t.Fatalf("expected a warning for remote_ports on a pool whose backends all have ports, got %q", cfg.Warnings())
+	}
+	cfg.Pools[0].Backends = append(cfg.Pools[0].Backends, "10.0.0.2")
+	if slices.ContainsFunc(cfg.Warnings(), func(w string) bool { return strings.Contains(w, "remote_ports") }) {
+		t.Fatalf("remote_ports completes a port-less backend, yet was warned about: %q", cfg.Warnings())
 	}
 }

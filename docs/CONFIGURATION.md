@@ -1196,7 +1196,8 @@ carries its own backend settings: nothing is inherited from the `[[server]]` tha
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | required | Unique, without spaces. |
-| `backends` | list of strings | required | Backend hosts. A host without a port gets the dialing proxy's `remote_port`. |
+| `backends` | list of strings | required | Backend hosts. A host without a port gets `remote_ports` for the dialing proxy's protocol, else that proxy's `remote_port`. |
+| `remote_ports` | table | none | Port per protocol for the backends without a port, keyed `imap`, `pop3`, `managesieve`, `lmtp`, `user_api`: `{ imap = 993, pop3 = 995 }`. A protocol left out uses the proxy's `remote_port`. Warned about when every backend has a port. |
 | `default` | bool | `false` | Route users the lookup answers without a pool into this pool. At most one. |
 | `remote_tls` | bool | `false` | |
 | `remote_tls_use_starttls` | bool | `false` | Needs `remote_tls`. |
@@ -1217,9 +1218,11 @@ At startup Sora checks the pools as a whole (`Config.ValidatePools` in
   without a port clashes with any entry for the same host; entries with explicit, different ports
   may share a host (for example one pool per protocol on one machine);
 - `remote_tls_use_starttls` or `remote_tls_ca_file` is set without `remote_tls`;
+- `remote_ports` has a key that is not a proxy protocol, or a port outside 1-65535;
 - more than one pool has `default = true`;
 - a proxy server also has `remote_addrs`;
-- a pool backend has no port and a proxy server has no `remote_port`;
+- a pool backend has no port, its pool's `remote_ports` lacks the proxy's protocol, and the proxy
+  has no `remote_port`;
 - there is no default pool and a proxy has no remote lookup, or has `lookup_local_users = true`.
 
 Only enabled `[[server]]` blocks take part in these checks.

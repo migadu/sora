@@ -326,7 +326,15 @@ func fillSecrets(t *testing.T, v reflect.Value, path, key string, secret bool, f
 			fillSecrets(t, v.Index(i), fmt.Sprintf("%s[%d]", path, i), key, secret, filled)
 		}
 	case reflect.Map:
-		t.Fatalf("%s: neither config.MaskSecrets nor this test walk maps; teach both", path)
+		// A map of numbers, such as a pool's remote_ports, holds no secret. A map whose
+		// values can hold a string would have to be filled here, as a list is.
+		switch v.Type().Elem().Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+			reflect.Float32, reflect.Float64:
+			return
+		}
+		t.Fatalf("%s: this test does not fill maps of %s; teach it", path, v.Type().Elem())
 	case reflect.String:
 		if secret || (secretKey.MatchString(key) && !notSecretKeys[key]) {
 			value := fmt.Sprintf("dump-leak-%03d", len(filled))

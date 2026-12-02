@@ -308,7 +308,7 @@ url = "https://lookup.example.com/?email=$email"
 	if err := cfg.ValidatePools(); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	specs := PoolSpecsFromConfig(cfg.Pools)
+	specs := PoolSpecsFromConfig(cfg.Pools, "imap")
 	if len(specs) != 2 {
 		t.Fatalf("got %d specs, want 2", len(specs))
 	}
