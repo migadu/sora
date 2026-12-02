@@ -1736,9 +1736,34 @@ func (rd *ResilientDatabase) reportPools(checkExhaustion bool) {
 	}
 }
 
+// GetOrCreateMailboxByNameCappedWithRetry is GetOrCreateMailboxByNameWithRetry for
+// Sieve fileinto :create at delivery, where the sender can choose the name (the
+// built-in default script files user+detail@domain into "detail"). It creates the
+// mailbox, with any missing parents, only if the account's live mailboxes stay at
+// most maxMailboxes; otherwise it creates nothing and returns
+// consts.ErrMailboxLimitReached. A mailbox that already exists is returned whatever
+// the count. The count and the inserts run in one transaction under a per-account,
+// transaction-scoped advisory lock, so concurrent deliveries cannot together pass
+// the cap. An account already at the cap is refused before that, without the lock
+// or a write transaction (precheckMailboxCreateCap). Interactive creates (IMAP
+// CREATE, User API) and the importer are not capped and do not take the lock.
+func (rd *ResilientDatabase) GetOrCreateMailboxByNameCappedWithRetry(ctx context.Context, AccountID int64, name string, maxMailboxes int) (*db.DBMailbox, error) {
+	if maxMailboxes <= 0 {
+		return nil, fmt.Errorf("mailbox cap must be positive, got %d", maxMailboxes)
+	}
+	return rd.getOrCreateMailboxByName(ctx, AccountID, name, maxMailboxes)
+}
+
 // GetOrCreateMailboxByNameWithRetry retrieves a mailbox by name, creating it if it doesn't exist.
 // This is more efficient than separate get and create calls as it aims to do it in a single transaction.
+// It creates whatever the account's mailbox count; delivery uses
+// GetOrCreateMailboxByNameCappedWithRetry.
 func (rd *ResilientDatabase) GetOrCreateMailboxByNameWithRetry(ctx context.Context, AccountID int64, name string) (*db.DBMailbox, error) {
+	return rd.getOrCreateMailboxByName(ctx, AccountID, name, 0)
+}
+
+// getOrCreateMailboxByName is the get-or-create of both; maxMailboxes 0 is no cap.
+func (rd *ResilientDatabase) getOrCreateMailboxByName(ctx context.Context, AccountID int64, name string, maxMailboxes int) (*db.DBMailbox, error) {
 	// Mailbox names are case-insensitive (Option A; matches GetMailboxByName and
 	// the UNIQUE(account_id, LOWER(name)) index). Every lookup below folds case so
 	// a request for "Inbox"/"archive" resolves to an existing "INBOX"/"Archive"
@@ -1754,6 +1779,11 @@ func (rd *ResilientDatabase) GetOrCreateMailboxByNameWithRetry(ctx context.Conte
 		return nil, fmt.Errorf("mailbox %q: %w", name, err)
 	}
 	name = helpers.CanonicalMailboxName(created)
+	if maxMailboxes > 0 {
+		if err := rd.precheckMailboxCreateCap(ctx, AccountID, name, maxMailboxes); err != nil {
+			return nil, err
+		}
+	}
 	op := func(ctx context.Context, tx pgx.Tx) (any, error) {
 		// First, try to get the mailbox within the transaction (case-insensitive).
 		var mb db.DBMailbox
@@ -1766,8 +1796,18 @@ func (rd *ResilientDatabase) GetOrCreateMailboxByNameWithRetry(ctx context.Conte
 			return nil, fmt.Errorf("failed to get mailbox: %w", err)
 		}
 
-		dbLayer := rd.getOperationalDatabaseForOperation(ctx, true)
 		parts := strings.Split(name, string(consts.MailboxDelimiter))
+		if maxMailboxes > 0 {
+			found, err := checkMailboxCreateCap(ctx, tx, AccountID, name, maxMailboxes)
+			if err != nil {
+				return nil, err
+			}
+			if found != nil {
+				return found, nil // created by a delivery we waited for
+			}
+		}
+
+		dbLayer := rd.getOperationalDatabaseForOperation(ctx, true)
 		var currentParentID *int64
 
 		if len(parts) > 1 {
@@ -1824,12 +1864,86 @@ func (rd *ResilientDatabase) GetOrCreateMailboxByNameWithRetry(ctx context.Conte
 	}
 
 	// Use the existing resilient transaction helper.
-	result, err := rd.executeWriteInTxWithRetry(ctx, importExportRetryConfig, timeoutAdmin, op)
+	result, err := rd.executeWriteInTxWithRetry(ctx, importExportRetryConfig, timeoutAdmin, op, consts.ErrMailboxLimitReached)
 	if err != nil {
 		return nil, err
 	}
 
 	return result.(*db.DBMailbox), nil
+}
+
+// precheckMailboxCreateCap refuses, without the account's mailbox-create lock and
+// outside a write transaction, the capped create of name when the account has no room
+// for it at all. Once an account is at the cap every delivery for a new +detail lands
+// here, and an outside sender chooses how many; queueing each on the lock while it
+// holds a write connection would let that sender tie up the write pool. The refusal is
+// as good as the locked one: the count and the existence of every level come from one
+// statement, so one snapshot, and the call simply takes effect at that snapshot. A
+// target that exists in it has nothing missing and is never refused here. The query
+// runs on the primary, since a replica that has not seen a deletion would refuse a
+// create that fits. Below the cap it lets the call through to checkMailboxCreateCap.
+func (rd *ResilientDatabase) precheckMailboxCreateCap(ctx context.Context, accountID int64, name string, maxMailboxes int) error {
+	op := func(ctx context.Context) (any, error) {
+		pool := rd.getOperationalDatabaseForOperation(ctx, true).WritePool
+		return nil, refuseMailboxCreateOverCap(ctx, pool, accountID, name, maxMailboxes)
+	}
+	_, err := rd.executeReadWithRetry(ctx, readRetryConfig, timeoutRead, op, consts.ErrMailboxLimitReached)
+	return err
+}
+
+// checkMailboxCreateCap takes the account's mailbox-create lock for the rest of tx
+// and refuses the create of name when the mailboxes it would add, the target and
+// every missing parent, take the account's live mailboxes past maxMailboxes. It
+// returns the target if a create that held the lock before has made it meanwhile.
+// The lock is transaction-scoped (pgbouncer transaction mode); statements after it is
+// granted take a new snapshot under READ COMMITTED, so they see what the previous
+// holder committed.
+func checkMailboxCreateCap(ctx context.Context, tx pgx.Tx, accountID int64, name string, maxMailboxes int) (*db.DBMailbox, error) {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1::int4, hashint8($2::int8))",
+		consts.SoraMailboxCreateLimitLockClassID, accountID); err != nil {
+		return nil, fmt.Errorf("failed to lock account mailbox creates: %w", err)
+	}
+
+	var mb db.DBMailbox
+	err := tx.QueryRow(ctx, "SELECT id, account_id, name FROM mailboxes WHERE account_id = $1 AND LOWER(name) = LOWER($2) AND deleted_at IS NULL", accountID, name).Scan(&mb.ID, &mb.AccountID, &mb.Name)
+	if err == nil {
+		return &mb, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("failed to get mailbox: %w", err)
+	}
+	return nil, refuseMailboxCreateOverCap(ctx, tx, accountID, name, maxMailboxes)
+}
+
+// rowQuerier is what refuseMailboxCreateOverCap reads with: a transaction or a pool.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// refuseMailboxCreateOverCap returns consts.ErrMailboxLimitReached when creating name
+// would take the account's live mailboxes past maxMailboxes. Creating name adds every
+// level of it that does not exist yet ("a/b/c" also adds a missing "a" and "a/b"), so
+// those are what it counts; with name itself present nothing is missing and it never
+// refuses. The count and the levels come from one statement, so from one snapshot.
+func refuseMailboxCreateOverCap(ctx context.Context, q rowQuerier, accountID int64, name string, maxMailboxes int) error {
+	parts := strings.Split(name, string(consts.MailboxDelimiter))
+	levels := make([]string, len(parts))
+	for i := range parts {
+		levels[i] = strings.Join(parts[:i+1], string(consts.MailboxDelimiter))
+	}
+	// Levels are folded by PostgreSQL's LOWER, as every name lookup here is.
+	var live, existingLevels int
+	if err := q.QueryRow(ctx, `
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE LOWER(name) = ANY(ARRAY(SELECT LOWER(l) FROM unnest($2::text[]) AS l)))
+		FROM mailboxes WHERE account_id = $1 AND deleted_at IS NULL`,
+		accountID, levels).Scan(&live, &existingLevels); err != nil {
+		return fmt.Errorf("failed to count mailboxes: %w", err)
+	}
+	if missing := len(levels) - existingLevels; missing > 0 && live+missing > maxMailboxes {
+		return fmt.Errorf("%w: account has %d of %d mailboxes, %q needs %d more",
+			consts.ErrMailboxLimitReached, live, maxMailboxes, name, missing)
+	}
+	return nil
 }
 
 // QRESYNC Support (RFC 7162)

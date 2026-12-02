@@ -365,7 +365,7 @@ func (s *StandardSieveExecutor) ExecuteSieve(ctx context.Context, recipient Reci
 		outcome.Copies = append(outcome.Copies, SieveCopy{Mailbox: dest.Mailbox, Flags: helpers.SanitizeFlags(helpers.StringsToFlags(dest.Flags))})
 	}
 	outcome.resolveDestinations = func(ctx context.Context) ([]SieveCopy, error) {
-		destinations, err := ResolveSieveDestinations(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID, result, !allHeld, s.DeliveryCtx.Logger.Log)
+		destinations, err := ResolveSieveDestinations(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID, result, !allHeld, s.DeliveryCtx.MetricsLabel, s.DeliveryCtx.Logger.Log)
 		if err != nil {
 			return nil, err
 		}

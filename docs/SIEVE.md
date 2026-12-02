@@ -146,7 +146,11 @@ What it does:
   does it go to the mailbox named `Junk` (the RFC 8579 `fileinto :specialuse` rule), and to INBOX
   if there is none. Your spam filter must add that header for this to work.
 - A message sent to `user+tag@example.com` goes to a folder named after the detail, in lower case
-  (`tag`). The folder is created if it does not exist.
+  (`tag`). The folder is created (and subscribed) if it does not exist and the account has fewer
+  than **1000** folders. Any sender can choose the detail, so the number of folders delivery can
+  create is capped (see `fileinto` in [section 5](#5-what-each-action-does)). Once the account
+  has 1000 folders, a message for a detail without a folder stays in INBOX and nothing is created;
+  a detail whose folder already exists is still filed there.
 - Everything else stays in INBOX.
 
 The script needs the `fileinto`, `envelope`, `mailbox`, `subaddress` and `variables` extensions.
@@ -286,6 +290,17 @@ implicit keep (`fileinto` without `:copy`, `redirect` without `:copy`, `discard`
   ignored and the message is filed exactly as without it. `:create` never creates a folder in the
   shared namespace. If the name is not a valid folder name, nothing is created and the message
   goes to INBOX.
+- `:create` at delivery creates folders only while the account stays at or below **1000** folders
+  of its own (not deleted; parents included, so `a/b/c` needs room for every missing level). This
+  applies to the default script and to user scripts, on LMTP and on Admin API delivery. At the
+  cap nothing is created and the message goes to INBOX. Each refused folder is counted in
+  `sora_delivery_mailbox_create_capped_total{protocol}` (`lmtp`, `http_delivery`) and logged once,
+  as `Sieve fileinto :create "<name>" not created, the account is at the mailbox cap; keeping in
+  INBOX`, followed by the account's count: at warning level, with the session's fields, on LMTP,
+  and at debug level on Admin API delivery, which logs all its delivery details at debug. An
+  account already at the cap is refused without waiting for other deliveries to the same
+  account. An existing folder is still filed into at the cap. Folders created by IMAP `CREATE`,
+  the User API or the importer are not capped, but count towards the 1000.
 - With `:copy` (extension `copy`), the message goes to the named folder **and** to INBOX.
 - A script that files one message into several folders stores a copy in each; a folder named
   twice gets one copy. One run may file into at most **32** folders. A script that files into
@@ -395,6 +410,7 @@ These come from go-sieve and are not configurable.
 | Nesting of tests | 15 | The script does not compile. |
 | Redirect actions in one run | 5 | The run fails ([section 7](#7-redirect)). |
 | Folders one run files into | 32 (set by Sora) | The run fails. |
+| Folders an account may have for `fileinto :create` to add one | 1000 (set by Sora) | Nothing is created; the message goes to INBOX. |
 | Variables in a script | 128 | The script fails. |
 | Variable name length | 32 bytes | The script fails. |
 | Variable value length | 4000 bytes | The value is cut. |
@@ -643,6 +659,7 @@ redirect or vacation reply wakes the relay worker at once. They differ in these 
 |---|---|---|
 | Explicit target mailbox | Not possible | A request that names a target mailbox skips Sieve completely |
 | Redirect limits | From the `lmtp` `[[server]]` block | From the `http_admin_api` `[[server]]` block |
+| Lines about where `fileinto` filed (a target kept in INBOX, a folder not created at the cap) | Warning level, with the session's fields | Debug level |
 
 ---
 
@@ -733,6 +750,7 @@ With `debug = true` in the `lmtp` `[[server]]` block, Sora also logs every heade
 | Metric | Labels | Meaning |
 |---|---|---|
 | `sora_sieve_executions_total` | `protocol` (`lmtp`, `http_delivery`), `result` (`success`, `failure`) | Script runs, default and user. |
+| `sora_delivery_mailbox_create_capped_total` | `protocol` (`lmtp`, `http_delivery`) | `fileinto :create` folders not created because the account has 1000 folders ([section 5](#5-what-each-action-does)). |
 | `sora_managesieve_scripts_uploaded_total` | | Scripts stored with `PUTSCRIPT`. |
 | `sora_managesieve_scripts_activated_total` | | Scripts activated with `SETACTIVE`. |
 

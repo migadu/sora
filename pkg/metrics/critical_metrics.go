@@ -131,6 +131,17 @@ var (
 		},
 		[]string{"protocol", "result"},
 	)
+
+	// DeliveryMailboxCreateCapped counts Sieve fileinto :create targets that delivery
+	// did not create because the account is at its mailbox cap
+	// (delivery.MaxMailboxesForFileintoCreate); the message went to INBOX instead.
+	DeliveryMailboxCreateCapped = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "sora_delivery_mailbox_create_capped_total",
+			Help: "Sieve fileinto :create targets not created at delivery because the account is at its mailbox cap",
+		},
+		[]string{"protocol"}, // "lmtp", "http_delivery"
+	)
 )
 
 // Queue depth metrics - CRITICAL for backpressure detection

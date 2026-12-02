@@ -9,9 +9,19 @@ import (
 	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/helpers"
+	"github.com/migadu/sora/pkg/metrics"
 	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/sieveengine"
 )
+
+// MaxMailboxesForFileintoCreate caps how many mailboxes an account may have for a
+// Sieve fileinto :create at delivery to add one (parents included). Through the
+// built-in default script any sender chooses the name (user+detail@domain is filed
+// into "detail"), so without a cap every distinct detail would add a subscribed
+// mailbox to the recipient's account. Past the cap the message is kept in INBOX, as
+// for any target that cannot be used; a mailbox that already exists is still filed
+// into. Interactive creates (IMAP CREATE, User API) are not capped.
+const MaxMailboxesForFileintoCreate = 1000
 
 // ResolvedSieveDestination binds a copy's flags to the physical mailbox resolved
 // for this delivery. Storage uses Target directly, without looking its name up again.
@@ -23,13 +33,24 @@ type ResolvedSieveDestination struct {
 // ResolveSieveDestinations runs after size checks and body staging. Complete all
 // requested :create actions first, then group actual mailbox IDs (including ACL
 // and missing-target fallbacks), retaining the last explicit action's flags.
-func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID int64, result sieveengine.Result, redirectFailed bool, log func(string, ...any)) ([]ResolvedSieveDestination, error) {
+// protocol is the delivery's metrics label ("lmtp", "http_delivery").
+func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID int64, result sieveengine.Result, redirectFailed bool, protocol string, log func(string, ...any)) ([]ResolvedSieveDestination, error) {
 	ctx = context.WithValue(ctx, consts.UseMasterDBKey, true)
+	// capped holds the :create targets refused at the mailbox cap, by the name the
+	// copy is resolved under below. Their copy goes to INBOX; the refusal was logged
+	// once already, and an outside sender sets how often that happens.
+	capped := make(map[string]bool)
 	for _, name := range result.CreateMailboxes {
 		if normalized, err := helpers.MailboxNameToCreate(name); err == nil {
 			name = normalized
 		}
-		if _, err := resolveFileintoMailbox(ctx, rdb, shared, accountID, name, true, log); err != nil {
+		_, err := resolveFileintoMailbox(ctx, rdb, shared, accountID, name, true, log)
+		if errors.Is(err, consts.ErrMailboxLimitReached) {
+			noteFileintoCreateCapped(protocol, name, err, log)
+			capped[name] = true
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -38,7 +59,11 @@ func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatab
 		target := targets[name]
 		if target == nil {
 			var err error
-			target, err = resolveFileintoMailbox(ctx, rdb, shared, accountID, name, false, log)
+			if capped[name] {
+				target, err = rdb.GetMailboxByNameWithRetry(ctx, accountID, consts.MailboxInbox)
+			} else {
+				target, err = resolveFileintoMailbox(ctx, rdb, shared, accountID, name, false, log)
+			}
 			if err != nil {
 				return "", err
 			}
@@ -56,12 +81,28 @@ func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatab
 	return resolved, nil
 }
 
+// noteFileintoCreateCapped counts and logs a fileinto :create of name refused at the
+// account's mailbox cap (err is consts.ErrMailboxLimitReached). It is the one line
+// such a delivery logs.
+func noteFileintoCreateCapped(protocol, name string, err error, log func(string, ...any)) {
+	metrics.DeliveryMailboxCreateCapped.WithLabelValues(protocol).Inc()
+	if log != nil {
+		log("Sieve fileinto :create %q not created, the account is at the mailbox cap; keeping in INBOX: %v", name, err)
+	}
+}
+
 // resolveFileintoMailbox shares the existing target/create/ACL/fallback policy
 // between both storage paths; owner resolution and staging remain in their saves.
+// With create, a target refused at the account's mailbox cap is returned as
+// consts.ErrMailboxLimitReached, neither logged nor resolved to INBOX: the caller
+// counts and logs it (noteFileintoCreateCapped) and falls back itself.
 func resolveFileintoMailbox(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID int64, name string, create bool, log func(string, ...any)) (*db.DBMailbox, error) {
 	mailbox, err := FileintoTarget(ctx, rdb, shared, accountID, name)
 	if errors.Is(err, consts.ErrMailboxNotFound) && create && !shared.InNamespace(name) {
-		mailbox, err = rdb.GetOrCreateMailboxByNameWithRetry(ctx, accountID, name)
+		mailbox, err = rdb.GetOrCreateMailboxByNameCappedWithRetry(ctx, accountID, name, MaxMailboxesForFileintoCreate)
+		if errors.Is(err, consts.ErrMailboxLimitReached) {
+			return nil, err
+		}
 		if errors.Is(err, consts.ErrMailboxInvalidName) {
 			err = consts.ErrMailboxNotFound
 		}

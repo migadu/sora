@@ -201,6 +201,7 @@ Each counted IMAP error is also logged at WARN as `protocol error` with the same
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `sora_sieve_executions_total` | counter | `protocol`, `result` | Sieve runs at delivery. `protocol`: `lmtp`, `http_delivery`. `result`: `success`, `failure`. |
+| `sora_delivery_mailbox_create_capped_total` | counter | `protocol` | Sieve `fileinto :create` folders not created at delivery because the account is at its cap of 1000 folders; the message went to INBOX. `protocol`: `lmtp`, `http_delivery`. See [SIEVE.md](SIEVE.md). |
 | `sora_lmtp_external_relay_total` | counter | `result` | Sends by the relay handler, SMTP or HTTP, despite the name. `result`: `success`, `failure`, `circuit_breaker_open`. |
 | `sora_relay_queue_depth` | gauge | `state` | Messages in the relay queue on this node. `state`: `pending`, `processing`, `failed`. |
 | `sora_relay_delivery_total` | counter | `type`, `result` | Relay attempts. `type`: `redirect`, `vacation`. `result`: `success`, `temporary_failure`, `permanent_failure`, `circuit_breaker_blocked`, `no_handler`. |
