@@ -1,6 +1,7 @@
 package userapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -162,6 +163,76 @@ func TestOpenAPIBodyUnavailableResponses(t *testing.T) {
 	}
 }
 
+// jwtAuthMiddleware binds every token to its account in the database before the
+// handler runs, so every operation behind bearerAuth answers 401 for a token no longer
+// bound to its account and 503 when the account cannot be checked. The spec must list
+// both on each of them, and the 503 must be the shared ServiceUnavailable answer (or,
+// for /body and /raw, BodyUnavailable, which documents it).
+func TestOpenAPIAuthenticatedOperationsListAccountCheckStatuses(t *testing.T) {
+	spec, err := os.ReadFile("user_api_openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, ok := yamlSection(string(spec), 0, "paths:")
+	if !ok {
+		t.Fatal("no paths in user_api_openapi.yaml")
+	}
+	checked := 0
+	for _, path := range yamlKeys(paths, 2) {
+		ops, _ := yamlSection(paths, 2, path+":")
+		for _, method := range yamlKeys(ops, 4) {
+			op := openAPIOperation(t, path, method)
+			if !strings.Contains(op, "- bearerAuth: []") {
+				continue
+			}
+			checked++
+			statuses := openAPIStatuses(t, path, method)
+			if !slices.Contains(statuses, "'401'") {
+				t.Errorf("%s %s does not list 401", method, path)
+			}
+			resp, ok := yamlSection(op, 8, "'503':")
+			if !ok {
+				t.Errorf("%s %s does not list 503 (account check failed)", method, path)
+				continue
+			}
+			if !strings.Contains(resp, "#/components/responses/ServiceUnavailable'") && !strings.Contains(resp, "#/components/responses/BodyUnavailable'") {
+				t.Errorf("%s %s 503 is neither ServiceUnavailable nor BodyUnavailable:\n%s", method, path, resp)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no operation behind bearerAuth found in user_api_openapi.yaml")
+	}
+
+	components, _ := yamlSection(string(spec), 0, "components:")
+	responses, _ := yamlSection(components, 2, "responses:")
+	shared, ok := yamlSection(responses, 4, "ServiceUnavailable:")
+	if !ok {
+		t.Fatal("components/responses/ServiceUnavailable not found")
+	}
+	if body, _ := yamlSection(responses, 4, "BodyUnavailable:"); !strings.Contains(body, "account could not be checked") {
+		t.Error("BodyUnavailable does not document the 503 of an account check that failed")
+	}
+	if unauthorized, _ := yamlSection(responses, 4, "Unauthorized:"); !strings.Contains(unauthorized, "account_id") {
+		t.Error("Unauthorized does not describe the binding of the token to its account")
+	}
+
+	// What the middleware answers when the account cannot be checked.
+	s, token := openAPITestServer(t)
+	s.activeAccountID = func(context.Context, string) (int64, error) {
+		return 0, errors.New("database unavailable")
+	}
+	r := httptest.NewRequest(http.MethodGet, "/user/mailboxes", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	s.SetupRoutes().ServeHTTP(w, r)
+	var answer map[string]string
+	_ = json.Unmarshal(w.Body.Bytes(), &answer)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(shared, "example: "+answer["error"]+"\n") {
+		t.Errorf("account check failed: %d %q, want 503 with the error ServiceUnavailable documents", w.Code, w.Body.String())
+	}
+}
+
 // openAPITestServer is a server without a database, and a token it accepts.
 func openAPITestServer(t *testing.T) (*Server, string) {
 	t.Helper()
@@ -169,6 +240,7 @@ func openAPITestServer(t *testing.T) (*Server, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	acceptTokensFor(s, "user@example.com", 1)
 	token, _, err := s.generateToken("user@example.com", 1, 1)
 	if err != nil {
 		t.Fatal(err)

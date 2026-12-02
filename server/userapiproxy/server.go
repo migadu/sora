@@ -926,10 +926,12 @@ func (s *Server) getBackendForUser(ctx context.Context, email string, accountID 
 // pool lands there.
 //
 // With named pools, routing never guesses: a lookup that fails, or answers nothing usable,
-// is refused rather than routed into the default pool, because the backends trust the
-// token's account ID and a backend of another pool holds another tenant's account under
-// it. With lookup_local_users, a JWT request the lookup does not know also has to
-// identify an active local account before it can enter the default pool.
+// is refused rather than routed into the default pool: account IDs are local to a pool's
+// database, so a backend of another pool is the wrong place for the user. That backend
+// refuses the token unless its address is a credential of the token's account ID in its
+// own database (userapi tokenAccount), but routing does not lean on that check. With
+// lookup_local_users, a JWT request the lookup does not know also has to identify an
+// active local account before it can enter the default pool.
 //
 // A user the lookup does not know (without lookup_local_users) or refuses is
 // errUserRefused, with named pools or a flat remote_addrs list. A flat list is one pool:
