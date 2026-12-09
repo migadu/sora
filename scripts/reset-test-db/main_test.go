@@ -21,6 +21,46 @@ func resetTestDBName() string {
 	return base + "_reset"
 }
 
+// TestConnectCreatingDatabaseCreatesAMissingOne: on a fresh PostgreSQL the test database
+// does not exist yet, and the reset has to create it rather than fail; once it exists,
+// the reset connects to it as it is.
+func TestConnectCreatingDatabaseCreatesAMissingOne(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping database integration test in short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	name := resetTestDBName() + "_create"
+
+	admin, err := pgx.Connect(ctx, "postgres://postgres@localhost:5432/postgres?sslmode=disable")
+	if err != nil {
+		t.Fatalf("connect to postgres: %v", err)
+	}
+	defer admin.Close(ctx)
+	drop := "DROP DATABASE IF EXISTS " + pgx.Identifier{name}.Sanitize() + " WITH (FORCE)"
+	if _, err := admin.Exec(ctx, drop); err != nil {
+		t.Fatalf("drop %s: %v", name, err)
+	}
+	// Runs before the deferred admin.Close above.
+	defer func() { _, _ = admin.Exec(context.Background(), drop) }()
+
+	for _, run := range []string{"missing", "existing"} {
+		conn, err := connectCreatingDatabase(ctx, "localhost", "5432", "postgres", name)
+		if err != nil {
+			t.Fatalf("%s database: %v", run, err)
+		}
+		var current string
+		err = conn.QueryRow(ctx, "SELECT current_database()").Scan(&current)
+		conn.Close(ctx)
+		if err != nil {
+			t.Fatalf("%s database: %v", run, err)
+		}
+		if current != name {
+			t.Fatalf("%s database: connected to %q, want %q", run, current, name)
+		}
+	}
+}
+
 // TestFallbackToTruncateEmptiesEveryTable: when DROP SCHEMA fails, the reset falls back
 // to truncating tables. Whatever the migrations have created since, every table must
 // come out empty, or later test runs start from rows an earlier run left behind. And

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func main() {
@@ -30,11 +32,10 @@ func main() {
 		user = "postgres"
 	}
 
-	connStr := fmt.Sprintf("postgres://%s@%s:%s/%s?sslmode=disable", user, host, port, dbName)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	conn, err := pgx.Connect(ctx, connStr)
+	conn, err := connectCreatingDatabase(ctx, host, port, user, dbName)
 	if err != nil {
 		log.Fatalf("Failed to connect to %s: %v", dbName, err)
 	}
@@ -75,6 +76,41 @@ func main() {
 	}
 
 	log.Println("Database successfully reset!")
+}
+
+func connString(host, port, user, dbName string) string {
+	return fmt.Sprintf("postgres://%s@%s:%s/%s?sslmode=disable", user, host, port, dbName)
+}
+
+// connectCreatingDatabase connects to dbName, and creates it first if it does not exist,
+// so that a fresh PostgreSQL needs no createdb before the integration targets. It goes
+// through the postgres maintenance database only in that case; an existing test database
+// is connected to exactly as before. The tests need the role to create databases anyway
+// (they make their own suffixed ones), so this asks for no new privilege.
+func connectCreatingDatabase(ctx context.Context, host, port, user, dbName string) (*pgx.Conn, error) {
+	const (
+		invalidCatalogName = "3D000" // the database does not exist
+		duplicateDatabase  = "42P04"
+	)
+	conn, err := pgx.Connect(ctx, connString(host, port, user, dbName))
+	var pgErr *pgconn.PgError
+	if err == nil || !errors.As(err, &pgErr) || pgErr.Code != invalidCatalogName {
+		return conn, err
+	}
+
+	log.Printf("Database %s does not exist, creating it...", dbName)
+	admin, err := pgx.Connect(ctx, connString(host, port, user, "postgres"))
+	if err != nil {
+		return nil, fmt.Errorf("connect to the postgres database to create %s: %w", dbName, err)
+	}
+	_, err = admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize())
+	admin.Close(ctx)
+	// Another make run may have created it in the meantime: that is as good.
+	if err != nil && !(errors.As(err, &pgErr) && pgErr.Code == duplicateDatabase) {
+		return nil, fmt.Errorf("create database %s: %w", dbName, err)
+	}
+
+	return pgx.Connect(ctx, connString(host, port, user, dbName))
 }
 
 func fallbackToTruncate(ctx context.Context, conn *pgx.Conn) {
