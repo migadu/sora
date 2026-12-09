@@ -19,7 +19,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/k3a/html2text v1.5.1
 	github.com/klauspost/compress v1.20.4
-	github.com/migadu/go-imap v1.4.0
+	github.com/migadu/go-imap v1.4.2
 	github.com/migadu/go-managesieve v1.1.0
 	github.com/migadu/go-pop3 v0.1.8
 	github.com/migadu/go-sieve v1.5.5
