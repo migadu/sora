@@ -183,6 +183,20 @@ func (s *S3Storage) ExistsContext(ctx context.Context, key string) (bool, string
 	return false, "", fmt.Errorf("failed to stat object %s: %w", key, err)
 }
 
+// ValidateBucketContext proves that the configured bucket is accessible before a caller
+// uses object-level 404s as authority for a destructive repair. HeadObject cannot tell a
+// missing key from a missing bucket: both are commonly flattened to HTTP 404.
+func (s *S3Storage) ValidateBucketContext(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
+	defer cancel()
+
+	_, err := s.Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(s.BucketName)})
+	if err != nil {
+		return fmt.Errorf("failed to access S3 bucket %s: %w", s.BucketName, err)
+	}
+	return nil
+}
+
 func (s *S3Storage) PutContext(ctx context.Context, key string, body io.Reader, size int64) error {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
@@ -389,7 +403,7 @@ func (s *S3Storage) GetContext(ctx context.Context, key string) (io.ReadCloser, 
 		if err != nil {
 			metrics.S3OperationDuration.WithLabelValues("GET").Observe(time.Since(start).Seconds())
 			result.Body.Close()
-			return nil, fmt.Errorf("failed to read encrypted data: %w", err)
+			return nil, fmt.Errorf("failed to read encrypted data: %w", BodyReadError(err))
 		}
 
 		logger.Debug("Storage: Read encrypted data from S3", "key", key, "encrypted_size", len(encryptedData))

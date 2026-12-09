@@ -19,13 +19,18 @@ const s3ReadTestBody = "From: a@example.com\r\nSubject: Exists\r\n\r\nHello\r\n"
 // newS3ReadTestSession returns a session whose server reads message bodies from a fake
 // S3 that answers every GET with handler. It has no cache and no uploader, so an
 // uploaded message's body can come only from S3.
-func newS3ReadTestSession(t *testing.T, handler http.HandlerFunc) *IMAPSession {
+func newS3ReadTestSession(t *testing.T, handler http.HandlerFunc, encrypted ...bool) *IMAPSession {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	s3, err := storage.New(strings.TrimPrefix(srv.URL, "http://"), "test", "test", "test-bucket", false, false, 5*time.Second)
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
+	}
+	if len(encrypted) > 0 && encrypted[0] {
+		if err := s3.EnableEncryption(strings.Repeat("00", 32)); err != nil {
+			t.Fatalf("EnableEncryption: %v", err)
+		}
 	}
 	return &IMAPSession{server: &IMAPServer{s3: resilient.NewResilientS3Storage(s3)}}
 }
@@ -41,7 +46,8 @@ func TestFetchSectionS3ReadFailure(t *testing.T) {
 		handler http.HandlerFunc
 		// wantCode is the FETCH's NO code; empty for a FETCH answered with empty
 		// sections (the body is permanently unreadable).
-		wantCode imap.ResponseCode
+		wantCode  imap.ResponseCode
+		encrypted bool
 	}{
 		{
 			name: "body cut short is transient",
@@ -61,9 +67,19 @@ func TestFetchSectionS3ReadFailure(t *testing.T) {
 				_, _ = w.Write([]byte(s3ReadTestBody))
 			},
 		},
+		{
+			name: "encrypted checksum mismatch is corrupt",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(s3ReadTestBody)))
+				w.Header().Set("x-amz-checksum-crc32", "AAAAAA==") // not the body's
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(s3ReadTestBody))
+			},
+			encrypted: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newS3ReadTestSession(t, tc.handler)
+			s := newS3ReadTestSession(t, tc.handler, tc.encrypted)
 			msg := &db.Message{
 				UID:         7,
 				IsUploaded:  true,

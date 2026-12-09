@@ -13,9 +13,9 @@ import (
 )
 
 // readGotObject GETs an object from a fake S3 that answers with handler, and returns
-// the error from reading its body: GetContext streams it, so the failures under test
-// surface only there, after the GET itself succeeded.
-func readGotObject(t *testing.T, handler http.HandlerFunc) error {
+// the error from reading its body. Without encryption GetContext streams it, so the
+// failure surfaces at the caller's ReadAll; with encryption GetContext reads it itself.
+func readGotObject(t *testing.T, handler http.HandlerFunc, encrypted ...bool) error {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -23,8 +23,16 @@ func readGotObject(t *testing.T, handler http.HandlerFunc) error {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	if len(encrypted) > 0 && encrypted[0] {
+		if err := s.EnableEncryption(strings.Repeat("00", 32)); err != nil {
+			t.Fatalf("EnableEncryption: %v", err)
+		}
+	}
 	reader, err := s.GetContext(context.Background(), "example.com/user/hash")
 	if err != nil {
+		if len(encrypted) > 0 && encrypted[0] {
+			return err
+		}
 		t.Fatalf("GetContext: %v; want the GET to succeed and the read to fail", err)
 	}
 	defer reader.Close()
@@ -75,4 +83,38 @@ func TestBodyReadError_ChecksumMismatchIsCorrupt(t *testing.T) {
 	if errors.Is(got, ErrRetrieveFailed) {
 		t.Fatalf("BodyReadError(%v) = %v; a checksum mismatch must not read as transient", err, got)
 	}
+}
+
+// Encrypted objects are read inside GetContext, not by the protocol caller. Their
+// checksum and transport failures must receive the same classification there.
+func TestBodyReadError_EncryptedReadFailures(t *testing.T) {
+	t.Run("checksum mismatch is corrupt", func(t *testing.T) {
+		got := readGotObject(t, func(w http.ResponseWriter, r *http.Request) {
+			body := "From: a@example.com\r\n\r\nHello\r\n"
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Header().Set("x-amz-checksum-crc32", "AAAAAA==")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(body))
+		}, true)
+		if !errors.Is(got, ErrCorruptObject) {
+			t.Fatalf("encrypted checksum error = %v; want ErrCorruptObject", got)
+		}
+		if errors.Is(got, ErrRetrieveFailed) {
+			t.Fatalf("encrypted checksum error = %v; must not be transient", got)
+		}
+	})
+
+	t.Run("truncated body is transient", func(t *testing.T) {
+		got := readGotObject(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("From: a@example.com\r\n"))
+		}, true)
+		if !errors.Is(got, ErrRetrieveFailed) || !errors.Is(got, io.ErrUnexpectedEOF) {
+			t.Fatalf("encrypted truncated read = %v; want transient ErrUnexpectedEOF", got)
+		}
+		if errors.Is(got, ErrCorruptObject) {
+			t.Fatalf("encrypted truncated read = %v; must not be corrupt", got)
+		}
+	})
 }

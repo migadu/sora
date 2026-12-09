@@ -939,6 +939,14 @@ sora-admin --config config.toml verify missing-bodies --email user@example.com -
 |---|---|---|
 | `--email` | | Only the bodies recorded for this account. Without it, every account's. |
 | `--fix` | `false` | Expunge the messages whose body is still missing and drop their records. Without it the command only checks and lists, and changes nothing. |
+| `--allow-account-wide-loss` | `false` | With `--fix` and one `--email`, allow repair when no other body of that account is present in S3. Requires both flags; an all-account repair cannot use it. |
+
+Before `--fix` changes anything, the configured bucket must answer `HeadBucket`. For each missing
+body, another stored body of the same account must also answer HEAD as present. These checks stop
+a nonexistent or incorrect bucket, or a provider answering 404 for all of an account's objects,
+from turning into a mass expunge. Accounts without that proof are skipped. After confirming known
+account-wide loss, the scoped `--allow-account-wide-loss` override permits repairing one named
+account without the second check; bucket validation still applies.
 
 Each record gets a HEAD request and is printed with its account, key, first and last time seen,
 how often, and the result: `missing`, `in S3 again`, or `HEAD failed`. Under it are the account's
@@ -955,6 +963,7 @@ With `--fix`, for each record that was checked:
   meantime keeps its messages.
 - **In S3 again:** the messages are left alone and the record is dropped.
 - **Upload pending:** nothing changes and the record stays.
+- **Account not proven healthy:** nothing changes and the record stays; use the single-account override only after confirming account-wide loss.
 - **HEAD failed:** nothing changes and the record stays.
 
 Run it while S3 is healthy. The command exits `1` when a record could not be checked or repaired,

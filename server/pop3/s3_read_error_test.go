@@ -23,9 +23,10 @@ import (
 func TestLoadMessageBodyS3ReadFailure(t *testing.T) {
 	const body = "From: a@example.com\r\nSubject: Exists\r\n\r\nHello\r\n"
 	for _, tc := range []struct {
-		name    string
-		handler http.HandlerFunc
-		want    error
+		name      string
+		handler   http.HandlerFunc
+		want      error
+		encrypted bool
 	}{
 		{
 			name: "body cut short is transient",
@@ -46,6 +47,17 @@ func TestLoadMessageBodyS3ReadFailure(t *testing.T) {
 			},
 			want: consts.ErrMessageNotAvailable,
 		},
+		{
+			name: "encrypted checksum mismatch is not available",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				w.Header().Set("x-amz-checksum-crc32", "AAAAAA==") // not the body's
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(body))
+			},
+			want:      consts.ErrMessageNotAvailable,
+			encrypted: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(tc.handler)
@@ -53,6 +65,11 @@ func TestLoadMessageBodyS3ReadFailure(t *testing.T) {
 			s3, err := storage.New(strings.TrimPrefix(srv.URL, "http://"), "test", "test", "test-bucket", false, false, 5*time.Second)
 			if err != nil {
 				t.Fatalf("storage.New: %v", err)
+			}
+			if tc.encrypted {
+				if err := s3.EnableEncryption(strings.Repeat("00", 32)); err != nil {
+					t.Fatalf("EnableEncryption: %v", err)
+				}
 			}
 			// No cache and no uploader: an uploaded message's body can come only from S3.
 			s := &POP3Session{server: &POP3Server{s3: resilient.NewResilientS3Storage(s3)}}
