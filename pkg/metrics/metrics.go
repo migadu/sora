@@ -405,6 +405,26 @@ var (
 		[]string{"protocol"},
 	)
 
+	// MissingBodiesRecorded counts reads of a message marked uploaded whose S3 object is
+	// gone (NoSuchKey), each recorded in missing_bodies: content loss, or an S3 fault.
+	MissingBodiesRecorded = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "sora_missing_bodies_recorded_total",
+			Help: "Total reads of a message marked uploaded whose S3 object was missing (NoSuchKey), recorded in missing_bodies",
+		},
+		[]string{"protocol"},
+	)
+
+	// MissingBodyExpunges counts what the cleaner's missing-body expunge did with the
+	// missing_bodies records it looked at, and the runs it refused.
+	MissingBodyExpunges = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "sora_missing_body_expunges_total",
+			Help: "Missing-body records the cleaner expunged the messages of, cleared or skipped, and runs it refused",
+		},
+		[]string{"result"},
+	)
+
 	IMAPPreviewTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "sora_imap_preview_total",

@@ -112,6 +112,14 @@ func (f *FakeS3) Keys(prefix string) []string {
 	return keys
 }
 
+// Remove drops the object stored under key, as content lost in S3 would be: GET and
+// HEAD answer 404 for it from then on.
+func (f *FakeS3) Remove(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.objects, key)
+}
+
 // HeadCount reports how many HEAD requests the endpoint has received for key.
 func (f *FakeS3) HeadCount(key string) int {
 	f.mu.Lock()

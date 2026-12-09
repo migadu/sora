@@ -239,6 +239,7 @@ that cannot be read or parsed has no `[logging]` to follow: that error goes to s
 | `[relay.queue] worker_interval` is `0` or less, or `failed_retention` is negative, with `[relay]` configured | `[relay.queue]: worker_interval must be positive, got ...` or `[relay.queue]: failed_retention must not be negative, got ...` |
 | `[relay.queue] circuit_breaker_timeout`, `cleanup_interval` or `failed_retention` is not a duration, with `[relay]` configured | `[relay.queue]: invalid <key> "<value>": ...` |
 | An IMAP, POP3 or LMTP server is configured and `[cleanup]` has a negative `grace_period`, `max_age_restriction`, `fts_retention` or `health_status_retention`, or an `instance_liveness_threshold` of zero or less | `[cleanup]: <key> must not be negative, got "<value>"` or `[cleanup]: instance_liveness_threshold must be positive, got "<value>"` |
+| An IMAP, POP3 or LMTP server is configured and `[cleanup]` has an `expunge_missing_bodies_after` that is not a duration or is between 0 and 1 hour, or a negative `expunge_missing_bodies_limit` | `[cleanup]: expunge_missing_bodies_after: <parse error>`, `[cleanup]: expunge_missing_bodies_after must be 0 (off) or at least 1h0m0s, got "<value>"` or `[cleanup]: expunge_missing_bodies_limit must not be negative, got <n>` |
 | An IMAP, POP3 or LMTP server is configured and `[uploader]` has a `batch_size`, `concurrency` or `max_attempts` of zero or less, a `cleanup_grace_period` of zero or less or that is not a duration, a `retry_interval` of zero or less, or a `max_staging_size` that is not a size | `[uploader] <key> must be positive, got <n>`, `[uploader] cleanup_grace_period must be positive, got "<value>"`, `[uploader] cleanup_grace_period: <parse error>`, `[uploader] retry_interval must be positive, got "<value>"` or `[uploader] max_staging_size: <parse error>` |
 | An IMAP, POP3 or LMTP server is configured and `[local_cache]` has a `purge_interval` or `metrics_interval` of zero or less | `[local_cache]: <key> must be positive, got "<value>"` |
 | `[auth_cache] enabled = true` and `cleanup_interval` is zero or less | `[auth_cache]: cleanup_interval must be positive, got "<value>"` |
@@ -622,6 +623,8 @@ See [STORAGE.md](STORAGE.md) and, for `fts_retention`, [SEARCH.md](SEARCH.md).
 | `health_status_retention` | duration | `"30d"` | Rows of the `health_status` table not updated for this long are deleted. |
 | `instance_liveness_threshold` | duration | `"7d"` | How long an uploader instance must be silent before its unuploaded messages are reaped. Must be positive. |
 | `purge_poll_interval` | duration | `"30s"` | How often the purge worker looks for accounts marked for purging. |
+| `expunge_missing_bodies_after` | duration | off | Expunge the messages whose body readers found missing from S3 once the first miss is this old ([STORAGE.md](STORAGE.md#11-the-cleanup-cycle), step 1). `"0"` or unset turns it off; otherwise at least `"1h"`. |
+| `expunge_missing_bodies_limit` | integer | `100` | Most missing bodies one cleanup cycle acts on. A cycle that finds more expunges nothing and logs an error. |
 
 ### 8.8 IMAP METADATA limits (`[metadata]`)
 

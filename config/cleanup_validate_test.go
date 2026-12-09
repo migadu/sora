@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // A negative [cleanup] duration parses, and the server used to start with one without a
@@ -52,6 +53,18 @@ func TestCleanupConfigValidate(t *testing.T) {
 			{value: "-7d", wantErr: `instance_liveness_threshold must be positive, got "-7d"`},
 			{value: "-1s", wantErr: `instance_liveness_threshold must be positive, got "-1s"`},
 		}},
+		// It expunges mail: a value set but not usable is refused, not defaulted.
+		{"expunge_missing_bodies_after", func(c *CleanupConfig, v string) { c.ExpungeMissingBodiesAfter = v }, []tcase{
+			{value: ""},
+			{value: "0"},
+			{value: "0d"},
+			{value: "1h"},
+			{value: "7d"},
+			{value: "notaduration", wantErr: "expunge_missing_bodies_after:"},
+			{value: "59m", wantErr: `expunge_missing_bodies_after must be 0 (off) or at least 1h0m0s, got "59m"`},
+			{value: "30s", wantErr: `expunge_missing_bodies_after must be 0 (off) or at least 1h0m0s, got "30s"`},
+			{value: "-7d", wantErr: `expunge_missing_bodies_after must be 0 (off) or at least 1h0m0s, got "-7d"`},
+		}},
 	} {
 		for _, tc := range k.cases {
 			var c CleanupConfig
@@ -71,5 +84,44 @@ func TestCleanupConfigValidate(t *testing.T) {
 	defaults := NewDefaultConfig().Cleanup
 	if err := defaults.Validate(); err != nil {
 		t.Fatalf("default [cleanup] config rejected: %v", err)
+	}
+}
+
+func TestCleanupConfigExpungeMissingBodiesLimit(t *testing.T) {
+	c := CleanupConfig{ExpungeMissingBodiesLimit: -1}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "expunge_missing_bodies_limit must not be negative, got -1") {
+		t.Errorf("expunge_missing_bodies_limit = -1: got %v", err)
+	}
+	for limit, want := range map[int]int{0: DefaultExpungeMissingBodiesLimit, 1: 1, 500: 500} {
+		c := CleanupConfig{ExpungeMissingBodiesLimit: limit}
+		if err := c.Validate(); err != nil {
+			t.Errorf("expunge_missing_bodies_limit = %d rejected: %v", limit, err)
+		}
+		if got := c.GetExpungeMissingBodiesLimitWithDefault(); got != want {
+			t.Errorf("expunge_missing_bodies_limit = %d: got %d, want %d", limit, got, want)
+		}
+	}
+}
+
+// The getter is the safety net behind Validate, and it fails off: never a default
+// that would expunge.
+func TestCleanupConfigExpungeMissingBodiesAfterWithDefault(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"":             0,
+		"0":            0,
+		"-1d":          0,
+		"notaduration": 0,
+		"59m":          0,
+		"1h":           time.Hour,
+		"7d":           7 * 24 * time.Hour,
+	} {
+		c := CleanupConfig{ExpungeMissingBodiesAfter: value}
+		if got := c.GetExpungeMissingBodiesAfterWithDefault(); got != want {
+			t.Errorf("expunge_missing_bodies_after = %q: got %s, want %s", value, got, want)
+		}
+	}
+	defaults := NewDefaultConfig().Cleanup
+	if got := defaults.GetExpungeMissingBodiesAfterWithDefault(); got != 0 {
+		t.Errorf("the default config turns the missing-body expunge on (%s)", got)
 	}
 }

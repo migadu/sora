@@ -1317,11 +1317,12 @@ func (s *IMAPSession) loadMessageBody(ctx context.Context, msg *db.Message) ([]b
 			// body for what is really a still-present message. A NoSuchKey falls through
 			// to graceful empty-body degradation (the object is permanently gone).
 			// Only a genuine S3-reachability failure is transient. fetchBodyFromS3 wraps
-			// such failures (network/timeout/5xx/circuit-open) in ErrRetrieveFailed; it
-			// also wraps NoSuchKey there, which IsNotFoundError excludes. Permanent
-			// conditions (empty/0-byte object, missing S3 key, read error) are NOT
-			// ErrRetrieveFailed and must NOT be reported transient, or the client would
-			// retry forever instead of degrading to an empty body.
+			// such failures (network/timeout/5xx/circuit-open, and a body read that
+			// fails partway) in ErrRetrieveFailed; it also wraps NoSuchKey there, which
+			// IsNotFoundError excludes. Permanent conditions (empty/0-byte object,
+			// missing S3 key, corrupt object or checksum mismatch) are NOT reported
+			// transient, or the client would retry forever instead of degrading to an
+			// empty body.
 			if errors.Is(err, storage.ErrRetrieveFailed) && !resilient.IsNotFoundError(err) && !errors.Is(err, storage.ErrCorruptObject) {
 				return nil, fmt.Errorf("message UID %d: %w (S3 unavailable): %v", msg.UID, errBodyTransientlyUnavailable, err)
 			}
@@ -1331,6 +1332,7 @@ func (s *IMAPSession) loadMessageBody(ctx context.Context, msg *db.Message) ([]b
 			// degrades to an empty body for the caller (see loadSectionBody).
 			if resilient.IsNotFoundError(err) {
 				s.WarnLog("message marked uploaded but missing from S3 (NoSuchKey)", "uid", msg.UID, "content_hash", msg.ContentHash, "s3_domain", msg.S3Domain, "s3_localpart", msg.S3Localpart)
+				s.recordMissingBody(ctx, msg)
 			}
 			return nil, err
 		}
@@ -1392,6 +1394,27 @@ func (s *IMAPSession) loadMessageBody(ctx context.Context, msg *db.Message) ([]b
 		return nil, fmt.Errorf("message UID %d: %w", msg.UID, errBodyTransientlyUnavailable)
 	}
 	return nil, fmt.Errorf("message UID %d: %w: body not on disk and not in S3", msg.UID, storage.ErrRetrieveFailed)
+}
+
+// missingBodyRecordTimeout bounds the write that records a body missing from S3, which a
+// FETCH waits for. It is not cancelled with the command: a client that hangs up as the
+// body fails to load must not keep the loss unrecorded.
+const missingBodyRecordTimeout = 5 * time.Second
+
+// recordMissingBody records msg's body, marked uploaded but missing from S3, in
+// missing_bodies, for sora-admin verify missing-bodies to clean up. The FETCH goes on
+// answering the message with empty sections whether or not the record is written.
+func (s *IMAPSession) recordMissingBody(ctx context.Context, msg *db.Message) {
+	if s.server.rdb == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), missingBodyRecordTimeout)
+	defer cancel()
+	obj := db.ContentObject{S3Domain: msg.S3Domain, S3Localpart: msg.S3Localpart, ContentHash: msg.ContentHash}
+	metrics.MissingBodiesRecorded.WithLabelValues("imap").Inc()
+	if err := s.server.rdb.RecordMissingBodyWithRetry(ctx, msg.AccountID, obj); err != nil {
+		s.WarnLog("failed to record missing body", "uid", msg.UID, "content_hash", msg.ContentHash, "error", err)
+	}
 }
 
 // bodyUploadStillPending reports whether the system still intends to make this body
@@ -1470,7 +1493,9 @@ func (s *IMAPSession) fetchBodyFromS3(ctx context.Context, msg *db.Message) ([]b
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		s.DebugLog("failed to read S3 response", "uid", msg.UID, "error", err)
-		return nil, err
+		// A read that fails partway is transient (NO [UNAVAILABLE]), not a missing
+		// body: see storage.BodyReadError.
+		return nil, fmt.Errorf("message UID %d: %w", msg.UID, storage.BodyReadError(err))
 	}
 	if len(data) == 0 {
 		s.WarnLog("S3 returned empty data", "uid", msg.UID, "s3_key", s3Key, "expected_size", msg.Size,

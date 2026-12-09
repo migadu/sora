@@ -854,6 +854,11 @@ func initializeServices(ctx context.Context, cfg config.Config, errorHandler *er
 
 		cleanupErrChan := make(chan error, 1)
 		deps.cleanupWorker = cleaner.New(deps.resilientDB, deps.storage, deps.cacheInstance, wakeInterval, gracePeriod, maxAgeRestriction, ftsRetention, healthStatusRetention, redirectRateWindow, cfg.Uploader.MaxAttempts, instanceLiveness, cleanupErrChan, cfg.S3.BodyDeletionProtocol)
+		if after := cfg.Cleanup.GetExpungeMissingBodiesAfterWithDefault(); after > 0 {
+			limit := cfg.Cleanup.GetExpungeMissingBodiesLimitWithDefault()
+			deps.cleanupWorker.SetMissingBodyExpunge(after, limit)
+			logger.Info("Cleanup: expunging messages whose body is missing from S3", "after", after, "limit", limit)
+		}
 		deps.ftsWorker = fts.NewWorker(deps.resilientDB)
 
 		// Start error listener for cleanup worker

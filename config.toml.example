@@ -688,6 +688,13 @@ instance_liveness_threshold = "7d" # How long an uploader instance must be silen
                                   # Keep it well above any reboot/maintenance window: reaping a node that is
                                   # merely rebooting deletes mail whose only copy is on its disk. An instance
                                   # that never heartbeats at all is treated as alive (never reaped).
+#expunge_missing_bodies_after = "7d" # Expunge messages whose body IMAP/POP3/HTTP readers found missing from S3
+                                  # (the missing_bodies table) once the first miss is this old. Off when unset
+                                  # or "0"; at least "1h" otherwise. Each body is checked again with a HEAD and
+                                  # acted on only if another stored body of the account is in S3. Clients delete
+                                  # the expunged messages. See sora-admin verify missing-bodies.
+#expunge_missing_bodies_limit = 100 # Most records one cycle acts on. A cycle that finds more expunges nothing
+                                  # and logs an error: that many at once is more likely an S3 fault.
 
 # EXTERNAL RELAY CONFIGURATION
 # =============================================================================

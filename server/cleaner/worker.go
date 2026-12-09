@@ -109,11 +109,16 @@ type CleanupWorker struct {
 	redirectLogRetention  time.Duration // The redirect rate window or grace_period, whichever is longer
 	uploadMaxAttempts     int           // Uploader max_attempts: an upload is only given up on beyond it
 	instanceLiveness      time.Duration // Silence after which an uploader instance counts as gone
-	stopCh                chan struct{}
-	errCh                 chan<- error
-	wg                    sync.WaitGroup
-	mu                    sync.Mutex
-	running               bool
+	// The missing-body expunge (expungeMissingBodies): off while missingBodiesAfter is 0.
+	missingBodies      missingBodyStore
+	missingBodyObjects objectExister
+	missingBodiesAfter time.Duration
+	missingBodiesLimit int
+	stopCh             chan struct{}
+	errCh              chan<- error
+	wg                 sync.WaitGroup
+	mu                 sync.Mutex
+	running            bool
 }
 
 // New creates a new CleanupWorker. redirectRateWindow is the longest redirect rate
@@ -154,9 +159,20 @@ func New(rdb *resilient.ResilientDatabase, s3 *storage.S3Storage, cache *cache.C
 		redirectLogRetention:  redirectLogRetention,
 		uploadMaxAttempts:     uploadMaxAttempts,
 		instanceLiveness:      instanceLiveness,
+		missingBodies:         rdb,
+		missingBodyObjects:    resilientS3,
 		stopCh:                make(chan struct{}),
 		errCh:                 errCh,
 	}
+}
+
+// SetMissingBodyExpunge turns on the expunge of messages whose body readers found
+// missing from S3 (expungeMissingBodies): a missing_bodies record first seen more than
+// after ago is acted on, at most limit of them per cycle. An after of 0 turns it off,
+// which is the default. Call it before Start.
+func (w *CleanupWorker) SetMissingBodyExpunge(after time.Duration, limit int) {
+	w.missingBodiesAfter = after
+	w.missingBodiesLimit = limit
 }
 
 func (w *CleanupWorker) Start(ctx context.Context) error {
@@ -462,6 +478,18 @@ func (w *CleanupWorker) runOnce(ctx context.Context) error {
 		}
 	}
 
+	// Expunge the messages whose body readers found missing from S3, when turned on
+	// ([cleanup] expunge_missing_bodies_after). Every check it makes is a HEAD, so it
+	// waits for a healthy S3; it deletes no S3 object, only message rows.
+	var missingBodies missingBodyExpungeResult
+	if w.missingBodiesAfter > 0 && w.missingBodies != nil && w.missingBodyObjects != nil {
+		if !w.s3.IsHealthy() {
+			logger.Warn("Cleanup: Skipping missing-body expunge - S3 is unhealthy (circuit breaker open)")
+		} else {
+			missingBodies = expungeMissingBodies(ctx, w.missingBodies, w.missingBodyObjects, time.Now(), w.missingBodiesAfter, w.missingBodiesLimit)
+		}
+	}
+
 	if err := (&config.S3Config{BodyDeletionProtocol: w.bodyDeletionProtocol}).RequireBodyDeletionProtocol(); err != nil {
 		logger.Info("Cleanup: failed-upload and account/mailbox retirement deferred during the body-lock cutover", "reason", err)
 	} else {
@@ -698,7 +726,9 @@ func (w *CleanupWorker) runOnce(ctx context.Context) error {
 		"redirect_log", redirectCount,
 		"health_statuses", healthCount, "s3_objects", s3DeletedCount,
 		"orphan_fts_hashes", orphanHashCount, "finalized_accounts", finalizedAccountCount,
-		"fts_pruned", ftsPrunedCount)
+		"fts_pruned", ftsPrunedCount,
+		"missing_body_messages_expunged", missingBodies.Messages,
+		"missing_bodies_skipped", missingBodies.Skipped)
 
 	return nil
 }
