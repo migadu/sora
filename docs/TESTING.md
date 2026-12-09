@@ -38,7 +38,9 @@ For the code layout and conventions, see [HACKING.md](HACKING.md).
     their own (see [section 6.3](#63-databases-the-tests-create-themselves)), and the migrations
     run `CREATE EXTENSION IF NOT EXISTS` for `pg_trgm` and `btree_gin`. A superuser is simplest.
     Tests that create databases connect to the `postgres` database to do it, so keep that one.
-  - The database `sora_test_db` must exist. Nothing creates it for you:
+  - The database `sora_test_db`. The `integration-tests*` make targets create it when it does
+    not exist ([section 6.4](#64-make-reset-test-db)). Plain `go test` does not, so before
+    running tests that way on a fresh server, run `make reset-test-db` once, or:
 
     ```sh
     createdb -h localhost -U postgres sora_test_db
@@ -339,7 +341,7 @@ suffix, and create it when it does not exist. `<test db>` below is `sora_test_db
 | `<test db>_migrations` | `db/concurrent_migration_test.go` | Drops the schema, so that the next connection has to apply the migrations. |
 | `<test db>_uploader` | `db/upload_worker_test.go` | Truncates the tables before each test. |
 | `<test db>_admin` | the `cmd/sora-admin` integration tests | Several drop the whole schema. |
-| `<test db>_<name>` | other `db` tests (`_references`, `_stranded`, `_ftsqueue`, `_identity_...`, `_feed_...`), `server/credchanges`, `cmd/sora`, `pkg/resilient` (`_failover`), `scripts/reset-test-db` (`_reset`) and `integration_tests/delivery` (`_replica`) | They empty tables, run migrations, or query rows database-wide, so other tests' rows would disturb them. |
+| `<test db>_<name>` | other `db` tests (`_references`, `_stranded`, `_ftsqueue`, `_identity_...`, `_feed_...`), `server/credchanges`, `cmd/sora`, `pkg/resilient` (`_failover`), `scripts/reset-test-db` (`_reset`, `_reset_create`) and `integration_tests/delivery` (`_replica`) | They empty tables, run migrations, or query rows database-wide, so other tests' rows would disturb them. |
 | `<test db>_<name>_<nanoseconds>` | the lookup-cache tests of the proxies in `server/...proxy` | A fresh database per run, some as a primary and a replica copy of it. The test drops it when it ends. |
 | `sora_authfence_<nanoseconds>_<name>`, `sora_impdest_<nanoseconds>_<name>` | `pkg/resilient` authentication fence tests, `cmd/sora-admin` importer destination tests | The same: a fresh database per run, dropped at the end. These two names do not follow `SORA_TEST_DB_NAME`. |
 
@@ -349,7 +351,8 @@ This is why the `postgres` role must be allowed to create databases.
 
 `make reset-test-db` runs [`scripts/reset-test-db`](../scripts/reset-test-db/main.go). It:
 
-1. connects to the test database as `postgres` on `localhost:5432`;
+1. connects to the test database as `postgres` on `localhost:5432`, after creating it through the
+   `postgres` database if it does not exist;
 2. terminates every other connection to that database;
 3. drops the `pg_trgm` and `btree_gin` extensions and the `public` schema, and creates an empty
    `public` schema;
