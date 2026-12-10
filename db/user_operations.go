@@ -550,75 +550,95 @@ func (db *Database) MarkMessagesAsNotUploaded(ctx context.Context, s3Keys []stri
 // and causes a conservative skip, including when it belongs to another account.
 // The callback only checks existence: no body deletion or protocol activation occurs.
 func (d *Database) MarkMessagesAsNotUploadedIfAbsent(ctx context.Context, obj ContentObject, exists func(context.Context) (bool, error)) (int64, error) {
+	domains, localparts, hashes := []string{obj.S3Domain}, []string{obj.S3Localpart}, []string{obj.ContentHash}
+	r, err := d.repairAbsentObject(ctx, obj, exists, func(ctx context.Context, tx pgx.Tx) (int64, error) {
+		return markMessagesAsNotUploadedInTx(ctx, tx, domains, localparts, hashes)
+	}, markedUploadedForKeys, domains, localparts, hashes)
+	return r.Changed, err
+}
+
+// AbsentObjectRepair is what a guarded repair of the message rows of an object missing
+// from S3 did (MarkMessagesAsNotUploadedIfAbsent, ExpungeMessagesIfAbsent).
+type AbsentObjectRepair struct {
+	Changed int64 // message rows the repair changed
+	Pending bool  // an upload of the body is pending: nothing was changed
+	Present bool  // the object exists: nothing was changed
+}
+
+// repairAbsentObject is the guard of MarkMessagesAsNotUploadedIfAbsent, for repairs of
+// the message rows that point at obj while obj is missing from S3. Under obj's S3 object
+// lock, on one writable lock holder, it checks the body claims, gives up while an
+// upload of the hash is pending, and asks exists. While the object is absent it runs
+// pass, again after each pass that leaves a row matching left (a condition on messages
+// m over leftArgs), and commits.
+//
+// A COPY or MOVE within one account holds no body lock (lockS3SourceClaims), so one can
+// be open now. A pass waits for its source row, but with the snapshot it started with:
+// it cannot see the row that command commits meanwhile, which pass did not repair, and
+// a moved source is expunged by then and matches nothing. So read again after each
+// pass, until a fresh snapshot shows no row left. That is final: a command still open
+// then either locked its source before this transaction repaired it, and has therefore
+// committed, or waits for this transaction's row lock and will copy the row as
+// repaired.
+func (d *Database) repairAbsentObject(ctx context.Context, obj ContentObject, exists func(context.Context) (bool, error),
+	pass func(ctx context.Context, tx pgx.Tx) (int64, error), left string, leftArgs ...any) (AbsentObjectRepair, error) {
+	var r AbsentObjectRepair
 	if obj.S3Domain == "" || obj.S3Localpart == "" || obj.ContentHash == "" || exists == nil {
-		return 0, fmt.Errorf("invalid missing-object repair request")
+		return r, fmt.Errorf("invalid missing-object repair request")
 	}
 	lockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	lock, err := d.beginAdvisoryLockTx(lockCtx, pgx.ReadWrite)
 	if err != nil {
-		return 0, err
+		return r, err
 	}
 	defer lock.Release()
 	if err := lock.Lock(lockCtx, GetS3ObjectLockID(0, obj.ContentHash)); err != nil {
-		return 0, err
+		return r, err
 	}
 	guarded, done := lock.Guard(ctx)
 	defer done()
 	if err := lock.CheckS3BodyClaims(guarded, []string{obj.ContentHash}); err != nil {
-		return 0, err
+		return r, err
 	}
-	var pending bool
 	if err := lock.run(guarded, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pending_uploads WHERE content_hash=$1)`, obj.ContentHash).Scan(&pending)
+		return tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pending_uploads WHERE content_hash=$1)`, obj.ContentHash).Scan(&r.Pending)
 	}); err != nil {
-		return 0, err
+		return r, err
 	}
-	if pending {
-		return 0, nil
+	if r.Pending {
+		return r, nil
 	}
-	present, err := exists(guarded)
-	if err != nil || present {
-		return 0, err
+	if r.Present, err = exists(guarded); err != nil || r.Present {
+		return r, err
 	}
-	// A COPY or MOVE within one account holds no body lock (lockS3SourceClaims), so one
-	// can be open now. The repair waits for its source row, but with the snapshot it
-	// started with: it cannot see the row that command commits meanwhile, which stays
-	// marked uploaded, and a moved source is expunged by then and matches nothing. So
-	// read again after each pass, until a fresh snapshot shows no uploaded row of the
-	// key. That is final: a command still open then either locked its source before
-	// this transaction marked it, and has therefore committed, or waits for this
-	// transaction's row lock and will copy the row as marked.
-	domains, localparts, hashes := []string{obj.S3Domain}, []string{obj.S3Localpart}, []string{obj.ContentHash}
-	var count int64
 	if err := lock.run(guarded, func(ctx context.Context, tx pgx.Tx) error {
-		for pass := 0; pass < missingObjectRepairPasses; pass++ {
-			n, err := markMessagesAsNotUploadedInTx(ctx, tx, domains, localparts, hashes)
+		for range missingObjectRepairPasses {
+			n, err := pass(ctx, tx)
 			if err != nil {
 				return err
 			}
-			count += n
-			var left bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM messages m WHERE `+markedUploadedForKeys+`)`, domains, localparts, hashes).Scan(&left); err != nil {
+			r.Changed += n
+			var rowsLeft bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM messages m WHERE `+left+`)`, leftArgs...).Scan(&rowsLeft); err != nil {
 				return fmt.Errorf("failed to re-check messages marked uploaded: %w", err)
 			}
-			if !left {
+			if !rowsLeft {
 				return nil
 			}
 		}
 		return fmt.Errorf("messages of %s/%s/%s kept being copied or moved during the repair; run it again", obj.S3Domain, obj.S3Localpart, obj.ContentHash)
 	}); err != nil {
-		return 0, err
+		return AbsentObjectRepair{}, err
 	}
 	if err := lock.commit(guarded); err != nil {
-		return 0, fmt.Errorf("failed to commit missing-object repair: %w", err)
+		return AbsentObjectRepair{}, fmt.Errorf("failed to commit missing-object repair: %w", err)
 	}
-	return count, nil
+	return r, nil
 }
 
-// missingObjectRepairPasses bounds the passes of MarkMessagesAsNotUploadedIfAbsent. Each
-// pass after the first needs a COPY or MOVE of the body that was open during the one
-// before it.
+// missingObjectRepairPasses bounds the passes of repairAbsentObject. Each pass after the
+// first needs a COPY or MOVE of the body that was open during the one before it.
 const missingObjectRepairPasses = 16
 
 // markedUploadedForKeys selects the live rows m of the S3 keys ($1, $2, $3: domains,

@@ -55,6 +55,8 @@ func handleVerifyCommand(ctx context.Context) {
 		handleVerifyHash(ctx)
 	case "body-deletions":
 		handleVerifyBodyDeletions(ctx)
+	case "missing-bodies":
+		handleVerifyMissingBodies(ctx)
 	case "help", "--help", "-h":
 		printVerifyUsage()
 	default:
@@ -73,6 +75,7 @@ Usage:
 Subcommands:
   s3       Verify S3 storage consistency for a user
   body-deletions  List/reconcile durable body-deletion quarantine
+  missing-bodies  List/expunge messages whose body clients found missing from S3
   hash     Verify a specific content hash exists in S3 and is intact (download + decrypt + re-hash)
 
 Examples:
@@ -80,6 +83,7 @@ Examples:
   sora-admin verify s3 --email user@example.com --show-missing --config config.toml
   sora-admin verify s3 --email user@example.com --fix-orphaned --dry-run --config config.toml
   sora-admin verify body-deletions --config config.toml
+  sora-admin verify missing-bodies --config config.toml
   sora-admin verify hash --hash 31feeacf... --email user@example.com --config config.toml
 
 Use 'sora-admin verify <subcommand> --help' for detailed help.

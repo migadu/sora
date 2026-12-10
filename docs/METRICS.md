@@ -286,6 +286,8 @@ See [DATABASE.md](DATABASE.md).
 | `sora_s3_upload_attempts_total` | counter | `result` | Upload attempts by the uploader. `result`: `success`, `failure`. |
 | `sora_storage_errors_total` | counter | `operation`, `error_type` | Failed S3 PUT attempts by cause: `timeout`, `canceled`, `access_denied`, `not_found`, `throttled`, `network_error`, `encryption_error`, `unknown`. |
 | `sora_storage_retries_total` | counter | `operation` | S3 attempts repeated after a failure that can be retried (a 5xx answer, a timeout, a connection error). `operation` as in `sora_s3_operations_total`. A rising rate means S3 is flaky even when `sora_s3_operations_total{status="error"}` stays flat. |
+| `sora_missing_bodies_recorded_total` | counter | `protocol` | Reads of a message marked uploaded whose body S3 does not have (NoSuchKey), each recorded in the `missing_bodies` table. `protocol`: `imap`, `pop3`, `userapi`. One message read by many clients counts many times. See [ADMIN_CLI.md](ADMIN_CLI.md#verify-missing-bodies). |
+| `sora_missing_body_expunges_total` | counter | `result` | What the cleaner did with `missing_bodies` records when `[cleanup] expunge_missing_bodies_after` is set. `result`: `expunged` (the messages were expunged), `cleared` (the body is in S3 again; record dropped), `skipped` (left for a later cycle or the operator), `refused` (a cycle found more records due than `expunge_missing_bodies_limit` and acted on none). See [STORAGE.md](STORAGE.md#missing-bodies). |
 
 See [STORAGE.md](STORAGE.md).
 
@@ -487,6 +489,8 @@ start from what your graphs show on a normal day.
 | S3 errors | `sum by (instance) (rate(sora_s3_operations_total{status="error"}[5m])) / sum by (instance) (rate(sora_s3_operations_total[5m])) > 0.05` | More than 5% of S3 operations fail (example). |
 | Database pool near its limit | `increase(sora_db_pool_exhaustion_total[15m]) > 0` | A pool was more than 95% in use. |
 | Search indexing falls behind | `max(sora_fts_queue_depth) > 50000` for 30m (example) | New mail is missing from search results. |
+| Message bodies missing from S3 | `sum(increase(sora_missing_bodies_recorded_total[1h])) > 0` | Clients read messages whose body S3 does not have; they see them empty. Run `sora-admin verify missing-bodies`. |
+| Missing-body expunge refused | `increase(sora_missing_body_expunges_total{result="refused"}[2h]) > 0` | More bodies went missing than `expunge_missing_bodies_limit`: check S3 before anything else. |
 | Account purges are stuck | `max(sora_account_purge_oldest_pending_seconds) > 3600` | No node with object storage is picking up purge requests, or body deletion is still paused (`[s3] body_deletion_protocol`, see [OPERATIONS.md](OPERATIONS.md#16-message-body-deletion)). |
 | Relay queue backs up | `max by (instance) (sora_relay_queue_depth{state="pending"}) > 1000` for 15m | Redirects and vacation replies wait. Same limit as the `relay_queue` health check. |
 | Relay failures | `sum by (instance) (rate(sora_relay_delivery_total{result=~"temporary_failure\|permanent_failure"}[15m])) > 0` | The relay is refusing mail. |
@@ -524,6 +528,10 @@ messages point at trouble that a metric shows late or not at all.
 | `Database query circuit breaker state changed`, `Database write circuit breaker state changed` | INFO | A database breaker opened or closed. |
 | `S3 GET circuit breaker changed`, `S3 PUT circuit breaker changed`, `S3 DELETE circuit breaker changed` | INFO | An S3 breaker opened or closed. |
 | `Cleanup: Skipping failed upload cleanup - S3 is unhealthy (circuit breaker open). ...` | WARN | The cleaner holds back while S3 is failing. |
+| `message marked uploaded but missing from S3 (NoSuchKey)`, `HTTP Mail API: message marked uploaded but its object is missing or corrupt` | WARN | A message's body is not in S3 (IMAP, POP3; HTTP API). Recorded in `missing_bodies`; see `sora-admin verify missing-bodies`. |
+| `Cleanup: expunged messages whose body is missing from S3` | WARN | The cleaner expunged the messages of a missing body (`[cleanup] expunge_missing_bodies_after`). |
+| `Cleanup: missing body not expunged: ...` | WARN | The cleaner left a missing body alone, with the reason. |
+| `Cleanup: more missing bodies are due for expunge than expunge_missing_bodies_limit; none expunged. ...` | ERROR | Too many bodies missing at once to trust: check S3, then run `sora-admin verify missing-bodies`. |
 | `remotelookup: Circuit breaker state changed`, `remotelookup: Circuit breaker is open` | WARN | The lookup API is failing. |
 | `SMTP Relay: Circuit breaker is OPEN - skipping delivery`, `HTTP Relay: Circuit breaker is OPEN - skipping delivery` | WARN | The relay is failing. |
 | `command failed` | WARN | An IMAP command ended with a server error. |

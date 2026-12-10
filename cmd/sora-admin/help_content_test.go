@@ -14,6 +14,7 @@ func TestSubcommandHelpContent(t *testing.T) {
 		{"acl", "grant"}, {"acl", "revoke"}, {"acl", "list"},
 		{"relay", "stats"}, {"relay", "list"}, {"relay", "show"}, {"relay", "delete"}, {"relay", "requeue"},
 		{"import", "s3"},
+		{"verify", "missing-bodies"},
 	} {
 		t.Run(strings.Join(run, " "), func(t *testing.T) {
 			t.Parallel()

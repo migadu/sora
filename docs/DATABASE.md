@@ -45,6 +45,7 @@ by their BLAKE3 hash.
 | `messages_fts_v2` | Body search vectors. The only copy of this data; see [SEARCH.md](SEARCH.md#4-the-fts-table-and-the-fts-worker). |
 | `pending_uploads` | Bodies waiting to be uploaded to S3, with the node that owns each and its upload lease. |
 | `s3_body_delete_intents` | S3 deletes of message bodies that have been sent but not yet confirmed. A body with a row here is quarantined ([STORAGE.md](STORAGE.md#95-how-deletions-are-made-safe)). |
+| `missing_bodies` | Bodies a reader found missing from S3 (NoSuchKey) for an account's messages marked uploaded, with when and how often. `sora-admin verify missing-bodies` checks them again and expunges the messages ([ADMIN_CLI.md](ADMIN_CLI.md#verify-missing-bodies)); so does the cleaner when `[cleanup] expunge_missing_bodies_after` is set ([STORAGE.md](STORAGE.md#missing-bodies)). |
 | `instance_heartbeats` | When each uploader instance was last alive. |
 | `instance_sessions` | Open sessions each node reports, used to drain a backend for maintenance. |
 | `backend_maintenance` | Backends taken out of rotation ([PROXY.md](PROXY.md)). |

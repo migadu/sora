@@ -7,12 +7,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/migadu/sora/cache"
 	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/logger"
+	"github.com/migadu/sora/pkg/metrics"
 	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/storage"
 )
@@ -75,6 +77,9 @@ func (s *Server) loadMessageBody(ctx context.Context, message *db.DBMessage) ([]
 		if resilient.IsNotFoundError(err) || errors.Is(err, storage.ErrCorruptObject) {
 			logger.Warn("HTTP Mail API: message marked uploaded but its object is missing or corrupt",
 				"name", s.name, "content_hash", message.ContentHash, "s3_domain", message.S3Domain, "s3_localpart", message.S3Localpart, "error", err)
+			if resilient.IsNotFoundError(err) {
+				s.recordMissingBody(ctx, message)
+			}
 			return nil, bodyGone, err
 		}
 		return nil, bodyTransient, err
@@ -100,6 +105,28 @@ func (s *Server) loadMessageBody(ctx context.Context, message *db.DBMessage) ([]
 		return nil, bodyPending, nil
 	}
 	return nil, bodyGone, errors.New("body not on disk and not in S3")
+}
+
+// missingBodyRecordTimeout bounds the write that records a body missing from S3. It is
+// not cancelled with the request: a client that hangs up must not keep the loss
+// unrecorded.
+const missingBodyRecordTimeout = 5 * time.Second
+
+// recordMissingBody records the message's body, marked uploaded but missing from S3, in
+// missing_bodies, for sora-admin verify missing-bodies to clean up. The request is
+// answered 410 Gone whether or not the record is written.
+func (s *Server) recordMissingBody(ctx context.Context, message *db.DBMessage) {
+	if s.rdb == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), missingBodyRecordTimeout)
+	defer cancel()
+	obj := db.ContentObject{S3Domain: message.S3Domain, S3Localpart: message.S3Localpart, ContentHash: message.ContentHash}
+	metrics.MissingBodiesRecorded.WithLabelValues("userapi").Inc()
+	if err := s.rdb.RecordMissingBodyWithRetry(ctx, message.AccountID, obj); err != nil {
+		logger.Warn("HTTP Mail API: failed to record missing body", "name", s.name,
+			"content_hash", message.ContentHash, "error", err)
+	}
 }
 
 // readStagedBody reads the body from this node's upload staging spool, if it is there
@@ -164,7 +191,7 @@ func (s *Server) fetchBodyFromS3(ctx context.Context, message *db.DBMessage) ([]
 	defer reader.Close()
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		return nil, err
+		return nil, storage.BodyReadError(err)
 	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("S3 object %s is empty", key)

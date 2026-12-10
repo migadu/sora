@@ -837,7 +837,9 @@ The cycle runs at startup and then every `wake_interval` (default 1 hour). A val
 minute is raised to 1 minute. In order, one cycle:
 
 1. **Retention.** If `max_age_restriction` is set, expunges messages older than it (at most
-   30 seconds; see [9.4](#94-retention-with-max_age_restriction)).
+   30 seconds; see [9.4](#94-retention-with-max_age_restriction)). Then, if
+   `expunge_missing_bodies_after` is set and S3 is healthy, expunges the messages whose body
+   readers found missing (see [Missing bodies](#missing-bodies) below).
 2. **Failed uploads.** If S3 is healthy, reports stranded nodes and deletes unuploaded
    messages that can no longer be uploaded (see [section 10](#10-failed-uploads-and-lost-nodes)).
    If S3 is not healthy, logs `Cleanup: Skipping failed upload cleanup - S3 is unhealthy` and
@@ -875,8 +877,32 @@ and 9 are skipped and logged as such; every other step runs.
 
 The cycle ends with one summary line, `Cleanup: Cycle completed`, whose fields count what
 each step did: `failed_uploads`, `soft_deleted_accounts`, `vacation_responses`,
-`redirect_log`, `health_statuses`, `s3_objects`, `orphan_fts_hashes`, `finalized_accounts`
-and `fts_pruned`.
+`redirect_log`, `health_statuses`, `s3_objects`, `orphan_fts_hashes`, `finalized_accounts`,
+`fts_pruned`, `missing_body_messages_expunged` and `missing_bodies_skipped`.
+
+### Missing bodies
+
+When IMAP, POP3 or the HTTP API reads a message marked uploaded and S3 answers 404
+(NoSuchKey), the reader records the account and key in the `missing_bodies` table. Nothing
+acts on a record by default; `sora-admin verify missing-bodies` lists them and, with `--fix`,
+expunges the messages ([ADMIN_CLI.md](ADMIN_CLI.md#verify-missing-bodies)).
+
+With `[cleanup] expunge_missing_bodies_after` set, the cycle does the same for records whose
+first miss is older than it, and only when all of this holds:
+
+- No more than `expunge_missing_bodies_limit` (default 100) records are due. A cycle that finds
+  more acts on none and logs `Cleanup: more missing bodies are due for expunge than
+  expunge_missing_bodies_limit; none expunged`: that many at once is more likely S3 serving
+  the wrong bucket, or answering 404 during an outage, than lost mail.
+- A HEAD now answers 404 for the body, and a HEAD for the account's oldest other stored body
+  finds it. An account with no other body, or whose other body is missing too, is left for
+  the operator.
+- Under the body's lock, the body is still absent and no upload of it is pending.
+
+The messages are then expunged as an IMAP `EXPUNGE` would, so clients delete their copies,
+and the record is dropped. A body that is in S3 again keeps its messages and loses its
+record. An S3 error ends the step until the next cycle. The expunged messages go through the
+grace period like any other ([section 9](#9-two-phase-deletion)).
 
 Changes to `[cleanup]` need a restart. A SIGHUP logs
 `Config reload: [cleanup] changed but requires restart to take effect`.
@@ -1175,10 +1201,14 @@ An invalid duration or size in this section is logged as a warning and the defau
 | `health_status_retention` | duration | `"30d"` | Age at which health status rows are deleted. `"0"` keeps them. |
 | `instance_liveness_threshold` | duration | `"7d"` | How long a node must be silent before its unuploaded mail may be reaped. Must be positive. |
 | `purge_poll_interval` | duration | `"30s"` | How often the purge worker looks for accounts to purge. At least 5 seconds. |
+| `expunge_missing_bodies_after` | duration | off | Age of a body's first miss after which the cleaner expunges its messages ([Missing bodies](#missing-bodies)). At least 1 hour; `"0"` or empty is off. |
+| `expunge_missing_bodies_limit` | integer | `100` | Most missing bodies one cycle acts on; a cycle that finds more acts on none. |
 
 An invalid duration in this section is logged as a warning and the default is used. A
 negative `grace_period`, `max_age_restriction`, `fts_retention` or `health_status_retention`,
-and an `instance_liveness_threshold` of zero or less, are refused at start-up and by
+an `instance_liveness_threshold` of zero or less, an `expunge_missing_bodies_after` that does
+not parse or is under 1 hour (other than `"0"`), and a negative `expunge_missing_bodies_limit`
+are refused at start-up and by
 `sora-admin config validate` when the node has a mail backend (`imap`, `lmtp`, or `pop3`).
 
 ### `[metadata]`

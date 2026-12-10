@@ -768,7 +768,24 @@ type CleanupConfig struct {
 	// PurgePollInterval is how often the purge worker (on nodes with object storage)
 	// looks for accounts marked for purging.
 	PurgePollInterval string `toml:"purge_poll_interval"`
+	// ExpungeMissingBodiesAfter turns on the cleaner's expunge of the messages whose body
+	// readers recorded missing from S3 (missing_bodies), for records first seen longer
+	// ago than this. Empty, the default, leaves it off: sora-admin verify missing-bodies
+	// --fix is then the only way they are expunged.
+	ExpungeMissingBodiesAfter string `toml:"expunge_missing_bodies_after"`
+	// ExpungeMissingBodiesLimit is the most records one cleaner run acts on. A run that
+	// finds more expunges nothing: that many bodies missing at once is more likely an S3
+	// fault (a wrong bucket, a provider answering 404) than lost mail.
+	ExpungeMissingBodiesLimit int `toml:"expunge_missing_bodies_limit"`
 }
+
+// MinExpungeMissingBodiesAfter is the shortest expunge_missing_bodies_after: a shorter
+// one, such as a unit typed wrong, would expunge on the first miss. DefaultExpungeMissingBodiesLimit
+// is the expunge_missing_bodies_limit of an unset or zero key.
+const (
+	MinExpungeMissingBodiesAfter     = time.Hour
+	DefaultExpungeMissingBodiesLimit = 100
+)
 
 // The cleaner raises a shorter wake_interval, and the purge worker a shorter
 // purge_poll_interval, to these.
@@ -845,6 +862,20 @@ func (c *CleanupConfig) Validate() error {
 	}
 	if d, err := helpers.ParseDuration(c.InstanceLivenessThreshold); err == nil && d <= 0 {
 		return fmt.Errorf("instance_liveness_threshold must be positive, got %q", c.InstanceLivenessThreshold)
+	}
+	// expunge_missing_bodies_after expunges mail, so a value that is set but cannot be
+	// used is refused rather than turned into some default; "0" is off, like "".
+	if v := c.ExpungeMissingBodiesAfter; v != "" {
+		d, err := helpers.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("expunge_missing_bodies_after: %v", err)
+		}
+		if d != 0 && d < MinExpungeMissingBodiesAfter {
+			return fmt.Errorf("expunge_missing_bodies_after must be 0 (off) or at least %s, got %q", MinExpungeMissingBodiesAfter, v)
+		}
+	}
+	if c.ExpungeMissingBodiesLimit < 0 {
+		return fmt.Errorf("expunge_missing_bodies_limit must not be negative, got %d", c.ExpungeMissingBodiesLimit)
 	}
 	return nil
 }
@@ -3132,6 +3163,37 @@ func (c *CleanupConfig) GetHealthStatusRetentionWithDefault() time.Duration {
 		return 30 * 24 * time.Hour
 	}
 	return retention
+}
+
+// GetExpungeMissingBodiesAfterWithDefault returns expunge_missing_bodies_after, or 0
+// (off) when it is unset, does not parse or is below MinExpungeMissingBodiesAfter.
+// Validate refuses the last two at startup; this is the safety net, and it fails off.
+func (c *CleanupConfig) GetExpungeMissingBodiesAfterWithDefault() time.Duration {
+	if c.ExpungeMissingBodiesAfter == "" {
+		return 0
+	}
+	d, err := helpers.ParseDuration(c.ExpungeMissingBodiesAfter)
+	if err != nil {
+		warnf("Failed to parse cleanup expunge_missing_bodies_after: %v, leaving the missing-body expunge off", err)
+		return 0
+	}
+	if d <= 0 {
+		return 0
+	}
+	if d < MinExpungeMissingBodiesAfter {
+		warnf("cleanup expunge_missing_bodies_after must be at least %s, got %s, leaving the missing-body expunge off", MinExpungeMissingBodiesAfter, d)
+		return 0
+	}
+	return d
+}
+
+// GetExpungeMissingBodiesLimitWithDefault returns expunge_missing_bodies_limit, or
+// DefaultExpungeMissingBodiesLimit when it is unset or not positive.
+func (c *CleanupConfig) GetExpungeMissingBodiesLimitWithDefault() int {
+	if c.ExpungeMissingBodiesLimit <= 0 {
+		return DefaultExpungeMissingBodiesLimit
+	}
+	return c.ExpungeMissingBodiesLimit
 }
 
 func (c *CleanupConfig) GetInstanceLivenessThresholdWithDefault() time.Duration {

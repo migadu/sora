@@ -130,6 +130,7 @@ config file must contain.
 | `verify s3` | yes | yes | | |
 | `verify hash` | optional | yes | | `--download` targets |
 | `verify body-deletions` | yes | with `--reconcile` | | |
+| `verify missing-bodies` | yes | yes (HEAD only) | | |
 | `uploader status` | yes | for the failed-uploads list | | |
 | `uploader resolve` | yes | yes | | this host's upload spool (`[uploader] path`) |
 | `cache stats`, `cache purge` | | | | this host's `[local_cache] path` |
@@ -916,6 +917,59 @@ downloads and checks every key that a message still needs (restore a missing or 
 a trusted copy first), deletes the keys nothing needs, and then clears that one intent. Any
 failure leaves the intent in place.
 
+### verify missing-bodies
+
+Lists, and on request cleans up, the message bodies that clients found missing. When IMAP, POP3
+or the HTTP API reads a message marked uploaded and S3 answers 404 (NoSuchKey), the body is gone.
+The reader answers as before: IMAP FETCH with empty sections, so a client's batch of messages
+still loads; POP3 RETR/TOP with `-ERR Message not available`; the HTTP API with `410 Gone`. It
+also records the account and S3 key in the `missing_bodies` table, with when and how often it was
+seen. By default nothing acts on a record by itself: a provider that answers 404 during an
+outage, or a config that points at the wrong bucket, would otherwise expunge mail that still
+exists. `[cleanup] expunge_missing_bodies_after` has the cleaner expunge them once they are
+old enough, with further checks ([STORAGE.md](STORAGE.md#missing-bodies)); this command still
+handles what it leaves.
+
+```sh
+sora-admin --config config.toml verify missing-bodies
+sora-admin --config config.toml verify missing-bodies --email user@example.com --fix
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--email` | | Only the bodies recorded for this account. Without it, every account's. |
+| `--fix` | `false` | Expunge the messages whose body is still missing and drop their records. Without it the command only checks and lists, and changes nothing. |
+| `--allow-account-wide-loss` | `false` | With `--fix` and one `--email`, allow repair when no other body of that account is present in S3. Requires both flags; an all-account repair cannot use it. |
+
+Before `--fix` changes anything, the configured bucket must answer `HeadBucket`. For each missing
+body, another stored body of the same account must also answer HEAD as present. These checks stop
+a nonexistent or incorrect bucket, or a provider answering 404 for all of an account's objects,
+from turning into a mass expunge. Accounts without that proof are skipped. After confirming known
+account-wide loss, the scoped `--allow-account-wide-loss` override permits repairing one named
+account without the second check; bucket validation still applies.
+
+Each record gets a HEAD request and is printed with its account, key, first and last time seen,
+how often, and the result: `missing`, `in S3 again`, or `HEAD failed`. Under it are the account's
+live messages that use the key (mailbox, UID, date, subject, size): the ones `--fix` would
+expunge.
+
+With `--fix`, for each record that was checked:
+
+- **Still missing:** the messages are expunged as an IMAP `EXPUNGE` would, so connected and
+  syncing clients drop them (QRESYNC clients get `VANISHED`), and the record is dropped. They can
+  be restored with `messages restore` within `[cleanup] grace_period`, though without a body; the
+  cleaner deletes them after it. The check is repeated under the body's lock right before the
+  expunge, and a message whose upload is still pending is left alone, so a body that lands in the
+  meantime keeps its messages.
+- **In S3 again:** the messages are left alone and the record is dropped.
+- **Upload pending:** nothing changes and the record stays.
+- **Account not proven healthy:** nothing changes and the record stays; use the single-account override only after confirming account-wide loss.
+- **HEAD failed:** nothing changes and the record stays.
+
+Run it while S3 is healthy. The command exits `1` when a record could not be checked or repaired,
+`0` otherwise. Unlike `verify s3 --fix-missing`, which sets `uploaded = false` and lets the cleaner
+delete the rows later without an expunge clients are told about, this command expunges.
+
 ---
 
 ## 12. uploader
@@ -1415,6 +1469,7 @@ time. Neither needs a config file.
 | `verify s3 --fix-orphaned` | S3 objects that no message uses, expunged or not. | None. | None; try `--dry-run` first. |
 | `verify s3 --fix-missing` | Sets `uploaded = false` on messages with no object. | None. | None; try `--dry-run` first. |
 | `verify body-deletions --reconcile` | Body keys that nothing needs, and the deletion intent. | None. | `--storage-drained` flag required. |
+| `verify missing-bodies --fix` | Expunges messages whose body S3 no longer has. | `messages restore` within the grace period (the body stays lost). | `--fix` flag required; run without it first. |
 | `import rekey --delete-old-objects` | Old SHA-256-keyed objects that nothing references any more. | None. | None; try `--dry-run` first. |
 | `uploader resolve` | `[DELETE]`: message rows whose body is in neither S3 nor the spool. | None. | None; try `--dry-run` first. |
 | `cache purge` | The local cache of this host. | Refills from S3. | `(y/N)` prompt unless `--confirm`. |
