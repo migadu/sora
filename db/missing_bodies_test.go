@@ -121,7 +121,9 @@ func TestExpungeMessagesIfAbsentOtherAccount(t *testing.T) {
 // the missing body itself or another body recorded missing.
 func TestOldestOtherUploadedObject(t *testing.T) {
 	db, _, accountID, inboxID := setupCleanerTestDatabase(t)
-	defer db.Close()
+	// A cleanup, not a defer: cleanups run after the test's defers, last registered
+	// first, so this one closes the database after the record cleanups below.
+	t.Cleanup(db.Close)
 	otherDB, _, otherAccountID, otherInboxID := setupCleanerTestDatabase(t)
 	otherDB.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -153,7 +155,7 @@ func TestOldestOtherUploadedObject(t *testing.T) {
 	age(archived, 2*24*time.Hour)
 	age(lost, 24*time.Hour)
 	require.NoError(t, db.RecordMissingBody(ctx, accountID, recorded))
-	t.Cleanup(func() { _ = db.DeleteMissingBody(context.Background(), accountID, recorded) })
+	t.Cleanup(func() { dropMissingBody(t, db, accountID, recorded) })
 
 	want := func(expected *ContentObject) {
 		t.Helper()
@@ -186,7 +188,7 @@ func TestOldestOtherUploadedObject(t *testing.T) {
 // for at most limit of them.
 func TestListMissingBodiesFirstSeenBefore(t *testing.T) {
 	db, _, accountID, _ := setupCleanerTestDatabase(t)
-	defer db.Close()
+	t.Cleanup(db.Close) // runs after the record cleanups below (see TestOldestOtherUploadedObject)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -199,7 +201,7 @@ func TestListMissingBodiesFirstSeenBefore(t *testing.T) {
 	for hash, at := range firstSeen {
 		obj := ContentObject{S3Domain: "domain", S3Localpart: "part", ContentHash: hash}
 		require.NoError(t, db.RecordMissingBody(ctx, accountID, obj))
-		t.Cleanup(func() { _ = db.DeleteMissingBody(context.Background(), accountID, obj) })
+		t.Cleanup(func() { dropMissingBody(t, db, accountID, obj) })
 		_, err := db.GetWritePool().Exec(ctx, `UPDATE missing_bodies SET first_seen_at = $3 WHERE account_id = $1 AND content_hash = $2`, accountID, hash, at)
 		require.NoError(t, err)
 	}
@@ -213,13 +215,30 @@ func TestListMissingBodiesFirstSeenBefore(t *testing.T) {
 		return hashes
 	}
 
-	due, err := db.ListMissingBodiesFirstSeenBefore(ctx, time.Now().Add(-24*time.Hour), 1000)
+	cutoff := time.Now().Add(-24 * time.Hour)
+	due, err := db.ListMissingBodiesFirstSeenBefore(ctx, cutoff, 1000)
 	require.NoError(t, err)
 	require.Equal(t, []string{"ancient_" + suffix, "old_" + suffix}, mine(due), "fresh records are not due; oldest first")
+	for _, b := range due {
+		if b.AccountID == accountID {
+			require.EqualValues(t, 1, b.SeenCount)
+		}
+	}
 
-	due, err = db.ListMissingBodiesFirstSeenBefore(ctx, time.Now().Add(-24*time.Hour), 1)
+	// At most limit records, the oldest first. The test database is shared, so another
+	// test's record may be older than ours and come first, but a newer one never does.
+	due, err = db.ListMissingBodiesFirstSeenBefore(ctx, cutoff, 1)
 	require.NoError(t, err)
 	require.Len(t, due, 1)
-	require.Equal(t, "ancient_"+suffix, due[0].Object.ContentHash)
-	require.EqualValues(t, 1, due[0].SeenCount)
+	oldest := firstSeen["ancient_"+suffix]
+	require.False(t, due[0].FirstSeenAt.After(oldest), "limit 1 returned a record first seen %s, after the oldest due one (%s)", due[0].FirstSeenAt, oldest)
+}
+
+// dropMissingBody removes a record a test made. It runs as a cleanup, so the database
+// must still be open: register db.Close as a cleanup before this one.
+func dropMissingBody(t *testing.T, db *Database, accountID int64, obj ContentObject) {
+	t.Helper()
+	if err := db.DeleteMissingBody(context.Background(), accountID, obj); err != nil {
+		t.Errorf("cleanup: %v", err)
+	}
 }
