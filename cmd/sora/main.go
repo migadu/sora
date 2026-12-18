@@ -2411,8 +2411,27 @@ func startDynamicHTTPAdminAPIServer(ctx context.Context, deps *serverDependencie
 	}
 
 	options := buildAdminAPIServerOptions(deps, serverConfig)
-	if options.Uploader == nil {
+	if deps.resilientDB == nil {
+		// The node connects to no database: this server's remote_lookup answers for every
+		// user (config.ServerConfig.NeedsDatabase).
+		logger.Warn("HTTP Admin API: no database on this node; only the endpoints that read this node's memory are served, the others answer 503", "name", serverConfig.Name)
+	} else if options.Uploader == nil {
 		logger.Warn("HTTP Admin API: no upload worker on this node (no imap, pop3 or lmtp server), POST /admin/mail/deliver will answer 503", "name", serverConfig.Name)
+	}
+
+	// The server's own remote lookup resolves the account an address names for kicks and
+	// connection listings, as the proxies resolve it at login.
+	accountLookup, err := proxy.InitializeRemoteLookup("admin", serverConfig.RemoteLookup, 0)
+	if err != nil {
+		errChan <- fmt.Errorf("HTTP Admin API %s: remote_lookup: %w", serverConfig.Name, err)
+		return
+	}
+	if accountLookup != nil {
+		options.AccountLookup = accountLookup
+		if healthChecker, ok := accountLookup.(health.RemoteLookupHealthChecker); ok {
+			deps.healthIntegration.RegisterRemoteLookupCheck(healthChecker, serverConfig.Name)
+			logger.Info("Registered remotelookup health check for HTTP Admin API", "name", serverConfig.Name)
+		}
 	}
 
 	srv, err := adminapi.New(deps.resilientDB, options)

@@ -384,8 +384,9 @@ func handlerRequestFields(t *testing.T, fn *ast.FuncDecl, request any) []string 
 }
 
 // These operations answer JSON objects built in the handler, not typed structs, so the
-// wire format is pinned to the handler's source: the status codes it and the access
-// middleware answer with and the keys each body can carry must be what the spec
+// wire format is pinned to the handler's source: the status codes it, the access
+// middleware and, for an operation on the database, requireDatabase answer with and
+// the keys each body can carry must be what the spec
 // documents, the query parameters it reads must be the operation's, and the request
 // fields it reads the request schema's. The spec had documented keys no handler sent
 // (connections_marked, email), left out keys the handlers send (instance_id, since,
@@ -397,16 +398,17 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 		method, path string
 		handlers     []string
 		request      any
+		database     bool // the route wraps the handler in requireDatabase
 	}{
-		{"POST", "/connections/kick", []string{"handleKickConnections"}, KickConnectionsRequest{}},
-		{"POST", "/accounts/{email}/credentials", []string{"handleAddCredential"}, AddCredentialRequest{}},
-		{"DELETE", "/accounts/{email}", []string{"handleDeleteAccount", "handlePurgeAccount"}, nil},
-		{"POST", "/accounts/{email}/messages/restore", []string{"handleRestoreMessages"}, nil},
-		{"DELETE", "/credentials/{email}", []string{"handleDeleteCredential"}, nil},
-		{"GET", "/usage/accounts", []string{"handleAccountUsage"}, nil},
-		{"GET", "/cache/metrics", []string{"handleCacheMetrics"}, nil},
-		{"GET", "/uploader/status", []string{"handleUploaderStatus"}, nil},
-		{"GET", "/uploader/failed", []string{"handleFailedUploads"}, nil},
+		{"POST", "/connections/kick", []string{"handleKickConnections"}, KickConnectionsRequest{}, false},
+		{"POST", "/accounts/{email}/credentials", []string{"handleAddCredential"}, AddCredentialRequest{}, true},
+		{"DELETE", "/accounts/{email}", []string{"handleDeleteAccount", "handlePurgeAccount"}, nil, true},
+		{"POST", "/accounts/{email}/messages/restore", []string{"handleRestoreMessages"}, nil, true},
+		{"DELETE", "/credentials/{email}", []string{"handleDeleteCredential"}, nil, true},
+		{"GET", "/usage/accounts", []string{"handleAccountUsage"}, nil, true},
+		{"GET", "/cache/metrics", []string{"handleCacheMetrics"}, nil, true},
+		{"GET", "/uploader/status", []string{"handleUploaderStatus"}, nil, true},
+		{"GET", "/uploader/failed", []string{"handleFailedUploads"}, nil, true},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			op := openAPIOperation(t, tc.method, tc.path)
@@ -416,7 +418,11 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 			}
 
 			documented := openAPIResponses(t, op)
-			written := handlerResponses(t, append(accessMiddleware(t), fns...)...)
+			answering := accessMiddleware(t)
+			if tc.database {
+				answering = append(answering, handlerFunc(t, "requireDatabase"))
+			}
+			written := handlerResponses(t, append(answering, fns...)...)
 			var codes []string
 			for code := range written {
 				codes = append(codes, code)

@@ -1257,8 +1257,9 @@ Which servers make a node connect to PostgreSQL:
 | Server | Needs the database |
 |---|---|
 | `imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy` | unless it has an enabled remote lookup with `lookup_local_users = false` |
+| `http_admin_api` | unless it has its own enabled remote lookup with `lookup_local_users = false` ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)) |
 | `user_api_proxy` | only with a remote lookup that has `lookup_local_users = true` |
-| `http_admin_api`, and every backend server | always |
+| every backend server | always |
 
 A node where no server needs it can leave `[database]` out. It logs
 `Skipping database initialization - no server on this node queries it`.
@@ -1269,9 +1270,12 @@ On a node without database access:
 - `[auth_cache]` is not used.
 
 An `http_admin_api` server on a proxy node lets you see the proxies' backend health with
-`sora-admin health status --backends`, since that state lives in the proxy process. The Admin
-API needs the database, so such a node connects to PostgreSQL, and then also honors backend
-maintenance.
+`sora-admin health status --backends`, since that state lives in the proxy process. With its own
+`[server.remote_lookup]` (and `lookup_local_users = false`) it needs no database: it lists and
+kicks sessions, asking the lookup which account an address belongs to, and answers `503` for the
+endpoints that manage accounts ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)).
+Without that block the Admin API needs the database, so such a node connects to PostgreSQL, and
+then also honors backend maintenance.
 
 Sora treats the database as not configured when `[database.write]` and `[database.read]` are absent
 or have empty `hosts`. A node that needs the database while it is not configured refuses to start,

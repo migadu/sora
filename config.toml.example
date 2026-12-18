@@ -2458,6 +2458,16 @@ proxy_protocol_timeout = "5s"
 #       node also has an imap, pop3 or lmtp server; elsewhere it answers 503 (a start-up warning says so)
 # NOTE: When tls=true and the global [tls] section is enabled, its certificate is used (tls_cert_file/tls_key_file are ignored)
 
+# [OPTIONAL] On a proxy node whose users all come from a remote lookup, the Admin API can run
+# without a database: give it the lookup the proxies use. It then lists and kicks sessions (asking
+# the lookup which account an alias belongs to) and shows proxy backend health; the endpoints that
+# manage accounts answer 503. With lookup_local_users = true it needs the database as before.
+# [server.remote_lookup]
+# enabled = true
+# url = "https://auth-api.example.com/lookup?email=$email"
+# auth_token = ""
+# timeout = "5s"
+
 
 # HTTP USER API SERVER EXAMPLE
 # =============================================================================

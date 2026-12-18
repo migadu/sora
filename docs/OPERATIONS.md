@@ -123,7 +123,8 @@ Sora starts in this order. A failure in any step ends the process with status 1,
       PostgreSQL. A node with `managesieve`, `http_admin_api` or `http_user_api` needs PostgreSQL,
       and `http_user_api` also uses S3 to serve message bodies. A proxy needs PostgreSQL when it
       checks passwords in the database (no remote lookup, or
-      `[server.remote_lookup] lookup_local_users = true`). Step 3 has checked that what it needs is
+      `[server.remote_lookup] lookup_local_users = true`), and so does an `http_admin_api` without
+      its own remote lookup of that kind ([ADMIN_API.md](ADMIN_API.md#21-without-a-database)). Step 3 has checked that what it needs is
       configured. A node with an `imap`, `pop3` or `lmtp` server and the default `[uploader] path`
       then checks that the old default spool, `/tmp/sora/uploads`, as this process sees it,
       holds no staged body. A unit with a private `/tmp` cannot see the host's old spool, so

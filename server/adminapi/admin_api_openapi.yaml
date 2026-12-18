@@ -74,6 +74,18 @@ components:
               summary: Client address not in allowed_hosts
               value:
                 error: "Host not allowed"
+    NoDatabase:
+      description: >-
+        This node has no database: its Admin API has its own remote_lookup with
+        lookup_local_users = false, and no other server on the node needs one. Only the
+        endpoints that read the node's memory are served. No Retry-After: waiting does not
+        give the node a database.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "Not available on this node: no database"
 
   # Reusable schemas
   schemas:
@@ -1064,6 +1076,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /usage/accounts:
     get:
@@ -1159,6 +1173,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
   /accounts:
     post:
       tags:
@@ -1278,6 +1294,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /accounts/{email}:
     get:
@@ -1321,6 +1339,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
     put:
       tags:
         - Account Management
@@ -1405,6 +1425,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
     delete:
       tags:
         - Account Management
@@ -1483,6 +1505,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /accounts/{email}/restore:
     post:
@@ -1534,6 +1558,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /accounts/{email}/exists:
     get:
@@ -1571,6 +1597,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /accounts/{email}/quota:
     get:
@@ -1614,6 +1642,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
     put:
       tags:
         - Account Management
@@ -1681,6 +1711,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /accounts/{email}/messages/deleted:
     get:
@@ -1789,6 +1821,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /accounts/{email}/messages/restore:
     post:
@@ -1884,6 +1918,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /accounts/{email}/credentials:
     get:
@@ -1941,6 +1977,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
     post:
       tags:
         - Account Management
@@ -2041,6 +2079,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /credentials/{email}:
     get:
@@ -2085,6 +2125,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
     delete:
       tags:
         - Credential Management
@@ -2136,6 +2178,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /connections:
     get:
@@ -2815,6 +2859,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /cache/purge:
     post:
@@ -2906,6 +2952,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /uploader/failed:
     get:
@@ -2960,6 +3008,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /auth/stats:
     get:
@@ -3125,6 +3175,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /health/servers/{hostname}:
     get:
@@ -3163,6 +3215,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /health/servers/{hostname}/components/{component}:
     get:
@@ -3210,6 +3264,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /proxy/backends:
     get:
@@ -3380,6 +3436,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /mailboxes/acl/revoke:
     post:
@@ -3457,6 +3515,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /mailboxes/acl:
     get:
@@ -3533,6 +3593,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /mail/deliver:
     post:
@@ -3665,7 +3727,9 @@ paths:
             Not deliverable now; retry after the Retry-After header. Sent when this backend is in
             maintenance or this node has no upload worker (no imap, pop3 or lmtp server
             configured), both with an Error body, and when the only recipient failed for a
-            server-side reason (DeliverMailResponse with transient set on the recipient).
+            server-side reason (DeliverMailResponse with transient set on the recipient). On a
+            node without a database it is the NoDatabase answer instead, without Retry-After:
+            `{"error": "Not available on this node: no database"}`.
           headers:
             Retry-After:
               schema:

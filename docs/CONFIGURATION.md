@@ -232,7 +232,7 @@ that cannot be read or parsed has no `[logging]` to follow: that error goes to s
 | A server's `auth_rate_limit` has a negative count or duration, or a `delay_multiplier` that is negative, `nan` or `inf` | `server "<name>": auth_rate_limit.<key> must not be negative, got <value>` or `server "<name>": auth_rate_limit.delay_multiplier must be a finite number, got <value>` |
 | An `lmtp` or `http_admin_api` server has a `limits.redirect_rate_window` of zero or less | `server "<name>": limits.redirect_rate_window must be positive, got "<value>" (set limits.redirect_rate_limit = 0 to disable the limit)` |
 | A proxy server has a `remote_port` that is not a port number | `server "<name>": invalid remote_port: ...` |
-| A proxy server has `remote_lookup` enabled without a `url`; with a `url` that is not an absolute `http://` or `https://` URL with a host, has `$email` or `$ip` in the host, or uses `http://` to a host other than `localhost` or a loopback address (see [PROXY.md section 4.1](PROXY.md#41-the-request)); or with a `timeout`, `remote_port`, `circuit_breaker` or `transport` value that does not parse | `server "<name>": remote_lookup.url is required when remote_lookup is enabled`, `server "<name>": remote_lookup.url must use https:// for non-loopback hosts ...` or `server "<name>": invalid remote_lookup.<key>: ...` |
+| A proxy or `http_admin_api` server has `remote_lookup` enabled without a `url`; with a `url` that is not an absolute `http://` or `https://` URL with a host, has `$email` or `$ip` in the host, or uses `http://` to a host other than `localhost` or a loopback address (see [PROXY.md section 4.1](PROXY.md#41-the-request)); or with a `timeout`, `remote_port`, `circuit_breaker` or `transport` value that does not parse | `server "<name>": remote_lookup.url is required when remote_lookup is enabled`, `server "<name>": remote_lookup.url must use https:// for non-loopback hosts ...` or `server "<name>": invalid remote_lookup.<key>: ...` |
 | A `metrics` server's `path` does not begin with `/`, or is not a pattern Go's `http.ServeMux` accepts | `server "<name>": metrics path "<path>" must begin with '/'` or `server "<name>": invalid metrics path "<path>": ...` |
 | `[relay] type` is set to something other than `"smtp"` or `"http"` | `unsupported [relay] type ...` |
 | `[relay] type = "smtp"` and `smtp_host` is not a `host:port` that can be dialed, or `type = "http"` and `http_url` is not an absolute `http://` or `https://` URL with a host and, if it has one, a valid port | `[relay] type "smtp" requires smtp_host as host:port`, `[relay] smtp_host "<value>" must be host:port: ...` (or `has no host`, `has no valid host`, `has no valid port`), `[relay] type "http" requires http_url` or `[relay] http_url "<value>" ...` |
@@ -281,7 +281,8 @@ These conditions only log, and startup continues:
   `[cluster.affinity]` enabled, `max_connections_per_user` or `max_connections_per_user_per_ip` on an
   IMAP, POP3 or ManageSieve proxy without `[cluster]`, an `http_user_api` server without `[s3]` (it
   serves no message bodies), an `http_admin_api` server without an `imap`, `pop3` or `lmtp` server
-  (`POST /admin/mail/deliver` answers 503), and a proxy on a node without a database (backend
+  (`POST /admin/mail/deliver` answers 503), an `http_admin_api` server on a node without a database
+  (the endpoints that need one answer 503), and a proxy on a node without a database (backend
   maintenance is not honored).
 - `[relay]` relays to a host other than a loopback address in plaintext or without verifying its
   certificate.
@@ -357,11 +358,13 @@ The server types decide what else Sora starts:
   uploader, the cleaner, the purge worker and the full-text search worker. They need `[s3]` and a
   database. An `http_user_api` server also uses the S3 client, to serve message bodies.
 - Sora connects to the database when the node runs a server that reads it: an `imap`, `pop3`,
-  `lmtp` or `managesieve` server, an `http_admin_api` or `http_user_api` server, an `imap_proxy`,
-  `pop3_proxy`, `managesieve_proxy` or `lmtp_proxy` that looks users up in the database (no remote
-  lookup, or `lookup_local_users = true`), or a `user_api_proxy` with
-  `[server.remote_lookup] lookup_local_users = true`. A node whose only servers are proxies that use
-  remote lookup alone, or a `user_api_proxy` without `lookup_local_users`, needs no database.
+  `lmtp` or `managesieve` server, an `http_user_api` server, an `imap_proxy`, `pop3_proxy`,
+  `managesieve_proxy`, `lmtp_proxy` or `http_admin_api` that looks users up in the database (no
+  remote lookup, or `lookup_local_users = true`), or a `user_api_proxy` with
+  `[server.remote_lookup] lookup_local_users = true`. A node whose only servers are proxies and an
+  Admin API that use remote lookup alone, or a `user_api_proxy` without `lookup_local_users`, needs
+  no database. An Admin API without one answers 503 for the endpoints that manage accounts
+  ([ADMIN_API.md](ADMIN_API.md#21-without-a-database)).
 - Without any database endpoint, Sora logs `Database not configured - forcing proxy-only mode
   (lookup_local_users will be treated as false)`.
 
@@ -1102,9 +1105,12 @@ names it.
 ### 9.12 Remote lookup (`[server.remote_lookup]`)
 
 Asks an HTTP API which backend serves a user, or checks the password there. Applies to the line
-proxies and `user_api_proxy`; on another server type the table is ignored, with a startup warning.
-A key that only some of them read says which; on the others it is ignored, with a startup warning
-that names it. See [PROXY.md](PROXY.md).
+proxies and `user_api_proxy`, and to `http_admin_api`, which only asks which account an address
+belongs to and reads `enabled`, `url`, `timeout`, `auth_token`, `lookup_local_users` and the
+`circuit_breaker` and `transport` tables ([ADMIN_API.md](ADMIN_API.md#21-without-a-database)). On
+another server type the table is ignored, with a startup warning. A key that only some of them read
+says which; on the others it is ignored, with a startup warning that names it. See
+[PROXY.md](PROXY.md).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -1112,7 +1118,7 @@ that names it. See [PROXY.md](PROXY.md).
 | `url` | string | none | Lookup endpoint. Required when enabled. `$email` is replaced by the URL-encoded address and `$ip` by the client's address, in the path or query only. `https://` is required unless the host is `localhost` or a loopback address. |
 | `timeout` | duration | `"5s"` | HTTP timeout. |
 | `auth_token` | string | none | Bearer token. |
-| `lookup_local_users` | bool | `false` | Look in the local database when the API does not know the user. Needs a database. |
+| `lookup_local_users` | bool | `false` | Look in the local database when the API does not know the user. Needs a database. On `http_admin_api`, `false` lets the node run without a database. |
 | `user_not_found_response` | string | `"reject"` | `lmtp_proxy` only. LMTP answer for an unknown user: `"reject"` (550) or `"tempfail"`. Other values mean `"reject"`. |
 | `restrict_to_pool` | bool | `false` | Refuse a backend address from the API that is not one of this proxy's own backends (`remote_addrs` or `[[pool]]` members). |
 | `remote_tls` | bool | `false` | TLS to backends the API names. Line proxies only: `user_api_proxy` dials them with the `[[server]]` block's own `remote_tls`, `remote_tls_verify` and `remote_use_proxy_protocol`. |

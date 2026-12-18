@@ -60,7 +60,8 @@ type Server struct {
 	name           string
 	addr           string
 	settings       atomic.Pointer[reloadableSettings] // the settings ReloadConfig replaces
-	rdb            *resilient.ResilientDatabase
+	rdb            *resilient.ResilientDatabase       // nil on a node without a database (requireDatabase)
+	accountLookup  AccountLookup                      // the server's [server.remote_lookup], nil without one
 	cache          *cache.Cache
 	uploader       *uploader.UploadWorker
 	storage        *storage.S3Storage
@@ -142,6 +143,7 @@ type ServerOptions struct {
 	ConnectionTrackers func() map[string]*server.ConnectionTracker // snapshot of protocol -> tracker (for gossip-based kick), see Server.trackers
 	ProxyServers       func() map[string]ProxyServer               // snapshot of proxy name -> proxy server (for backend health), see Server.trackers
 	AuthCache          AuthCacheStats                              // persistent auth cache (optional)
+	AccountLookup      AccountLookup                               // the server's [server.remote_lookup] client; nil without one
 	RedirectRateLimit  int
 	RedirectRateWindow time.Duration
 	MaxRedirectHops    int
@@ -164,6 +166,13 @@ type AffinityManager interface {
 	DeleteBackend(username, protocol string)
 	GetStats(ctx context.Context) map[string]any
 	List() []affinitycache.AffinityEntry // this node's unexpired affinities, in no particular order
+}
+
+// AccountLookup asks a remote lookup service which account an address belongs to
+// (proxy.UserRoutingLookup). The Admin API sends route-only lookups: it has no password
+// to check.
+type AccountLookup interface {
+	LookupUserRouteWithOptions(ctx context.Context, email, password string, routeOnly bool) (*proxy.UserRoutingInfo, proxy.AuthResult, error)
 }
 
 // ProxyServer interface for accessing proxy backend health information
@@ -283,6 +292,7 @@ func New(rdb *resilient.ResilientDatabase, options ServerOptions) (*Server, erro
 		name:               options.Name,
 		addr:               options.Addr,
 		rdb:                rdb,
+		accountLookup:      options.AccountLookup,
 		cache:              options.Cache,
 		uploader:           options.Uploader,
 		storage:            options.Storage,
@@ -520,39 +530,42 @@ func (s *Server) Run(ctx context.Context) error {
 // setupRoutes configures all HTTP routes and middleware
 func (s *Server) setupRoutes() http.Handler {
 	mux := http.NewServeMux()
+	// db marks a handler that reads or writes the database: on a node without one it
+	// answers 503 (requireDatabase), after the route has checked the method.
+	db := s.requireDatabase
 
 	// Account management routes. {email} is one segment of the escaped path, which
 	// r.PathValue decodes once: a "/" in a local part (atext, RFC 5322 §3.2.3)
 	// arrives as %2F and is part of the address, never a separator (RFC 3986 §2.4).
-	mux.HandleFunc("/admin/accounts", s.routeHandler("POST", s.handleCreateAccount))
+	mux.HandleFunc("/admin/accounts", s.routeHandler("POST", db(s.handleCreateAccount)))
 	mux.HandleFunc("/admin/accounts/{email}", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET":    s.handleGetAccount,
-		"PUT":    s.handleUpdateAccount,
-		"DELETE": s.handleDeleteAccount,
+		"GET":    db(s.handleGetAccount),
+		"PUT":    db(s.handleUpdateAccount),
+		"DELETE": db(s.handleDeleteAccount),
 	}))
-	mux.HandleFunc("/admin/accounts/{email}/exists", s.routeHandler("GET", s.handleAccountExists))
+	mux.HandleFunc("/admin/accounts/{email}/exists", s.routeHandler("GET", db(s.handleAccountExists)))
 	mux.HandleFunc("/admin/accounts/{email}/quota", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET": s.handleGetAccountQuota,
-		"PUT": s.handleSetAccountQuota,
+		"GET": db(s.handleGetAccountQuota),
+		"PUT": db(s.handleSetAccountQuota),
 	}))
-	mux.HandleFunc("/admin/accounts/{email}/restore", s.routeHandler("POST", s.handleRestoreAccount))
+	mux.HandleFunc("/admin/accounts/{email}/restore", s.routeHandler("POST", db(s.handleRestoreAccount)))
 	mux.HandleFunc("/admin/accounts/{email}/credentials", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET":  s.handleListCredentials,
-		"POST": s.handleAddCredential,
+		"GET":  db(s.handleListCredentials),
+		"POST": db(s.handleAddCredential),
 	}))
-	mux.HandleFunc("/admin/accounts/{email}/messages/deleted", s.routeHandler("GET", s.handleListDeletedMessages))
-	mux.HandleFunc("/admin/accounts/{email}/messages/restore", s.routeHandler("POST", s.handleRestoreMessages))
+	mux.HandleFunc("/admin/accounts/{email}/messages/deleted", s.routeHandler("GET", db(s.handleListDeletedMessages)))
+	mux.HandleFunc("/admin/accounts/{email}/messages/restore", s.routeHandler("POST", db(s.handleRestoreMessages)))
 
 	// Domain-scoped account management routes
 	mux.HandleFunc("/admin/domains/", s.handleDomainOperations)
 
 	// Usage: every account's storage, page by page
-	mux.HandleFunc("/admin/usage/accounts", s.routeHandler("GET", s.handleAccountUsage))
+	mux.HandleFunc("/admin/usage/accounts", s.routeHandler("GET", db(s.handleAccountUsage)))
 
 	// Credential management routes
 	mux.HandleFunc("/admin/credentials/{email}", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET":    s.handleGetCredential,
-		"DELETE": s.handleDeleteCredential,
+		"GET":    db(s.handleGetCredential),
+		"DELETE": db(s.handleDeleteCredential),
 	}))
 
 	// Connection management routes
@@ -563,12 +576,12 @@ func (s *Server) setupRoutes() http.Handler {
 
 	// Cache management routes
 	mux.HandleFunc("/admin/cache/stats", s.routeHandler("GET", s.handleCacheStats))
-	mux.HandleFunc("/admin/cache/metrics", s.routeHandler("GET", s.handleCacheMetrics))
+	mux.HandleFunc("/admin/cache/metrics", s.routeHandler("GET", db(s.handleCacheMetrics)))
 	mux.HandleFunc("/admin/cache/purge", s.routeHandler("POST", s.handleCachePurge))
 
 	// Uploader routes
-	mux.HandleFunc("/admin/uploader/status", s.routeHandler("GET", s.handleUploaderStatus))
-	mux.HandleFunc("/admin/uploader/failed", s.routeHandler("GET", s.handleFailedUploads))
+	mux.HandleFunc("/admin/uploader/status", s.routeHandler("GET", db(s.handleUploaderStatus)))
+	mux.HandleFunc("/admin/uploader/failed", s.routeHandler("GET", db(s.handleFailedUploads)))
 
 	// Authentication statistics routes
 	mux.HandleFunc("/admin/auth/stats", s.routeHandler("GET", s.handleAuthStats))
@@ -576,8 +589,8 @@ func (s *Server) setupRoutes() http.Handler {
 	mux.HandleFunc("/admin/auth-cache/stats", s.routeHandler("GET", s.handleAuthCacheStats))
 
 	// Health monitoring routes. Every path under /admin/health/servers/ is GET only.
-	mux.HandleFunc("/admin/health/overview", s.routeHandler("GET", s.handleHealthOverview))
-	mux.HandleFunc("/admin/health/servers/", s.routeHandler("GET", s.handleHealthOperations))
+	mux.HandleFunc("/admin/health/overview", s.routeHandler("GET", db(s.handleHealthOverview)))
+	mux.HandleFunc("/admin/health/servers/", s.routeHandler("GET", db(s.handleHealthOperations)))
 
 	// Proxy backend health routes
 	mux.HandleFunc("/admin/proxy/backends", s.routeHandler("GET", s.handleProxyBackends))
@@ -586,12 +599,12 @@ func (s *Server) setupRoutes() http.Handler {
 	mux.HandleFunc("/admin/config", s.routeHandler("GET", s.handleConfigInfo))
 
 	// Mail delivery route
-	mux.HandleFunc("/admin/mail/deliver", s.routeHandler("POST", s.handleDeliverMail))
+	mux.HandleFunc("/admin/mail/deliver", s.routeHandler("POST", db(s.handleDeliverMail)))
 
 	// ACL management routes
-	mux.HandleFunc("/admin/mailboxes/acl/grant", s.routeHandler("POST", s.handleACLGrant))
-	mux.HandleFunc("/admin/mailboxes/acl/revoke", s.routeHandler("POST", s.handleACLRevoke))
-	mux.HandleFunc("/admin/mailboxes/acl", s.routeHandler("GET", s.handleACLList))
+	mux.HandleFunc("/admin/mailboxes/acl/grant", s.routeHandler("POST", db(s.handleACLGrant)))
+	mux.HandleFunc("/admin/mailboxes/acl/revoke", s.routeHandler("POST", db(s.handleACLRevoke)))
+	mux.HandleFunc("/admin/mailboxes/acl", s.routeHandler("GET", db(s.handleACLList)))
 
 	// Affinity management routes
 	mux.HandleFunc("/admin/affinity", s.multiMethodHandler(map[string]http.HandlerFunc{
@@ -615,13 +628,29 @@ func (s *Server) setupRoutes() http.Handler {
 	return handler
 }
 
+// requireDatabase answers 503 for a route that needs the database on a node that has
+// none: an Admin API whose [server.remote_lookup] answers for every user
+// (config.ServerConfig.NeedsDatabase). The accounts live in the lookup service there,
+// and only the endpoints that read this node's memory are served. No Retry-After: the
+// node will not have a database until it is configured with one. It wraps the handler
+// inside the route's method check, so OPTIONS and a 405 are answered as on any node.
+func (s *Server) requireDatabase(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.rdb == nil {
+			s.writeError(w, http.StatusServiceUnavailable, "Not available on this node: no database")
+			return
+		}
+		next(w, r)
+	}
+}
+
 // handleDomainOperations routes domain-scoped operations
 func (s *Server) handleDomainOperations(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
 	// Check for /admin/domains/{domain}/accounts
 	if strings.Contains(path, "/accounts") {
-		s.routeHandler("GET", s.handleListAccountsByDomain)(w, r)
+		s.routeHandler("GET", s.requireDatabase(s.handleListAccountsByDomain))(w, r)
 		return
 	}
 
@@ -1472,8 +1501,12 @@ func (s *Server) trackers() map[string]*server.ConnectionTracker {
 // answered (proxy.DeriveAccountIDFromEmail), even when the database holds the account,
 // and the lookup may answer any address of the account, so the IDs derived from all of
 // them are included. An address the database does not know (a lookup service's own
-// account) has its derived ID only. A failed lookup is an error: the derived ID alone
-// would leave the sessions of a database account open.
+// account) has its derived ID, and with the server's own remote lookup also the ID
+// derived from the address the lookup answers for it (an alias resolves to its
+// account). A failed lookup is an error when nothing else resolves the address (no
+// database, or one that does not know it): the derived ID alone would leave the sessions
+// of the account open. A remote lookup that fails next to a database that knows the
+// account is logged, and the database's answer is used.
 func (s *Server) sessionAccountIDs(ctx context.Context, address string) ([]int64, error) {
 	parsed, err := server.NewAddress(address)
 	if err != nil {
@@ -1493,25 +1526,63 @@ func (s *Server) sessionAccountIDs(ctx context.Context, address string) ([]int64
 		}
 		return ids
 	}
+	lookupAddress, lookupErr := s.lookupAccountAddress(ctx, normalized)
 	if s.rdb == nil {
-		return derivedIDs(), nil
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		return derivedIDs(lookupAddress), nil
 	}
 	// Revocation must see newly added credentials even while read replicas lag.
 	ctx = context.WithValue(ctx, consts.UseMasterDBKey, true)
 	accountID, addresses, err := s.rdb.GetAccountAddressesWithRetry(ctx, normalized)
 	if errors.Is(err, consts.ErrUserNotFound) {
-		return derivedIDs(), nil
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		return derivedIDs(lookupAddress), nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	if lookupErr != nil {
+		logger.Warn("HTTP API: Cannot ask the remote lookup for the account; resolving it from the database alone",
+			"name", s.name, "email", address, "error", lookupErr)
+	}
 	ids := []int64{accountID}
-	for _, id := range derivedIDs(addresses...) {
+	for _, id := range derivedIDs(append(addresses, lookupAddress)...) {
 		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}
 	return ids, nil
+}
+
+// lookupAccountAddress asks the server's remote lookup which account address names, as
+// a proxy asks it at login: it returns the address the lookup answers, which a proxy
+// keys the sessions of that login by. It returns "" without a remote lookup, and when
+// the lookup does not know the address (404, 3xx) or refuses the account (401, 403):
+// a proxy logs no one in under it then. A lookup that gives no answer (an outage, a
+// broken answer, an open circuit breaker) is an error.
+func (s *Server) lookupAccountAddress(ctx context.Context, address string) (string, error) {
+	if s.accountLookup == nil {
+		return "", nil
+	}
+	info, result, err := s.accountLookup.LookupUserRouteWithOptions(ctx, address, "", true)
+	if err != nil {
+		return "", fmt.Errorf("remote lookup: %w", err)
+	}
+	switch result {
+	case proxy.AuthSuccess:
+		if info == nil {
+			return "", nil
+		}
+		return info.ActualEmail, nil
+	case proxy.AuthUserNotFound, proxy.AuthFailed:
+		return "", nil
+	default:
+		return "", fmt.Errorf("remote lookup: no answer (%s)", result)
+	}
 }
 
 // trackedAccountIDs resolves the account an account change applies to, for
@@ -1814,7 +1885,9 @@ func (s *Server) handleGetUserConnections(w http.ResponseWriter, r *http.Request
 	// lookup answered (proxy.DeriveAccountIDFromEmail), not by the database's account ID,
 	// even when the database holds the account, and that address is the one its entry
 	// keeps. Without an account in the database (a lookup service's own account, or the
-	// database cannot be asked) the entries created under the address itself are listed.
+	// database cannot be asked) the entries created under the address itself are listed,
+	// and with the server's own remote lookup those created under the address the lookup
+	// answers for it.
 	//
 	// Unlike GET /admin/connections, a tracker that knows the account only through
 	// gossip is listed too (local count 0): it reports the sessions on other nodes.
@@ -1822,6 +1895,12 @@ func (s *Server) handleGetUserConnections(w http.ResponseWriter, r *http.Request
 	addresses := []string{normalizedEmail}
 	if !strings.EqualFold(normalizedEmail, email) {
 		addresses = append(addresses, email)
+	}
+	if lookupAddress, err := s.lookupAccountAddress(r.Context(), normalizedEmail); err != nil {
+		logger.Warn("HTTP API: Cannot ask the remote lookup for the account; listing the entries created under the addresses known here",
+			"name", s.name, "email", email, "error", err)
+	} else if lookupAddress != "" {
+		addresses = append(addresses, lookupAddress)
 	}
 	if s.rdb != nil {
 		id, accountAddresses, err := s.rdb.GetAccountAddressesWithRetry(r.Context(), normalizedEmail)
@@ -2431,13 +2510,13 @@ func (s *Server) handleConfigInfo(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"server_type": "sora-http-api",
 		"features_enabled": map[string]bool{
-			"account_management":    true,
+			"account_management":    s.rdb != nil,
 			"connection_management": true,
 			"cache_management":      s.cache != nil,
-			"health_monitoring":     true,
+			"health_monitoring":     s.rdb != nil,
 			"auth_statistics":       true,
-			"uploader_monitoring":   true,
-			"message_restoration":   true,
+			"uploader_monitoring":   s.rdb != nil,
+			"message_restoration":   s.rdb != nil,
 		},
 		"endpoints": map[string][]string{
 			"account_management": {

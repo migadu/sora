@@ -42,9 +42,12 @@ responses are JSON, except where this document says otherwise.
 
 Things to know before you start:
 
-- **It always needs PostgreSQL.** Sora refuses to start when an `http_admin_api` server is
-  configured and `[database]` is not. It does not need S3: account changes, health and usage
-  are all database reads and writes.
+- **It needs PostgreSQL, unless a remote lookup answers for every user.** Sora refuses to start
+  when an `http_admin_api` server is configured and `[database]` is not. The exception is an
+  Admin API with its own `[server.remote_lookup]` and `lookup_local_users = false`, on a proxy
+  node whose accounts live in the lookup service: it then serves only the endpoints that read
+  the node's memory ([section 2.1](#21-without-a-database)). It does not need S3: account
+  changes, health and usage are all database reads and writes.
 - **Some endpoints act on the node they run on.** The cache, the mail injector, the session
   list and kicks, the blocked-address list and the proxy backend list all read state that lives
   inside the `sora` process answering the request. Section 6 lists which endpoints those are.
@@ -114,6 +117,57 @@ among them `[server.auth_rate_limit]`, `[server.lookup_cache]`, `allowed_origins
 
 The full list of server keys and how the file is read is in
 [CONFIGURATION.md](CONFIGURATION.md).
+
+### 2.1 Without a database
+
+On a proxy node whose users all come from a remote lookup, the node needs no database
+([PROXY.md section 13](PROXY.md#13-proxy-nodes-and-the-database)). An Admin API there can run
+without one too, to show the node's sessions and backend health and to kick accounts. Give it its
+own remote lookup, the same service the proxies ask:
+
+```toml
+[[server]]
+type = "http_admin_api"
+name = "admin-api"
+addr = "127.0.0.1:8080"
+api_key = "a-long-random-value-of-at-least-16-characters"
+
+[server.remote_lookup]
+enabled = true
+url = "https://auth-api.example.com/lookup?email=$email"
+auth_token = "lookup-token"
+```
+
+- **When the node connects to no database.** With `enabled = true` and `lookup_local_users`
+  left `false`, the Admin API needs no database, as a proxy with the same block does. The node
+  then connects to PostgreSQL only if another of its servers needs it. With
+  `lookup_local_users = true`, or without the block, the Admin API needs the database as before.
+  When the node has a database anyway, the Admin API uses it and serves every endpoint.
+- **What it serves.** Without a database, every endpoint that reads or writes the database
+  answers `503 {"error":"Not available on this node: no database"}`, without `Retry-After`
+  ([section 6](#6-what-an-endpoint-needs-on-the-node)). The method is checked first, so a wrong
+  method is still `405`. Sora logs `HTTP Admin API: no database on this node; only the endpoints
+  that read this node's memory are served, the others answer 503` at start-up. Accounts are
+  managed in the lookup service there, not through Sora.
+- **What it asks the lookup.** Only which account an address belongs to, for kicks (11.4) and
+  for one account's sessions (11.3). The request is the one a proxy sends ([PROXY.md section
+  4.1](PROXY.md#41-the-request)) with `route_only=true` appended and no password check; `$ip` is
+  sent empty, as there is no client behind it. Only `200` with an `address` answers the question.
+  `404`, `3xx`, `401` and `403` mean the lookup names no other address. A timeout, `5xx`, another
+  `4xx`, a broken answer or an open circuit breaker is no answer.
+- **Which keys apply.** `enabled`, `url`, `auth_token`, `timeout`, `lookup_local_users`,
+  `[server.remote_lookup.circuit_breaker]` and `[server.remote_lookup.transport]`. The keys
+  about routing and the backend leg (`remote_port`, `remote_tls*`, `remote_use_*`,
+  `restrict_to_pool`, `user_not_found_response`) are reported with a startup warning. Like a
+  proxy's, the block is checked at start-up: an `http://` URL to a host other than localhost is
+  refused.
+- **Health.** The lookup gets the health checks a proxy's lookup gets,
+  `remotelookup_http_<name>` and `circuit_breaker_remotelookup_http_<name>`. On a node without
+  a database their results are not stored, so the health endpoints (17) on other nodes do not
+  show them.
+
+`sora-admin config validate` applies the same rule: it refuses a file whose Admin API needs the
+database when `[database]` is not configured.
 
 ---
 
@@ -291,14 +345,15 @@ Every `GET` endpoint accepts `read_only_api_key`; every other method needs `api_
 
 ## 6. What an endpoint needs on the node
 
-The Admin API process always has a database. Other parts exist only when the node runs the
-servers that create them. An endpoint that needs a missing part answers as listed here.
+The Admin API has a database unless its remote lookup answers for every user
+([section 2.1](#21-without-a-database)). Other parts exist only when the node runs the servers
+that create them. An endpoint that needs a missing part answers as listed here.
 
 | Endpoint | Needs on this node | Without it |
 |---|---|---|
-| Accounts, credentials, deleted messages, usage, ACLs, health, cache metrics, upload queue | Database only | Always available. |
+| Accounts (`/admin/accounts*`, `/admin/domains/*`), credentials, deleted messages, usage, ACLs, health, cache metrics, upload queue, `POST /admin/mail/deliver` | The database | `503 {"error":"Not available on this node: no database"}`, no `Retry-After`. |
 | `DELETE /admin/accounts/{email}?purge=true` | Database to record the request; a purge worker on any node with S3 to carry it out | The request is recorded. It waits until a node with S3 runs. |
-| `POST /admin/mail/deliver` | The upload worker: an `imap`, `pop3` or `lmtp` server on this node | `503 {"error":"Mail delivery not available on this node: no upload worker"}` with `Retry-After: 60`. Sora logs a warning at start-up. |
+| `POST /admin/mail/deliver` | Also the upload worker: an `imap`, `pop3` or `lmtp` server on this node | `503 {"error":"Mail delivery not available on this node: no upload worker"}` with `Retry-After: 60`. Sora logs a warning at start-up. |
 | `GET /admin/cache/stats`, `POST /admin/cache/purge` | The local cache: an `imap`, `pop3` or `lmtp` server on this node | `503 {"error":"Cache not available"}` |
 | `/admin/connections*` | Connection trackers | List and stats answer with an empty list and a `note`; kick answers `503`. |
 | `GET /admin/proxy/backends` | Proxy servers on this node | `{"proxies":[]}` |
@@ -988,7 +1043,10 @@ The entries have the same fields as in 11.1. The address is first resolved to it
 any address of the account finds all of the account's entries. Entries created under any of the
 account's addresses are listed too (a proxy keys a session that a remote lookup authenticated
 by the address the lookup answered). An address the database does not know matches the entries
-created under that address, compared case-insensitively. Unlike 11.1, entries with
+created under that address, compared case-insensitively. With the Admin API's own remote lookup
+([section 2.1](#21-without-a-database)), the entries created under the address the lookup
+answers are listed too, so an alias finds its account's entries without a database; when the
+lookup gives no answer, Sora logs a warning and lists the rest. Unlike 11.1, entries with
 `local_count: 0` (sessions on peers only) are included. An address that does not parse gives
 `400`. Without trackers the answer is an empty list with a `note`.
 
@@ -1010,7 +1068,11 @@ created under that address, compared case-insensitively. Unlike 11.1, entries wi
 The address is resolved to every id the account's sessions can be held under: the database's
 account id, and the ids Sora derives from each of the account's addresses, which is how a proxy
 keys a login that a remote lookup authenticated. An address the database does not know (an
-account served only by a remote lookup) gets just the derived id.
+account served only by a remote lookup) gets just the derived id. With the Admin API's own
+remote lookup ([section 2.1](#21-without-a-database)), the id derived from the address the lookup
+answers is added, database or not: a kick by an alias then reaches the sessions a proxy keyed
+by the account's address. When that lookup gives no answer but the database knows the account,
+Sora logs a warning and uses the database's ids.
 
 For each chosen tracker, the kick closes every session the account has on this node at once
 and drops its cached logins there, so the next login is looked up afresh. In cluster mode it
@@ -1038,7 +1100,7 @@ Errors:
 | 400 | `Invalid JSON body`, `user_email is required for kick operation`, `invalid email address: ...` |
 | 404 | `No connection trackers found for protocol: imap` |
 | 503 | `Connection tracking not available (requires cluster mode)`: this node has no tracker. |
-| 500 | `Failed to resolve account`: the database could not be asked. |
+| 500 | `Failed to resolve account`: the database could not be asked, or the Admin API's remote lookup could not be asked and no database knows the address. Nothing is kicked. |
 | 500 | `Failed to kick user on any protocol` |
 
 To kick an account everywhere, call the API on a node that has trackers in cluster mode, or on
@@ -1517,7 +1579,9 @@ database query answers `500`.
 }
 ```
 
-`cache_management` is `false` on a node without a cache; the other flags are always `true`.
+`cache_management` is `false` on a node without a cache. `account_management`,
+`health_monitoring`, `uploader_monitoring` and `message_restoration` are `false` on a node
+without a database ([section 2.1](#21-without-a-database)). The other flags are always `true`.
 The flags say what the API can do, not what this node runs: section 6 lists what each endpoint
 needs. `endpoints` lists every endpoint, grouped as `account_management`, `domain_management`,
 `usage`, `credential_management`, `message_restoration`, `connection_management`,
