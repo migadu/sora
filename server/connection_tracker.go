@@ -273,6 +273,22 @@ func (ct *ConnectionTracker) SetLookupCache(cache LookupCacheInvalidator) {
 	ct.lookupCache = cache
 }
 
+// CachedRemoteAddresses reports the accounts the proxy on this tracker can still
+// sign in under address, even if the remote service no longer resolves the alias.
+func (ct *ConnectionTracker) CachedRemoteAddresses(address string) []string {
+	if ct == nil {
+		return nil
+	}
+	type remoteAddressCache interface {
+		CachedRemoteAddresses(serverName, username string) []string
+	}
+	cache, ok := ct.lookupCache.(remoteAddressCache)
+	if !ok {
+		return nil
+	}
+	return cache.CachedRemoteAddresses(ct.serverName, address)
+}
+
 // SetAuthCache sets the node's persistent auth cache, so that a kick or forgotten logins
 // drop the account from it as well: otherwise the next login misses the lookup cache and
 // is answered from the auth cache, with the old password.

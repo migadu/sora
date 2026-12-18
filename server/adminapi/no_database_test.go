@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/migadu/sora/pkg/lookupcache"
 	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
@@ -149,7 +150,7 @@ func TestAdminAPIWithoutDatabaseAnswers503ForDatabaseEndpoints(t *testing.T) {
 // belongs to, as a proxy does at login, and adds the ID a proxy derives from the
 // answered address: a kick by an alias reaches the sessions a proxy keyed by the
 // account's address.
-func TestSessionAccountIDsAsksTheRemoteLookup(t *testing.T) {
+func TestResolveSessionAccountAsksTheRemoteLookup(t *testing.T) {
 	alias, account := "alias@example.com", "anna@example.com"
 	aliasID, accountID := proxy.DeriveAccountIDFromEmail(alias), proxy.DeriveAccountIDFromEmail(account)
 
@@ -161,8 +162,8 @@ func TestSessionAccountIDsAsksTheRemoteLookup(t *testing.T) {
 	}{
 		{"no remote lookup", nil, []int64{aliasID}, false},
 		{"lookup answers the account", &fakeAccountLookup{answers: map[string]string{alias: account}}, []int64{accountID, aliasID}, false},
-		{"lookup does not know the address", &fakeAccountLookup{result: proxy.AuthUserNotFound}, []int64{aliasID}, false},
-		{"lookup refuses the account", &fakeAccountLookup{result: proxy.AuthFailed}, []int64{aliasID}, false},
+		{"lookup does not know the address", &fakeAccountLookup{result: proxy.AuthUserNotFound}, nil, true},
+		{"lookup refuses the account", &fakeAccountLookup{result: proxy.AuthFailed}, nil, true},
 		{"lookup unavailable", &fakeAccountLookup{err: errors.New("503 from the lookup service")}, nil, true},
 	}
 	for _, tt := range tests {
@@ -171,10 +172,15 @@ func TestSessionAccountIDsAsksTheRemoteLookup(t *testing.T) {
 			if tt.lookup != nil {
 				s.accountLookup = tt.lookup
 			}
-			ids, err := s.sessionAccountIDs(context.Background(), alias)
+			a, err := newSessionAccount(alias)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = s.resolveSessionAccount(context.Background(), &a, nil)
+			ids := a.ids()
 			if tt.wantErr {
 				if err == nil {
-					t.Fatalf("sessionAccountIDs = %v, want an error: the derived ID alone would leave the account's sessions open", ids)
+					t.Fatalf("account IDs = %v, want an error: the derived ID alone would leave the account's sessions open", ids)
 				}
 				return
 			}
@@ -183,11 +189,11 @@ func TestSessionAccountIDsAsksTheRemoteLookup(t *testing.T) {
 			}
 			for _, id := range tt.want {
 				if !slices.Contains(ids, id) {
-					t.Errorf("sessionAccountIDs = %v, missing %d", ids, id)
+					t.Errorf("account IDs = %v, missing %d", ids, id)
 				}
 			}
 			if len(ids) != len(tt.want) {
-				t.Errorf("sessionAccountIDs = %v, want %v", ids, tt.want)
+				t.Errorf("account IDs = %v, want %v", ids, tt.want)
 			}
 			if tt.lookup != nil && !slices.Equal(tt.lookup.asked, []string{alias}) {
 				t.Errorf("lookup asked about %v, want [%s]", tt.lookup.asked, alias)
@@ -274,6 +280,69 @@ func TestKickAndUserConnectionsResolveAliasThroughRemoteLookup(t *testing.T) {
 		}
 	})
 
+	for _, result := range []proxy.AuthResult{proxy.AuthFailed, proxy.AuthUserNotFound} {
+		t.Run(result.String()+" after a cached alias login", func(t *testing.T) {
+			h, tracker := newServer(t, &fakeAccountLookup{result: result})
+			cache := lookupcache.New("IMAP", "imap-proxy", time.Minute, time.Minute, 10, time.Minute, time.Second)
+			t.Cleanup(func() { cache.Stop(context.Background()) })
+			tracker.SetLookupCache(cache)
+			cache.Set("imap-proxy", alias, &lookupcache.CacheEntry{
+				AccountID: accountID, ActualEmail: account, FromRemoteLookup: true, Result: lookupcache.AuthSuccess,
+				PasswordDigest: lookupcache.NewPasswordDigest("old-password"),
+			})
+			kicked := tracker.RegisterSession(accountID)
+			other := tracker.RegisterSession(proxy.DeriveAccountIDFromEmail("other@example.com"))
+
+			rec := serveAdminRequest(t, h, http.MethodGet, "/admin/connections/user/"+alias, nil)
+			var body struct{ Count int }
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body.Count != 1 {
+				t.Fatalf("listing missed the prior login: %d %s", rec.Code, rec.Body)
+			}
+			rec = serveAdminRequest(t, h, http.MethodPost, "/admin/connections/kick", KickConnectionsRequest{UserEmail: alias})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("kick: %d %s", rec.Code, rec.Body)
+			}
+			if _, ok := cache.Get("imap-proxy", alias); ok {
+				t.Error("positive login survived the kick")
+			}
+			select {
+			case <-kicked:
+			default:
+				t.Error("the session under the previously answered address stayed open")
+			}
+			select {
+			case <-other:
+				t.Error("the kick ended another account's session")
+			default:
+			}
+		})
+	}
+
+	t.Run("refused alias without a mapping cannot report success", func(t *testing.T) {
+		h, tracker := newServer(t, &fakeAccountLookup{result: proxy.AuthFailed})
+		kicked := tracker.RegisterSession(accountID)
+		rec := serveAdminRequest(t, h, http.MethodPost, "/admin/connections/kick", KickConnectionsRequest{UserEmail: alias})
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("unresolved alias: %d %s", rec.Code, rec.Body)
+		}
+		select {
+		case <-kicked:
+			t.Fatal("unresolved kick ended a session")
+		default:
+		}
+
+		// The canonical address still names a tracked session directly.
+		rec = serveAdminRequest(t, h, http.MethodPost, "/admin/connections/kick", KickConnectionsRequest{UserEmail: account})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("canonical kick: %d %s", rec.Code, rec.Body)
+		}
+		select {
+		case <-kicked:
+		default:
+			t.Error("directly tracked session stayed open")
+		}
+	})
+
 	t.Run("kick with the lookup down fails", func(t *testing.T) {
 		h, tracker := newServer(t, &fakeAccountLookup{err: errors.New("lookup down")})
 		kicked := tracker.RegisterSession(accountID)
@@ -287,4 +356,59 @@ func TestKickAndUserConnectionsResolveAliasThroughRemoteLookup(t *testing.T) {
 		default:
 		}
 	})
+}
+
+// Two proxies can have different cached answers for the same alias. Do not
+// guess which account to kick or let a protocol filter kick the other one.
+func TestKickRefusedAliasRespectsProtocol(t *testing.T) {
+	const alias = "alias@example.com"
+	trackers := make(map[string]*server.ConnectionTracker)
+	session := func(protocol, address string) <-chan struct{} {
+		name := protocol + "-proxy"
+		tracker := server.NewProxyConnectionTracker(protocol, name, "host", name, nil, 0, 0, 0, false)
+		t.Cleanup(tracker.Stop)
+		trackers[name] = tracker
+		cache := lookupcache.New(protocol, name, time.Minute, time.Minute, 10, time.Minute, time.Second)
+		t.Cleanup(func() { cache.Stop(context.Background()) })
+		tracker.SetLookupCache(cache)
+		id := proxy.DeriveAccountIDFromEmail(address)
+		cache.Set(name, alias, &lookupcache.CacheEntry{AccountID: id, ActualEmail: address, FromRemoteLookup: true, Result: lookupcache.AuthSuccess})
+		return tracker.RegisterSession(id)
+	}
+	imap := session("IMAP", "anna@example.com")
+	pop := session("POP3", "other@example.com")
+	s, err := New(nil, ServerOptions{
+		Name: "no-db", APIKey: rwKey, AccountLookup: &fakeAccountLookup{result: proxy.AuthFailed},
+		ConnectionTrackers: func() map[string]*server.ConnectionTracker { return trackers },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.setupRoutes()
+	kick := func(protocol string) int {
+		return serveAdminRequest(t, h, http.MethodPost, "/admin/connections/kick", KickConnectionsRequest{UserEmail: alias, Protocol: protocol}).Code
+	}
+	if code := kick(""); code != http.StatusInternalServerError {
+		t.Fatalf("conflicting mappings: got %d, want 500", code)
+	}
+	select {
+	case <-imap:
+		t.Fatal("ambiguous alias kicked IMAP")
+	case <-pop:
+		t.Fatal("ambiguous alias kicked POP3")
+	default:
+	}
+	if code := kick("imap"); code != http.StatusOK {
+		t.Fatalf("IMAP only: got %d, want 200", code)
+	}
+	select {
+	case <-imap:
+	default:
+		t.Error("IMAP session stayed open")
+	}
+	select {
+	case <-pop:
+		t.Error("IMAP kick ended POP3 session")
+	default:
+	}
 }

@@ -3,6 +3,7 @@ package lookupcache
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/logger"
 	"github.com/migadu/sora/pkg/metrics"
+	"github.com/migadu/sora/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/singleflight"
 )
@@ -617,6 +619,59 @@ func roundToTwoDecimals(val float64) float64 {
 }
 
 // --- Methods for Proxy Usage ---
+
+// CachedRemoteAddresses returns the addresses a proxy can still use to sign in
+// this submitted login from its cache. The lookup service may since have refused
+// the login. Reading the mappings neither counts a login nor refreshes a TTL.
+func (c *LookupCache) CachedRemoteAddresses(serverName, username string) []string {
+	if c == nil {
+		return nil
+	}
+	want, err := server.NewAddress(username)
+	if err != nil {
+		return nil
+	}
+
+	// Proxies key by the submitted spelling. Copy just the candidates with the
+	// same local part, leaving address parsing and IDNA conversion outside the lock.
+	type candidate struct{ login, actual string }
+	var candidates []candidate
+	prefix := makeKey(serverName, "")
+	c.mu.RLock()
+	now := time.Now()
+	for it := c.positive.back; it != nil && now.Before(it.entry.ExpiresAt); it = it.prev {
+		if !it.entry.FromRemoteLookup || it.entry.Result != AuthSuccess || it.entry.ActualEmail == "" {
+			continue
+		}
+		login, ok := strings.CutPrefix(it.key, prefix)
+		if !ok {
+			continue
+		}
+		local, _, _ := strings.Cut(strings.TrimSpace(login), "@")
+		if strings.ToLower(local) == want.LocalPart() {
+			candidates = append(candidates, candidate{login, it.entry.ActualEmail})
+		}
+	}
+	c.mu.RUnlock()
+
+	// FullAddress folds the mailbox and domain but preserves +detail and the
+	// case-sensitive token after a second @. A different token can name another user.
+	var addresses []string
+	seen := make(map[string]bool)
+	for _, entry := range candidates {
+		addr, err := server.NewAddress(entry.login)
+		if err != nil || addr.FullAddress() != want.FullAddress() {
+			continue
+		}
+		actual := strings.TrimSpace(entry.actual)
+		key := strings.ToLower(actual)
+		if actual != "" && !seen[key] {
+			seen[key] = true
+			addresses = append(addresses, actual)
+		}
+	}
+	return addresses
+}
 
 // Get retrieves a cached entry
 // serverName should be the unique server name (e.g., "imap-proxy-1", "imap-backend")

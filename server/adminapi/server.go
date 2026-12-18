@@ -1240,8 +1240,9 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The old password stops working now, not when a cached login expires.
-	s.forgetAccountLogins(s.trackedAccountIDs(ctx, email), email)
+	// Once committed, invalidate cached logins even if the client disconnects.
+	// The resilient database still bounds each read by its query timeout.
+	s.forgetAccountLogins(s.trackedAccountIDs(context.WithoutCancel(ctx), email), email)
 
 	s.writeJSON(w, http.StatusOK, map[string]string{
 		"message": "Account updated successfully",
@@ -1494,112 +1495,6 @@ func (s *Server) trackers() map[string]*server.ConnectionTracker {
 	return s.connectionTrackers()
 }
 
-// sessionAccountIDs returns every account ID the connection trackers can hold the
-// sessions and cached logins of the account address names under. A server that
-// authenticates against the database keys them by the database's account ID. A proxy
-// keys a login remote lookup answered by the ID derived from the address the lookup
-// answered (proxy.DeriveAccountIDFromEmail), even when the database holds the account,
-// and the lookup may answer any address of the account, so the IDs derived from all of
-// them are included. An address the database does not know (a lookup service's own
-// account) has its derived ID, and with the server's own remote lookup also the ID
-// derived from the address the lookup answers for it (an alias resolves to its
-// account). A failed lookup is an error when nothing else resolves the address (no
-// database, or one that does not know it): the derived ID alone would leave the sessions
-// of the account open. A remote lookup that fails next to a database that knows the
-// account is logged, and the database's answer is used.
-func (s *Server) sessionAccountIDs(ctx context.Context, address string) ([]int64, error) {
-	parsed, err := server.NewAddress(address)
-	if err != nil {
-		return nil, fmt.Errorf("invalid email address: %w", err)
-	}
-	normalized := parsed.FullAddress()
-	raw := strings.ToLower(strings.TrimSpace(address))
-	derivedIDs := func(extra ...string) []int64 {
-		var ids []int64
-		for _, a := range append(extra, normalized, raw) {
-			if a == "" {
-				continue
-			}
-			if id := proxy.DeriveAccountIDFromEmail(a); !slices.Contains(ids, id) {
-				ids = append(ids, id)
-			}
-		}
-		return ids
-	}
-	lookupAddress, lookupErr := s.lookupAccountAddress(ctx, normalized)
-	if s.rdb == nil {
-		if lookupErr != nil {
-			return nil, lookupErr
-		}
-		return derivedIDs(lookupAddress), nil
-	}
-	// Revocation must see newly added credentials even while read replicas lag.
-	ctx = context.WithValue(ctx, consts.UseMasterDBKey, true)
-	accountID, addresses, err := s.rdb.GetAccountAddressesWithRetry(ctx, normalized)
-	if errors.Is(err, consts.ErrUserNotFound) {
-		if lookupErr != nil {
-			return nil, lookupErr
-		}
-		return derivedIDs(lookupAddress), nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if lookupErr != nil {
-		logger.Warn("HTTP API: Cannot ask the remote lookup for the account; resolving it from the database alone",
-			"name", s.name, "email", address, "error", lookupErr)
-	}
-	ids := []int64{accountID}
-	for _, id := range derivedIDs(append(addresses, lookupAddress)...) {
-		if !slices.Contains(ids, id) {
-			ids = append(ids, id)
-		}
-	}
-	return ids, nil
-}
-
-// lookupAccountAddress asks the server's remote lookup which account address names, as
-// a proxy asks it at login: it returns the address the lookup answers, which a proxy
-// keys the sessions of that login by. It returns "" without a remote lookup, and when
-// the lookup does not know the address (404, 3xx) or refuses the account (401, 403):
-// a proxy logs no one in under it then. A lookup that gives no answer (an outage, a
-// broken answer, an open circuit breaker) is an error.
-func (s *Server) lookupAccountAddress(ctx context.Context, address string) (string, error) {
-	if s.accountLookup == nil {
-		return "", nil
-	}
-	info, result, err := s.accountLookup.LookupUserRouteWithOptions(ctx, address, "", true)
-	if err != nil {
-		return "", fmt.Errorf("remote lookup: %w", err)
-	}
-	switch result {
-	case proxy.AuthSuccess:
-		if info == nil {
-			return "", nil
-		}
-		return info.ActualEmail, nil
-	case proxy.AuthUserNotFound, proxy.AuthFailed:
-		return "", nil
-	default:
-		return "", fmt.Errorf("remote lookup: no answer (%s)", result)
-	}
-}
-
-// trackedAccountIDs resolves the account an account change applies to, for
-// endAccountSessions and forgetAccountLogins (see sessionAccountIDs). It is empty
-// when this node has no servers to tell, or when the account cannot be resolved.
-func (s *Server) trackedAccountIDs(ctx context.Context, address string) []int64 {
-	if len(s.trackers()) == 0 {
-		return nil
-	}
-	ids, err := s.sessionAccountIDs(ctx, address)
-	if err != nil {
-		logger.Warn("HTTP API: Cannot resolve account; its sessions and cached logins are left as they are",
-			"name", s.name, "email", address, "error", err)
-	}
-	return ids
-}
-
 // endAccountSessions closes the sessions held under the account IDs on this node's
 // servers and, through the trackers that gossip, on their cluster peers. A kick also
 // drops the account's cached logins.
@@ -1724,7 +1619,8 @@ func (s *Server) handleKickConnections(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "user_email is required for kick operation")
 		return
 	}
-	if _, err := server.NewAddress(req.UserEmail); err != nil {
+	account, err := newSessionAccount(req.UserEmail)
+	if err != nil {
 		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid email address: %v", err))
 		return
 	}
@@ -1737,67 +1633,42 @@ func (s *Server) handleKickConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Determine which trackers to kick
-	// If protocol is specified, match trackers by prefix (e.g., "IMAP" matches "IMAP-*")
-	// If not specified, kick all trackers
-	var trackersToKick []struct {
-		key     string
-		tracker *server.ConnectionTracker
-	}
-
+	// A protocol-scoped kick can only use the mappings of that protocol.
 	if req.Protocol != "" {
-		// Find all trackers that match the protocol prefix
-		normalizedProtocol := strings.ToUpper(req.Protocol)
-		for trackerKey, tracker := range trackers {
-			// Extract protocol from tracker key (format: "PROTOCOL-node-servername")
-			trackerProtocol := extractProtocolFromKey(trackerKey)
-			if strings.ToUpper(trackerProtocol) == normalizedProtocol {
-				trackersToKick = append(trackersToKick, struct {
-					key     string
-					tracker *server.ConnectionTracker
-				}{trackerKey, tracker})
+		selected := make(map[string]*server.ConnectionTracker)
+		for key, tracker := range trackers {
+			if strings.EqualFold(extractProtocolFromKey(key), req.Protocol) {
+				selected[key] = tracker
 			}
 		}
-	} else {
-		// Kick all trackers if no protocol specified
-		for trackerKey, tracker := range trackers {
-			trackersToKick = append(trackersToKick, struct {
-				key     string
-				tracker *server.ConnectionTracker
-			}{trackerKey, tracker})
-		}
-	}
-
-	if len(trackersToKick) == 0 {
-		if req.Protocol != "" {
+		if len(selected) == 0 {
 			s.writeError(w, http.StatusNotFound, fmt.Sprintf("No connection trackers found for protocol: %s", req.Protocol))
-		} else {
-			s.writeError(w, http.StatusInternalServerError, "No connection trackers available")
+			return
 		}
-		return
+		trackers = selected
 	}
 
-	// Every ID the account's sessions can be held under: the database account ID and the
-	// IDs a proxy derives for remote lookup logins.
-	accountIDs, err := s.sessionAccountIDs(ctx, req.UserEmail)
-	if err != nil {
+	// Revocation must see newly added credentials even while read replicas lag.
+	ctx = context.WithValue(ctx, consts.UseMasterDBKey, true)
+	if err := s.resolveSessionAccount(ctx, &account, trackers); err != nil {
 		logger.Warn("HTTP API: Cannot resolve account to kick", "name", s.name, "email", req.UserEmail, "error", err)
 		s.writeError(w, http.StatusInternalServerError, "Failed to resolve account")
 		return
 	}
 
 	// Kick user on all matching trackers
+	accountIDs := account.ids()
 	kickedProtocols := []string{}
-	for _, item := range trackersToKick {
-		if item.tracker == nil {
-			logger.Debug("HTTP API: Nil tracker", "name", s.name, "tracker_key", item.key)
+	for key, tracker := range trackers {
+		if tracker == nil {
+			logger.Debug("HTTP API: Nil tracker", "name", s.name, "tracker_key", key)
 			continue
 		}
 
 		kicked := true
 		for _, accountID := range accountIDs {
-			if err := item.tracker.KickUser(accountID, item.key); err != nil {
-				logger.Warn("HTTP API: Error kicking user on tracker", "name", s.name, "email", req.UserEmail, "account_id", accountID, "tracker", item.key, "error", err)
+			if err := tracker.KickUser(accountID, key); err != nil {
+				logger.Warn("HTTP API: Error kicking user on tracker", "name", s.name, "email", req.UserEmail, "account_id", accountID, "tracker", key, "error", err)
 				kicked = false
 			}
 		}
@@ -1805,8 +1676,8 @@ func (s *Server) handleKickConnections(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		kickedProtocols = append(kickedProtocols, item.key)
-		logger.Info("HTTP API: Kicked user on tracker", "name", s.name, "email", req.UserEmail, "account_ids", accountIDs, "tracker", item.key)
+		kickedProtocols = append(kickedProtocols, key)
+		logger.Info("HTTP API: Kicked user on tracker", "name", s.name, "email", req.UserEmail, "account_ids", accountIDs, "tracker", key)
 	}
 
 	if len(kickedProtocols) == 0 {
@@ -1858,12 +1729,11 @@ func (s *Server) handleConnectionStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetUserConnections(w http.ResponseWriter, r *http.Request) {
 	email := r.PathValue("email")
-	parsed, err := server.NewAddress(email)
+	account, err := newSessionAccount(email)
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid email address: %v", err))
 		return
 	}
-	normalizedEmail := parsed.FullAddress()
 
 	trackers := s.trackers()
 	if len(trackers) == 0 {
@@ -1877,44 +1747,12 @@ func (s *Server) handleGetUserConnections(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// A tracker keeps one entry per account ID, with the address of the session that
-	// created it. The address is resolved to its account, as POST /admin/connections/kick
-	// resolves it, so the account's entries are listed whichever of its addresses names
-	// it. An entry created under any address of the account is listed too: a proxy keys
-	// a session that remote lookup authenticated by an ID derived from the address the
-	// lookup answered (proxy.DeriveAccountIDFromEmail), not by the database's account ID,
-	// even when the database holds the account, and that address is the one its entry
-	// keeps. Without an account in the database (a lookup service's own account, or the
-	// database cannot be asked) the entries created under the address itself are listed,
-	// and with the server's own remote lookup those created under the address the lookup
-	// answers for it.
-	//
-	// Unlike GET /admin/connections, a tracker that knows the account only through
-	// gossip is listed too (local count 0): it reports the sessions on other nodes.
-	var accountID int64 // 0: the database names no account for the address
-	addresses := []string{normalizedEmail}
-	if !strings.EqualFold(normalizedEmail, email) {
-		addresses = append(addresses, email)
-	}
-	if lookupAddress, err := s.lookupAccountAddress(r.Context(), normalizedEmail); err != nil {
-		logger.Warn("HTTP API: Cannot ask the remote lookup for the account; listing the entries created under the addresses known here",
+	if err := s.resolveSessionAccount(r.Context(), &account, trackers); err != nil {
+		logger.Warn("HTTP API: Cannot fully resolve account, listing the entries known here",
 			"name", s.name, "email", email, "error", err)
-	} else if lookupAddress != "" {
-		addresses = append(addresses, lookupAddress)
 	}
-	if s.rdb != nil {
-		id, accountAddresses, err := s.rdb.GetAccountAddressesWithRetry(r.Context(), normalizedEmail)
-		switch {
-		case err == nil:
-			accountID, addresses = id, append(accountAddresses, addresses...)
-		case !errors.Is(err, consts.ErrUserNotFound):
-			logger.Warn("HTTP API: Cannot resolve account; listing only the entries created under the address",
-				"name", s.name, "email", email, "error", err)
-		}
-	}
-	createdUnder := func(username string) bool {
-		return slices.ContainsFunc(addresses, func(a string) bool { return strings.EqualFold(a, username) })
-	}
+
+	// Include entries known only through gossip (local count 0).
 	userConnections := make([]ConnectionInfo, 0)
 
 	for trackerKey, tracker := range trackers {
@@ -1924,7 +1762,7 @@ func (s *Server) handleGetUserConnections(w http.ResponseWriter, r *http.Request
 		instanceID := tracker.GetInstanceID()
 		conns := tracker.GetAllConnections()
 		for _, connInfo := range conns {
-			if (accountID != 0 && connInfo.AccountID == accountID) || createdUnder(connInfo.Username) {
+			if account.matches(connInfo) {
 				userConnections = append(userConnections, newConnectionInfo(trackerKey, connInfo.GetLocalCount(instanceID), connInfo))
 			}
 		}
