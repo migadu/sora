@@ -255,6 +255,8 @@ including headers other systems rely on. Even when it is on, `deleteheader` cann
 - **`mailbox`:** `fileinto :create` creates a missing folder ([section 5](#5-what-each-action-does)).
   The `mailboxexists` test is true only when every named folder exists and the user may deliver
   into it: an own folder, or a shared folder on which the user holds the right to add messages.
+  It is false for a name that no folder can have (see `fileinto` in
+  [section 5](#5-what-each-action-does)).
 - **`subaddress`:** the separator is `+`. `:user` is the part before the first `+`, `:detail` the
   part after it.
 - **`body`, `mime`, `foreverypart`, `extracttext`:** these walk the MIME structure of the message
@@ -285,6 +287,11 @@ implicit keep (`fileinto` without `:copy`, `redirect` without `:copy`, `discard`
 - If the folder does not exist, the message goes to INBOX instead. Sora logs
   `Sieve fileinto "<name>" is unavailable or has no insert right; keeping in INBOX` at warning
   level.
+- A name that no folder can have is never a target: the empty name, a name with an empty, `.` or
+  `..` level (`x//y`, `/lead`), or a name with a trailing `/`. The message goes to INBOX with the
+  same warning. This holds even when the account has a folder of that name: before v1.1.0 such
+  folders could be created, and no mail client can open them. With `:create` a trailing `/` is
+  dropped first, so `fileinto :create "Foo/"` files into `Foo`.
 - With `:create` (extension `mailbox`), Sora creates a missing folder, and any missing parent
   folders, and delivers into it. When the folder already exists, own or shared, `:create` is
   ignored and the message is filed exactly as without it. `:create` never creates a folder in the
@@ -738,7 +745,7 @@ Useful log lines (LMTP session logs carry the session and message fields):
 | `failed to get/create sieve executor` | warn | The stored script does not compile; it was skipped. |
 | `user sieve script evaluation error` | warn | The script failed at run time or timed out. |
 | `failed to get active sieve script` | warn | The account's active script could not be read from the database; the delivery was deferred with `451 4.3.0`. |
-| `Sieve fileinto "<name>" is unavailable or has no insert right; keeping in INBOX` | warn | `fileinto` named a missing folder, the shared namespace root, or a shared folder without the `i` right. |
+| `Sieve fileinto "<name>" is unavailable or has no insert right; keeping in INBOX` | warn | `fileinto` named a missing folder, a name no folder can have, the shared namespace root, or a shared folder without the `i` right. |
 | `sieve set invalid IMAP keywords, dropped` | warn | A flag name was not a valid IMAP keyword. |
 | `mail loop detected via Delivered-To, rejecting` | warn | A redirect loop was refused with 550. |
 | `sieve redirect could not be queued` | warn | A redirect did not go out (`redirect_to`, `error`; the Admin API adds `account_id`): the relay queue refused it or could not hand it to the relay worker. See [section 7](#7-redirect) for where the message is stored. |

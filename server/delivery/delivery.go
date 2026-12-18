@@ -619,13 +619,25 @@ func (d *DeliveryContext) LookupRecipient(ctx context.Context, recipient string)
 
 // FileintoTarget resolves name, a Sieve fileinto target or a delivery's target
 // mailbox, for accountID: one of the account's own mailboxes, or one shared with it.
-// The root of the shared namespace is not a target and is reported as not found: it is
-// a container that holds no messages, which IMAP SELECT refuses, so a message filed
-// there could not be read. Delivery then keeps the message in INBOX, as for any missing
-// target. RFC 5228 §4.1: "Implementations MAY place restrictions on mailbox names; use
-// of an invalid mailbox name MAY be treated as an error or result in delivery to an
+//
+// A name no mailbox can have (helpers.MailboxNameValid: the empty name, an empty, "."
+// or ".." level, a trailing delimiter) is not a target and is reported as not found,
+// even when a mailbox of that name exists. Accounts have such mailboxes from before
+// IMAP CREATE, RENAME and fileinto :create checked the names they make: "" from
+// fileinto :create "" or CREATE "/lead", "x/" from CREATE "x//y". No client can open
+// one, so a message filed there is lost to its owner. Only delivery refuses them: IMAP
+// and sora-admin still find them by name, which is how they are renamed or emptied.
+//
+// The root of the shared namespace is not a target either: it is a container that
+// holds no messages, which IMAP SELECT refuses, so a message filed there could not be
+// read. Delivery then keeps the message in INBOX, as for any missing target. RFC 5228
+// §4.1: "Implementations MAY place restrictions on mailbox names; use of an invalid
+// mailbox name MAY be treated as an error or result in delivery to an
 // implementation-defined mailbox."
 func FileintoTarget(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID int64, name string) (*db.DBMailbox, error) {
+	if !helpers.MailboxNameValid(name) {
+		return nil, fmt.Errorf("%w: %q is not a name a mailbox can have", consts.ErrMailboxNotFound, name)
+	}
 	if shared.IsNamespaceRoot(name) {
 		return nil, fmt.Errorf("%w: %q is the shared namespace root", consts.ErrMailboxNotFound, name)
 	}
