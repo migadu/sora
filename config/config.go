@@ -3358,6 +3358,11 @@ func (s *ServerConfig) Validate() error {
 		if err := s.RemoteLookup.Validate(); err != nil {
 			return fmt.Errorf("server %q: %w", s.Name, err)
 		}
+		// The Admin API uses the incoming request's context, which may have no
+		// deadline. The HTTP client's timeout must bound the lookup itself.
+		if timeout, _ := s.RemoteLookup.GetTimeout(); timeout <= 0 {
+			return fmt.Errorf("server %q: remote_lookup.timeout must be positive, got %q", s.Name, s.RemoteLookup.Timeout)
+		}
 	}
 
 	// A proxy dials a backend address without a port at its remote_port, and builds a
