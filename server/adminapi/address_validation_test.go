@@ -111,6 +111,14 @@ func TestAdminAPIAddressValidationWithoutDatabase(t *testing.T) {
 	}
 	h := s.setupRoutes()
 
+	// The account endpoints check the address before they use the database; a node
+	// without one answers 503 before that (requireDatabase).
+	withDatabase, err := New(unusedDatabase, ServerOptions{Name: "addr-unit-db", APIKey: rwKey})
+	if err != nil {
+		t.Fatalf("New(withDatabase): %v", err)
+	}
+	hDB := withDatabase.setupRoutes()
+
 	noTrackers, err := New(nil, ServerOptions{Name: "addr-no-trackers", APIKey: rwKey})
 	if err != nil {
 		t.Fatalf("New(noTrackers): %v", err)
@@ -132,23 +140,25 @@ func TestAdminAPIAddressValidationWithoutDatabase(t *testing.T) {
 		for _, bad := range badSegments {
 			t.Run(bad.name, func(t *testing.T) {
 				cases := []struct {
+					h            http.Handler
 					method, path string
 					body         any
 				}{
-					{http.MethodPost, "/admin/accounts/" + bad.segment + "/credentials", AddCredentialRequest{Email: "alias@example.com", Password: "pw-123456"}},
-					{http.MethodGet, "/admin/credentials/" + bad.segment, nil},
-					{http.MethodGet, "/admin/accounts/" + bad.segment + "/messages/deleted", nil},
-					{http.MethodPost, "/admin/accounts/" + bad.segment + "/messages/restore", map[string]string{"mailbox": "INBOX"}},
-					{http.MethodGet, "/admin/connections/user/" + bad.segment, nil},
+					{hDB, http.MethodPost, "/admin/accounts/" + bad.segment + "/credentials", AddCredentialRequest{Email: "alias@example.com", Password: "pw-123456"}},
+					{hDB, http.MethodGet, "/admin/credentials/" + bad.segment, nil},
+					{hDB, http.MethodGet, "/admin/accounts/" + bad.segment + "/messages/deleted", nil},
+					{hDB, http.MethodPost, "/admin/accounts/" + bad.segment + "/messages/restore", map[string]string{"mailbox": "INBOX"}},
+					{h, http.MethodGet, "/admin/connections/user/" + bad.segment, nil},
 				}
 				if bad.raw != "" {
 					cases = append(cases, struct {
+						h            http.Handler
 						method, path string
 						body         any
-					}{http.MethodPost, "/admin/connections/kick", KickConnectionsRequest{UserEmail: bad.raw}})
+					}{h, http.MethodPost, "/admin/connections/kick", KickConnectionsRequest{UserEmail: bad.raw}})
 				}
 				for _, tc := range cases {
-					rec := serveAdminRequest(t, h, tc.method, tc.path, tc.body)
+					rec := serveAdminRequest(t, tc.h, tc.method, tc.path, tc.body)
 					assertBadAddressResponse(t, tc.method, tc.path, rec)
 				}
 				recNoTrackers := serveAdminRequest(t, hNoTrackers, http.MethodGet, "/admin/connections/user/"+bad.segment, nil)

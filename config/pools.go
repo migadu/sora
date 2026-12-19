@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,6 +50,52 @@ type PoolConfig struct {
 	// ports next to Sora pools on plaintext ones. A protocol it does not name keeps the
 	// proxy's remote_port, and a port written on a backend always wins.
 	RemotePorts map[string]int `toml:"remote_ports"`
+
+	// AdminAPIURL is the Admin API of the installation behind this pool. An Admin API on a
+	// node without a database forwards the account endpoints of the pool's accounts there,
+	// with AdminAPIKey as its bearer token; AdminAPICAFile, a PEM file of CA certificates,
+	// verifies its certificate in place of the system roots.
+	AdminAPIURL    string `toml:"admin_api_url"`
+	AdminAPIKey    string `toml:"admin_api_key" secret:"true"`
+	AdminAPICAFile string `toml:"admin_api_ca_file"`
+}
+
+// BackendHost is the host of a pool backend or of a backend a remote lookup names, in
+// the spelling pools compare hosts in: lower case, IP addresses canonical, no brackets
+// and no port. "" for an empty address.
+func BackendHost(addr string) string {
+	host, _ := poolBackendHost(addr)
+	return host
+}
+
+// validateAdminAPIURL checks a pool's admin_api_url: an absolute http(s) URL with a host
+// and no credentials, query or fragment, on https:// unless the host is a loopback
+// address. The requests carry the pool's admin_api_key and account passwords.
+func validateAdminAPIURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid admin_api_url: %w", MaskURLError(err))
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("invalid admin_api_url: scheme must be http or https (got %q)", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("invalid admin_api_url: no host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid admin_api_url: credentials belong in admin_api_key, not in the URL")
+	}
+	if u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(rawURL, "?") || strings.HasSuffix(rawURL, "#") {
+		return fmt.Errorf("invalid admin_api_url: no query or fragment allowed; the request path and query are appended")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return fmt.Errorf("admin_api_url must use https:// for non-loopback hosts (got scheme %q); plaintext exposes the Admin API key and account passwords", u.Scheme)
 }
 
 // PoolProtocols are the keys of a pool's remote_ports: the protocol of each proxy server
@@ -127,6 +174,22 @@ func (c *Config) poolWarnings() []string {
 		c.Pools[i].WarnUnusedConfigOptions(func(format string, args ...any) {
 			warnings = append(warnings, fmt.Sprintf(format, args...))
 		})
+	}
+	// Only an Admin API on a node without a database forwards account endpoints. The
+	// servers are read here directly: GetAllServers calls this function.
+	adminAPI, database := false, false
+	for i := range c.DynamicServers {
+		if s := &c.DynamicServers[i]; s.IsEnabled() {
+			adminAPI = adminAPI || s.Type == "http_admin_api"
+			database = database || s.NeedsDatabase()
+		}
+	}
+	if !adminAPI || database {
+		for i := range c.Pools {
+			if c.Pools[i].AdminAPIURL != "" {
+				warnings = append(warnings, fmt.Sprintf("WARNING: [[pool]] %q has 'admin_api_url' configured, but no Admin API on this node forwards to it: only an http_admin_api server on a node without a database does", c.Pools[i].Name))
+			}
+		}
 	}
 	return warnings
 }
@@ -236,6 +299,16 @@ func (c *Config) ValidatePools() error {
 		}
 		if p.RemoteTLSCAFile != "" && !p.RemoteTLS {
 			return fmt.Errorf("[[pool]] %q: remote_tls_ca_file needs remote_tls = true", p.Name)
+		}
+		if p.AdminAPIURL != "" {
+			if err := validateAdminAPIURL(p.AdminAPIURL); err != nil {
+				return fmt.Errorf("[[pool]] %q: %w", p.Name, err)
+			}
+			if p.AdminAPIKey == "" {
+				return fmt.Errorf("[[pool]] %q: admin_api_url needs admin_api_key, the api_key of that Admin API", p.Name)
+			}
+		} else if p.AdminAPIKey != "" || p.AdminAPICAFile != "" {
+			return fmt.Errorf("[[pool]] %q: admin_api_key and admin_api_ca_file need admin_api_url", p.Name)
 		}
 		if p.Default {
 			defaults++

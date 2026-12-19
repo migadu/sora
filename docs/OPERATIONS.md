@@ -120,12 +120,13 @@ Sora starts in this order. A failure in any step ends the process with status 1,
    1. The node's two names are resolved and logged: `Resolved instance ID` and
       `Resolved mail hostname` ([Node identity](#9-node-identity)).
    2. Sora decides what it needs. A node with an `imap`, `pop3` or `lmtp` server needs S3 and
-      PostgreSQL. A node with `managesieve`, `http_admin_api` or `http_user_api` needs PostgreSQL,
-      and `http_user_api` also uses S3 to serve message bodies. A proxy needs PostgreSQL when it
-      checks passwords in the database (no remote lookup, or
-      `[server.remote_lookup] lookup_local_users = true`). Step 3 has checked that what it needs is
-      configured. A node with an `imap`, `pop3` or `lmtp` server and the default `[uploader] path`
-      then checks that the old default spool, `/tmp/sora/uploads`, as this process sees it,
+      PostgreSQL. A node with `managesieve` or `http_user_api` needs PostgreSQL, and `http_user_api`
+      also uses S3 to serve message bodies. A mail proxy or an
+      [Admin API](ADMIN_API.md#21-without-a-database) needs PostgreSQL unless its own
+      `[server.remote_lookup]` has `enabled = true` and `lookup_local_users = false`. The User API
+      proxy needs PostgreSQL only with `lookup_local_users = true`. Step 3 checks these settings.
+      A node with an `imap`, `pop3` or `lmtp` server and the default `[uploader] path` then checks
+      that the old default spool, `/tmp/sora/uploads`, as this process sees it,
       holds no staged body. A unit with a private `/tmp` cannot see the host's old spool, so
       drain or move it before you first start such a unit ([Moving off the old `/tmp/sora` defaults](#moving-off-the-old-tmpsora-defaults)).
    3. **S3**, when needed: the client is set up with `[s3] endpoint` and `bucket`. Without

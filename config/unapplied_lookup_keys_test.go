@@ -20,22 +20,27 @@ var lookupTableKeysReadBy = func() map[string]map[string]struct {
 } {
 	lineProxies := []string{"imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy"}
 	proxies := append(slices.Clone(lineProxies), "user_api_proxy")
+	// The Admin API asks its lookup which account an address belongs to: it reads the
+	// keys that make the request and decide whether it needs the database, none about a
+	// route or a backend leg.
+	lookupClients := append(slices.Clone(proxies), "http_admin_api")
 	cacheReaders := []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "user_api_proxy"}
 	type key = struct {
 		line  string
 		types []string
 	}
 	return map[string]map[string]key{
-		// InitializeRemoteLookup builds every proxy's lookup client from the table. The
-		// client stamps the backend-leg keys on the route of a backend the lookup names;
-		// each line proxy's session reads those of its protocol, and the User API proxy
-		// dials such a backend with the [[server]] block's own settings (serverRoute).
+		// InitializeRemoteLookup builds every proxy's lookup client, and the Admin API's,
+		// from the table. The client stamps the backend-leg keys on the route of a backend
+		// the lookup names; each line proxy's session reads those of its protocol, and the
+		// User API proxy dials such a backend with the [[server]] block's own settings
+		// (serverRoute).
 		"remote_lookup": {
-			"enabled":                   {`enabled = true`, proxies},
-			"url":                       {`url = "https://lookup.example.com/$email"`, proxies},
-			"timeout":                   {`timeout = "3s"`, proxies},
-			"auth_token":                {`auth_token = "example-token"`, proxies},
-			"lookup_local_users":        {`lookup_local_users = true`, proxies},
+			"enabled":                   {`enabled = true`, lookupClients},
+			"url":                       {`url = "https://lookup.example.com/$email"`, lookupClients},
+			"timeout":                   {`timeout = "3s"`, lookupClients},
+			"auth_token":                {`auth_token = "example-token"`, lookupClients},
+			"lookup_local_users":        {`lookup_local_users = true`, lookupClients},
 			"user_not_found_response":   {`user_not_found_response = "tempfail"`, []string{"lmtp_proxy"}},
 			"remote_tls":                {`remote_tls = true`, lineProxies},
 			"remote_tls_use_starttls":   {"remote_tls = true\nremote_tls_use_starttls = true", lineProxies},
@@ -47,8 +52,8 @@ var lookupTableKeysReadBy = func() map[string]map[string]struct {
 			"remote_use_xclient":                         {`remote_use_xclient = true`, []string{"pop3_proxy", "lmtp_proxy"}},
 			"remote_use_utf8":                            {`remote_use_utf8 = true`, []string{"pop3_proxy"}},
 			"restrict_to_pool":                           {`restrict_to_pool = true`, proxies},
-			"circuit_breaker":                            {`circuit_breaker = { max_requests = 5 }`, proxies},
-			"transport":                                  {`transport = { max_idle_conns = 10 }`, proxies},
+			"circuit_breaker":                            {`circuit_breaker = { max_requests = 5 }`, lookupClients},
+			"transport":                                  {`transport = { max_idle_conns = 10 }`, lookupClients},
 		},
 		// LMTP and User API proxies cache routes without checking passwords.
 		"lookup_cache": {

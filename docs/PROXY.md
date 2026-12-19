@@ -335,6 +335,8 @@ a loopback address: the request and the answer carry password hashes. Sora refus
 - a plain `http://` URL to any other host;
 - a URL that does not parse, has no host, or has a scheme other than `http` or `https`;
 - `$email` or `$ip` in the host part of the URL;
+- no `$email` in the path or the query, the only parts sent that carry the user (a `$email` in
+  the fragment or in credentials written into the URL is not sent);
 - a `timeout`, `circuit_breaker` or `transport` duration, or a `remote_port`, that does not parse.
 
 This holds with `lookup_local_users` or without. Credentials written into the URL
@@ -1257,8 +1259,9 @@ Which servers make a node connect to PostgreSQL:
 | Server | Needs the database |
 |---|---|
 | `imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy` | unless it has an enabled remote lookup with `lookup_local_users = false` |
+| `http_admin_api` | unless it has its own enabled remote lookup with `lookup_local_users = false` ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)) |
 | `user_api_proxy` | only with a remote lookup that has `lookup_local_users = true` |
-| `http_admin_api`, and every backend server | always |
+| every backend server | always |
 
 A node where no server needs it can leave `[database]` out. It logs
 `Skipping database initialization - no server on this node queries it`.
@@ -1269,9 +1272,16 @@ On a node without database access:
 - `[auth_cache]` is not used.
 
 An `http_admin_api` server on a proxy node lets you see the proxies' backend health with
-`sora-admin health status --backends`, since that state lives in the proxy process. The Admin
-API needs the database, so such a node connects to PostgreSQL, and then also honors backend
-maintenance.
+`sora-admin health status --backends`, since that state lives in the proxy process. With its own
+`[server.remote_lookup]` (and `lookup_local_users = false`) it needs no database: it lists and
+kicks sessions, asking the lookup which account an address belongs to
+([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)). It provisions and manages
+accounts by forwarding each account request to the Admin API of the account's pool, which a
+pool names with `admin_api_url` and `admin_api_key`
+([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)); without those, the
+account endpoints answer `503`.
+Without that block the Admin API needs the database, so such a node connects to PostgreSQL, and
+then also honors backend maintenance.
 
 Sora treats the database as not configured when `[database.write]` and `[database.read]` are absent
 or have empty `hosts`. A node that needs the database while it is not configured refuses to start,

@@ -384,8 +384,9 @@ func handlerRequestFields(t *testing.T, fn *ast.FuncDecl, request any) []string 
 }
 
 // These operations answer JSON objects built in the handler, not typed structs, so the
-// wire format is pinned to the handler's source: the status codes it and the access
-// middleware answer with and the keys each body can carry must be what the spec
+// wire format is pinned to the handler's source: the status codes it, the access
+// middleware and, for an operation on the database, requireDatabase answer with and
+// the keys each body can carry must be what the spec
 // documents, the query parameters it reads must be the operation's, and the request
 // fields it reads the request schema's. The spec had documented keys no handler sent
 // (connections_marked, email), left out keys the handlers send (instance_id, since,
@@ -397,16 +398,20 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 		method, path string
 		handlers     []string
 		request      any
+		// wrapper is the function the route wraps the handler in: requireDatabase, or
+		// accountRoute, whose forwarding (forwardAccount) answers and reads a query
+		// parameter of its own on a node without a database.
+		wrapper string
 	}{
-		{"POST", "/connections/kick", []string{"handleKickConnections"}, KickConnectionsRequest{}},
-		{"POST", "/accounts/{email}/credentials", []string{"handleAddCredential"}, AddCredentialRequest{}},
-		{"DELETE", "/accounts/{email}", []string{"handleDeleteAccount", "handlePurgeAccount"}, nil},
-		{"POST", "/accounts/{email}/messages/restore", []string{"handleRestoreMessages"}, nil},
-		{"DELETE", "/credentials/{email}", []string{"handleDeleteCredential"}, nil},
-		{"GET", "/usage/accounts", []string{"handleAccountUsage"}, nil},
-		{"GET", "/cache/metrics", []string{"handleCacheMetrics"}, nil},
-		{"GET", "/uploader/status", []string{"handleUploaderStatus"}, nil},
-		{"GET", "/uploader/failed", []string{"handleFailedUploads"}, nil},
+		{"POST", "/connections/kick", []string{"handleKickConnections"}, KickConnectionsRequest{}, ""},
+		{"POST", "/accounts/{email}/credentials", []string{"handleAddCredential"}, AddCredentialRequest{}, "accountRoute"},
+		{"DELETE", "/accounts/{email}", []string{"handleDeleteAccount", "handlePurgeAccount"}, nil, "accountRoute"},
+		{"POST", "/accounts/{email}/messages/restore", []string{"handleRestoreMessages"}, nil, "accountRoute"},
+		{"DELETE", "/credentials/{email}", []string{"handleDeleteCredential"}, nil, "accountRoute"},
+		{"GET", "/usage/accounts", []string{"handleAccountUsage"}, nil, "requireDatabase"},
+		{"GET", "/cache/metrics", []string{"handleCacheMetrics"}, nil, "requireDatabase"},
+		{"GET", "/uploader/status", []string{"handleUploaderStatus"}, nil, "requireDatabase"},
+		{"GET", "/uploader/failed", []string{"handleFailedUploads"}, nil, "requireDatabase"},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			op := openAPIOperation(t, tc.method, tc.path)
@@ -416,7 +421,17 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 			}
 
 			documented := openAPIResponses(t, op)
-			written := handlerResponses(t, append(accessMiddleware(t), fns...)...)
+			answering := accessMiddleware(t)
+			readers := fns
+			switch tc.wrapper {
+			case "requireDatabase":
+				answering = append(answering, handlerFunc(t, "requireDatabase"))
+			case "accountRoute":
+				forward := handlerFunc(t, "forwardAccount")
+				answering = append(answering, handlerFunc(t, "accountRoute"), forward)
+				readers = append(slices.Clone(fns), forward)
+			}
+			written := handlerResponses(t, append(answering, fns...)...)
 			var codes []string
 			for code := range written {
 				codes = append(codes, code)
@@ -440,7 +455,7 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 				}
 			}
 
-			if spec, wire := openAPIQueryParameters(op), handlerQueryParameters(fns...); !slices.Equal(spec, wire) {
+			if spec, wire := openAPIQueryParameters(op), handlerQueryParameters(readers...); !slices.Equal(spec, wire) {
 				t.Errorf("query parameters do not match what the handler reads\n  spec: %v\n  read: %v", spec, wire)
 			}
 

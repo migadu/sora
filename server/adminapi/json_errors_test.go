@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/migadu/sora/pkg/resilient"
 )
 
 // The affinity and ACL handlers answer their errors as the others do: an
@@ -17,8 +19,8 @@ func TestAffinityAndACLErrorsAreJSON(t *testing.T) {
 	// Request input with every character a hand-built JSON string breaks on.
 	const hostile = "a\"b\\c\nd"
 
-	newHandler := func(am AffinityManager) http.Handler {
-		s, err := New(nil, ServerOptions{
+	newHandler := func(rdb *resilient.ResilientDatabase, am AffinityManager) http.Handler {
+		s, err := New(rdb, ServerOptions{
 			Name:            "json-errors",
 			APIKey:          rwKey,
 			AffinityManager: am,
@@ -29,9 +31,11 @@ func TestAffinityAndACLErrorsAreJSON(t *testing.T) {
 		}
 		return s.setupRoutes()
 	}
-	withAffinity := newHandler(&fakeAffinityManager{entries: map[[2]string]string{}})
-	// The ACL errors under test are all answered before the database is used.
-	withoutAffinity := newHandler(nil)
+	withAffinity := newHandler(nil, &fakeAffinityManager{entries: map[[2]string]string{}})
+	withoutAffinity := newHandler(nil, nil)
+	// The ACL errors under test are all answered before the database is used; a node
+	// without one answers 503 before them (requireDatabase).
+	withDatabase := newHandler(unusedDatabase, nil)
 
 	jsonBody := func(v any) string {
 		b, err := json.Marshal(v)
@@ -73,25 +77,25 @@ func TestAffinityAndACLErrorsAreJSON(t *testing.T) {
 			query("/admin/affinity", url.Values{"user": {"anna@example.com"}, "protocol": {"imap"}}), "", http.StatusServiceUnavailable, ""},
 		{"affinity list: no manager", withoutAffinity, http.MethodGet, "/admin/affinity/list", "", http.StatusServiceUnavailable, ""},
 
-		{"acl grant: invalid JSON", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/grant", "{", http.StatusBadRequest, ""},
-		{"acl grant: missing owner", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/grant",
+		{"acl grant: invalid JSON", withDatabase, http.MethodPost, "/admin/mailboxes/acl/grant", "{", http.StatusBadRequest, ""},
+		{"acl grant: missing owner", withDatabase, http.MethodPost, "/admin/mailboxes/acl/grant",
 			jsonBody(ACLGrantRequest{Mailbox: "Shared/Sales", Identifier: "bob@example.com", Rights: "lr"}), http.StatusBadRequest, ""},
-		{"acl grant: missing mailbox", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/grant",
+		{"acl grant: missing mailbox", withDatabase, http.MethodPost, "/admin/mailboxes/acl/grant",
 			jsonBody(ACLGrantRequest{Owner: "anna@example.com", Identifier: "bob@example.com", Rights: "lr"}), http.StatusBadRequest, ""},
-		{"acl grant: missing identifier", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/grant",
+		{"acl grant: missing identifier", withDatabase, http.MethodPost, "/admin/mailboxes/acl/grant",
 			jsonBody(ACLGrantRequest{Owner: "anna@example.com", Mailbox: "Shared/Sales", Rights: "lr"}), http.StatusBadRequest, ""},
-		{"acl grant: missing rights", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/grant",
+		{"acl grant: missing rights", withDatabase, http.MethodPost, "/admin/mailboxes/acl/grant",
 			jsonBody(ACLGrantRequest{Owner: "anna@example.com", Mailbox: "Shared/Sales", Identifier: "bob@example.com"}), http.StatusBadRequest, ""},
-		{"acl revoke: invalid JSON", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/revoke", "{", http.StatusBadRequest, ""},
-		{"acl revoke: missing owner", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/revoke",
+		{"acl revoke: invalid JSON", withDatabase, http.MethodPost, "/admin/mailboxes/acl/revoke", "{", http.StatusBadRequest, ""},
+		{"acl revoke: missing owner", withDatabase, http.MethodPost, "/admin/mailboxes/acl/revoke",
 			jsonBody(ACLRevokeRequest{Mailbox: "Shared/Sales", Identifier: "bob@example.com"}), http.StatusBadRequest, ""},
-		{"acl revoke: missing mailbox", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/revoke",
+		{"acl revoke: missing mailbox", withDatabase, http.MethodPost, "/admin/mailboxes/acl/revoke",
 			jsonBody(ACLRevokeRequest{Owner: "anna@example.com", Identifier: "bob@example.com"}), http.StatusBadRequest, ""},
-		{"acl revoke: missing identifier", withoutAffinity, http.MethodPost, "/admin/mailboxes/acl/revoke",
+		{"acl revoke: missing identifier", withDatabase, http.MethodPost, "/admin/mailboxes/acl/revoke",
 			jsonBody(ACLRevokeRequest{Owner: "anna@example.com", Mailbox: "Shared/Sales"}), http.StatusBadRequest, ""},
-		{"acl list: missing owner", withoutAffinity, http.MethodGet,
+		{"acl list: missing owner", withDatabase, http.MethodGet,
 			query("/admin/mailboxes/acl", url.Values{"mailbox": {"Shared/Sales"}}), "", http.StatusBadRequest, ""},
-		{"acl list: missing mailbox", withoutAffinity, http.MethodGet,
+		{"acl list: missing mailbox", withDatabase, http.MethodGet,
 			query("/admin/mailboxes/acl", url.Values{"owner": {"anna@example.com"}}), "", http.StatusBadRequest, ""},
 	}
 	for _, tt := range tests {

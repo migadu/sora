@@ -179,6 +179,12 @@ func TestConfigValidateRefusesWhatStartupRefuses(t *testing.T) {
 			wantErr: []string{"invalid remote_lookup.timeout"},
 		},
 		{
+			name: "Admin API with no remote lookup deadline",
+			content: "[[server]]\ntype = \"http_admin_api\"\nname = \"admin\"\naddr = \"127.0.0.1:8080\"\napi_key = \"0123456789abcdef\"\n" +
+				"[server.remote_lookup]\nenabled = true\nurl = \"https://lookup.example.com/lookup?email=$email\"\ntimeout = \"0s\"\n",
+			wantErr: []string{`server "admin": remote_lookup.timeout must be positive, got "0s"`},
+		},
+		{
 			// The issue's file: every proxy refuses to be built without backends (#1038).
 			name:    "proxy without remote_addrs or [[pool]] blocks",
 			content: imapProxy + "\n[server.remote_lookup]\nenabled = true\nurl = \"https://lookup.example.com/lookup?email=$email\"\n",
@@ -603,7 +609,7 @@ func TestConfigValidateReportsStartupWarnings(t *testing.T) {
 // TestConfigValidateReportsFileOnlyStartupWarnings (#1605): `sora-admin config validate`
 // prints the other warnings start-up logs about the file alone: enable_affinity and
 // per-user proxy limits without [cluster], a User API without [s3], an Admin API
-// without an upload worker, a proxy without a database (backend maintenance), the
+// without a database or upload worker, a proxy without a database (backend maintenance), the
 // [relay] transport, and every value start-up cannot parse and replaces with its
 // default. It used to print "[OK] Configuration is valid!" and none of them. Each file
 // must still pass, and a file that does not cause a warning at start-up must not get
@@ -615,6 +621,7 @@ func TestConfigValidateReportsFileOnlyStartupWarnings(t *testing.T) {
 		cluster     = "[cluster]\nenabled = true\naddr = \"192.0.2.1:7946\"\nnode_id = \"node-1\"\npeers = [\"192.0.2.2:7946\"]\nsecret_key = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n\n"
 		dbOnly      = "[database.write]\nhosts = [\"db.example.com\"]\n\n"
 		adminAPI    = "[[server]]\ntype = \"http_admin_api\"\nname = \"admin-api\"\naddr = \"127.0.0.1:8080\"\napi_key = \"key\"\n\n"
+		lookup      = "[server.remote_lookup]\nenabled = true\nurl = \"https://lookup.example.com/lookup?email=$email\"\n\n"
 		userAPI     = "[[server]]\ntype = \"http_user_api\"\nname = \"user-api\"\naddr = \"127.0.0.1:8081\"\njwt_secret = \"secret\"\n\n"
 		userAPIPrxy = "[[server]]\ntype = \"user_api_proxy\"\nname = \"user-api-proxy\"\naddr = \"127.0.0.1:8082\"\nremote_addrs = [\"192.0.2.10:8081\"]\n"
 	)
@@ -658,6 +665,25 @@ func TestConfigValidateReportsFileOnlyStartupWarnings(t *testing.T) {
 			name:     "Admin API on a node without a mail backend",
 			content:  dbOnly + adminAPI,
 			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no upload worker on this node (no imap, pop3 or lmtp server), POST /admin/mail/deliver will answer 503"},
+		},
+		{
+			name:     "Admin API without a database",
+			content:  adminAPI + lookup,
+			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no database on this node; only the endpoints that read this node's memory are served, the others answer 503"},
+		},
+		{
+			name:     "Admin API with a configured database no server needs",
+			content:  dbOnly + adminAPI + lookup,
+			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no database on this node"},
+		},
+		{
+			name:     "Admin API with a remote lookup and another server that needs the database",
+			content:  dbOnly + adminAPI + lookup + imapProxy,
+			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no upload worker on this node"},
+		},
+		{
+			name:    "Admin API with a remote lookup and a mail backend",
+			content: storageTOML + adminAPI + lookup + imap,
 		},
 		{
 			name:     "proxy on a node without a database",

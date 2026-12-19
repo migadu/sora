@@ -20,7 +20,7 @@ func TestForwardingPolicyLookupPoolAndCachePropagation(t *testing.T) {
 	defer s.Close()
 	for _, skip := range []bool{false, true} {
 		t.Run(fmt.Sprintf("skip_%t", skip), func(t *testing.T) {
-			client, err := InitializeRemoteLookup("imap", &config.RemoteLookupConfig{Enabled: true, URL: s.URL,
+			client, err := InitializeRemoteLookup("imap", &config.RemoteLookupConfig{Enabled: true, URL: s.URL + "/?email=$email",
 				RemoteUseProxyProtocol: true, RemoteUseIDCommand: true, RemoteSkipForwardingWithProxyProtocol: skip}, 0)
 			require.NoError(t, err)
 			defer client.Close()

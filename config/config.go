@@ -3352,9 +3352,22 @@ func (s *ServerConfig) Validate() error {
 		}
 	}
 
+	// The Admin API builds a lookup client from its enabled remote_lookup to resolve the
+	// accounts it ends sessions for, and refuses to start with one that does not pass.
+	if s.Type == "http_admin_api" && s.RemoteLookup != nil && s.RemoteLookup.Enabled {
+		if err := s.RemoteLookup.Validate(); err != nil {
+			return fmt.Errorf("server %q: %w", s.Name, err)
+		}
+		// The Admin API uses the incoming request's context, which may have no
+		// deadline. The HTTP client's timeout must bound the lookup itself.
+		if timeout, _ := s.RemoteLookup.GetTimeout(); timeout <= 0 {
+			return fmt.Errorf("server %q: remote_lookup.timeout must be positive, got %q", s.Name, s.RemoteLookup.Timeout)
+		}
+	}
+
 	// A proxy dials a backend address without a port at its remote_port, and builds a
-	// lookup client from its enabled remote_lookup. No other server reads either, and a
-	// disabled lookup is never initialized.
+	// lookup client from its enabled remote_lookup. No other server reads remote_port, and
+	// a disabled lookup is never initialized.
 	if strings.HasSuffix(s.Type, "_proxy") {
 		// The proxy adds every entry as a backend, as loaded, and routes users to it. The
 		// loader trims each entry's ends; an empty entry, or whitespace left inside one
@@ -3433,7 +3446,12 @@ func (s *ServerConfig) WarnUnusedConfigOptions(logger func(format string, args .
 	// A type that does not read the table at all was told so about the table above.
 	for _, k := range serverTableKeys {
 		if k.set(s) && slices.Contains(k.tableReadBy, s.Type) && !slices.Contains(k.appliedBy, s.Type) {
-			logger("WARNING: Server %s (type: %s) has '%s' configured, but only %s servers apply it%s", s.Name, s.Type, k.name, strings.Join(k.appliedBy, ", "), serverTypeKeyNotes[k.name])
+			note := serverTypeKeyNotes[k.name]
+			if s.Type == "http_admin_api" {
+				// The notes are about the proxies' backend legs, which the Admin API has none of.
+				note = "; the Admin API only asks the lookup which account an address belongs to"
+			}
+			logger("WARNING: Server %s (type: %s) has '%s' configured, but only %s servers apply it%s", s.Name, s.Type, k.name, strings.Join(k.appliedBy, ", "), note)
 		}
 	}
 	// Only these filter clients by address. Every other type, the User API proxy
@@ -3556,6 +3574,11 @@ func (s *ServerConfig) WarnUnusedConfigOptions(logger func(format string, args .
 		if s.Type == "metrics" && s.ProxyProtocol {
 			logger("WARNING: Server %s (type: metrics) has 'proxy_protocol' configured, but the metrics endpoint does not read PROXY protocol headers; it is ignored, and 'allowed_hosts' matches the connecting host", s.Name)
 		}
+		// The Admin API asks the lookup about an address an administrator names, with no
+		// client connection behind it, so a $ip in the URL is sent empty.
+		if s.Type == "http_admin_api" && s.RemoteLookup != nil && s.RemoteLookup.Enabled && strings.Contains(s.RemoteLookup.URL, "$ip") {
+			logger("WARNING: Server %s (type: http_admin_api) has '$ip' in 'remote_lookup.url', but the Admin API looks up addresses with no client behind them: '$ip' is sent empty", s.Name)
+		}
 		// A metrics listener's allowed_hosts is fixed at startup, so this is where an
 		// unusable entry is reported. The Admin and User APIs report theirs when they
 		// install a list, which a reload can replace.
@@ -3633,10 +3656,11 @@ var serverTypeKeys = []struct {
 	{"append_limit", func(s *ServerConfig) bool { return s.AppendLimit != "" }, []string{"imap"}},
 	{"max_script_size", func(s *ServerConfig) bool { return s.MaxScriptSize != "" }, []string{"managesieve"}},
 	{"supported_extensions", func(s *ServerConfig) bool { return len(s.SupportedExtensions) > 0 }, []string{"managesieve_proxy"}},
-	// The nested tables, warned about whole. Only a proxy builds a lookup client; the
-	// LMTP proxy and the Admin API have no login to rate limit, and the LMTP backend,
-	// the Admin API and the metrics listener look up no credentials to cache.
-	{"remote_lookup", func(s *ServerConfig) bool { return s.RemoteLookup != nil }, proxyServerTypes},
+	// The nested tables, warned about whole. Only a proxy and the Admin API build a
+	// lookup client; the LMTP proxy and the Admin API have no login to rate limit, and
+	// the LMTP backend, the Admin API and the metrics listener look up no credentials to
+	// cache.
+	{"remote_lookup", func(s *ServerConfig) bool { return s.RemoteLookup != nil }, remoteLookupServerTypes},
 	{"auth_rate_limit", func(s *ServerConfig) bool { return s.AuthRateLimit != nil }, []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "http_user_api", "user_api_proxy"}},
 	{"lookup_cache", func(s *ServerConfig) bool { return s.LookupCache != nil }, lookupCacheServerTypes},
 	// Session timeouts. The LMTP backend's command_timeout is its idle timeout, and
@@ -3663,8 +3687,8 @@ var serverTypeKeys = []struct {
 // only some of the server types reading its table read, with the types reading the
 // table and those reading the key. WarnUnusedConfigOptions reports one set on a type
 // that reads the table but not the key. A new key of either table that not every
-// reader of the table reads belongs here; remote_lookup.remote_tls_use_starttls has a
-// warning of its own, as the User API proxy has no STARTTLS at all.
+// reader of the table reads belongs here. The proxies' remote_lookup.remote_tls_use_starttls
+// has warnings of its own as well, as the User API proxy has no STARTTLS at all.
 var serverTableKeys = []struct {
 	name        string
 	set         func(*ServerConfig) bool
@@ -3672,18 +3696,24 @@ var serverTableKeys = []struct {
 	appliedBy   []string
 }{
 	// Only the LMTP proxy answers for a recipient the lookup does not know.
-	{"remote_lookup.user_not_found_response", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.UserNotFoundResponse != "" }, proxyServerTypes, []string{"lmtp_proxy"}},
+	{"remote_lookup.user_not_found_response", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.UserNotFoundResponse != "" }, remoteLookupServerTypes, []string{"lmtp_proxy"}},
 	// The backend leg to a backend the lookup names, read where the [[server]] key of
 	// the same name is. The User API proxy dials it with the block's own settings.
-	{"remote_lookup.remote_tls", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteTLS }, proxyServerTypes, lineProxyServerTypes},
-	{"remote_lookup.remote_tls_verify", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteTLSVerify != nil }, proxyServerTypes, lineProxyServerTypes},
-	{"remote_lookup.remote_use_proxy_protocol", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseProxyProtocol }, proxyServerTypes, lineProxyServerTypes},
-	{"remote_lookup.remote_use_id_command", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseIDCommand }, proxyServerTypes, []string{"imap_proxy"}},
+	{"remote_lookup.remote_tls", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteTLS }, remoteLookupServerTypes, lineProxyServerTypes},
+	{"remote_lookup.remote_tls_verify", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteTLSVerify != nil }, remoteLookupServerTypes, lineProxyServerTypes},
+	{"remote_lookup.remote_use_proxy_protocol", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseProxyProtocol }, remoteLookupServerTypes, lineProxyServerTypes},
+	{"remote_lookup.remote_use_id_command", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseIDCommand }, remoteLookupServerTypes, []string{"imap_proxy"}},
 	{"remote_lookup.remote_skip_forwarding_with_proxy_protocol", func(s *ServerConfig) bool {
 		return s.RemoteLookup != nil && s.RemoteLookup.RemoteSkipForwardingWithProxyProtocol
-	}, proxyServerTypes, []string{"imap_proxy", "pop3_proxy"}},
-	{"remote_lookup.remote_use_xclient", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseXCLIENT }, proxyServerTypes, []string{"pop3_proxy", "lmtp_proxy"}},
-	{"remote_lookup.remote_use_utf8", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseUTF8 }, proxyServerTypes, []string{"pop3_proxy"}},
+	}, remoteLookupServerTypes, []string{"imap_proxy", "pop3_proxy"}},
+	{"remote_lookup.remote_use_xclient", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseXCLIENT }, remoteLookupServerTypes, []string{"pop3_proxy", "lmtp_proxy"}},
+	{"remote_lookup.remote_use_utf8", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteUseUTF8 }, remoteLookupServerTypes, []string{"pop3_proxy"}},
+	// The Admin API only asks the lookup which account an address belongs to: it routes
+	// no one, so the keys about the route and the backend leg are the proxies' alone.
+	// The proxies' own remote_tls_use_starttls warnings are in WarnUnusedConfigOptions.
+	{"remote_lookup.remote_port", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemotePort != nil }, remoteLookupServerTypes, proxyServerTypes},
+	{"remote_lookup.restrict_to_pool", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RestrictToPool }, remoteLookupServerTypes, proxyServerTypes},
+	{"remote_lookup.remote_tls_use_starttls", func(s *ServerConfig) bool { return s.RemoteLookup != nil && s.RemoteLookup.RemoteTLSUseStartTLS }, remoteLookupServerTypes, proxyServerTypes},
 	// These route-only proxies check no passwords, so have none to revalidate.
 	{"lookup_cache.positive_revalidation_window", func(s *ServerConfig) bool {
 		return s.LookupCache != nil && s.LookupCache.positiveRevalidationWindowSet
@@ -3704,14 +3734,15 @@ var serverTypeKeyNotes = map[string]string{
 // protocols with a password login (the HTTP User API's login reads none of the keys
 // they share); proxyServerTypes dial backends, lineProxyServerTypes over the mail
 // protocols; lookupCacheServerTypes cache credential or route lookups;
-// listenerServerTypes serve TLS and read PROXY headers on the listener (every type but
-// metrics).
+// remoteLookupServerTypes read a [server.remote_lookup] table; listenerServerTypes
+// serve TLS and read PROXY headers on the listener (every type but metrics).
 var (
-	loginServerTypes       = []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy"}
-	proxyServerTypes       = []string{"imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "user_api_proxy"}
-	lineProxyServerTypes   = []string{"imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy"}
-	lookupCacheServerTypes = []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "user_api_proxy"}
-	listenerServerTypes    = []string{"imap", "lmtp", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "http_admin_api", "http_user_api", "user_api_proxy"}
+	loginServerTypes        = []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy"}
+	proxyServerTypes        = []string{"imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "user_api_proxy"}
+	lineProxyServerTypes    = []string{"imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy"}
+	remoteLookupServerTypes = []string{"imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "user_api_proxy", "http_admin_api"}
+	lookupCacheServerTypes  = []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "user_api_proxy"}
+	listenerServerTypes     = []string{"imap", "lmtp", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "http_admin_api", "http_user_api", "user_api_proxy"}
 )
 
 // serverLimitKeys is every [server.limits] key with the server types whose start
@@ -3875,16 +3906,19 @@ func (c *Config) HasMailBackend() bool {
 }
 
 // NeedsDatabase reports whether the server queries the database. The mail backends, the
-// ManageSieve backend and the HTTP APIs keep their accounts there. A mail proxy
+// ManageSieve backend and the HTTP User API keep their accounts there. A mail proxy
 // authenticates its users there (the LMTP proxy looks up its recipients) unless a remote
 // lookup answers for all of them, which takes remote_lookup enabled with
-// lookup_local_users = false. The User API proxy leaves logins to its backends; it only
-// checks a local user's token there, with lookup_local_users = true.
+// lookup_local_users = false. The Admin API manages the accounts there, except on a node
+// whose users all come from such a lookup: there it serves what the node holds in
+// memory (connections, proxy backends, affinity) and asks the lookup which account an
+// address belongs to. The User API proxy leaves logins to its backends; it only checks a
+// local user's token there, with lookup_local_users = true.
 func (s *ServerConfig) NeedsDatabase() bool {
 	switch s.Type {
-	case "imap", "lmtp", "pop3", "managesieve", "http_admin_api", "http_user_api":
+	case "imap", "lmtp", "pop3", "managesieve", "http_user_api":
 		return true
-	case "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy":
+	case "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "http_admin_api":
 		return s.RemoteLookup == nil || !s.RemoteLookup.Enabled || s.RemoteLookup.ShouldLookupLocalUsers()
 	case "user_api_proxy":
 		return s.RemoteLookup != nil && s.RemoteLookup.ShouldLookupLocalUsers()
