@@ -17,8 +17,28 @@ import (
 // A backend tracks the database ID. A proxy tracks an ID derived from the
 // address the lookup answered, which can be any credential of that account.
 type sessionAccount struct {
-	databaseID int64
-	addresses  []string // normalized request first, also its original spelling for IDNs
+	databaseID  int64
+	addresses   []string // normalized request first, also its original spelling for IDNs
+	credentials []string // the database account's addresses, when databaseID is set
+}
+
+// errAmbiguousAccount is an address that names two accounts: the database and the
+// remote lookup, or two proxies' cached logins, put it in different ones. Ending the
+// sessions of both would end another user's; ending one would leave the other's open.
+var errAmbiguousAccount = errors.New("the address belongs to different accounts")
+
+// sameAddress reports whether two addresses are one: equal once normalized
+// (server.NewAddress), as DeriveAccountIDFromEmail keys them. Lower case, never case
+// folding: "σ@example.org" and "ς@example.org" are two addresses with two IDs.
+func sameAddress(a, b string) bool {
+	return normalizedAddress(a) == normalizedAddress(b)
+}
+
+func normalizedAddress(address string) string {
+	if parsed, err := server.NewAddress(address); err == nil {
+		return parsed.FullAddress()
+	}
+	return strings.ToLower(strings.TrimSpace(address))
 }
 
 func newSessionAccount(address string) (sessionAccount, error) {
@@ -27,7 +47,7 @@ func newSessionAccount(address string) (sessionAccount, error) {
 		return sessionAccount{}, err
 	}
 	a := sessionAccount{addresses: []string{parsed.FullAddress()}}
-	if raw := strings.TrimSpace(address); !strings.EqualFold(raw, parsed.FullAddress()) {
+	if raw := strings.TrimSpace(address); strings.ToLower(raw) != parsed.FullAddress() {
 		a.addresses = append(a.addresses, raw)
 	}
 	return a, nil
@@ -49,7 +69,7 @@ func (a sessionAccount) ids() []int64 {
 
 func (a sessionAccount) matches(conn server.UserConnectionInfo) bool {
 	return (a.databaseID != 0 && conn.AccountID == a.databaseID) ||
-		slices.ContainsFunc(a.addresses, func(address string) bool { return strings.EqualFold(address, conn.Username) })
+		slices.ContainsFunc(a.addresses, func(address string) bool { return sameAddress(address, conn.Username) })
 }
 
 // A remote-only alias can name a local credential. Follow the answer on a
@@ -61,7 +81,7 @@ func (a *sessionAccount) resolveDatabase(ctx context.Context, rdb *resilient.Res
 	}
 	address := a.addresses[0]
 	id, credentials, err := rdb.GetAccountAddressesWithRetry(ctx, address)
-	if errors.Is(err, consts.ErrUserNotFound) && answered != "" && !strings.EqualFold(answered, address) {
+	if errors.Is(err, consts.ErrUserNotFound) && answered != "" && !sameAddress(answered, address) {
 		if parsed, parseErr := server.NewAddress(answered); parseErr == nil {
 			id, credentials, err = rdb.GetAccountAddressesWithRetry(ctx, parsed.FullAddress())
 		}
@@ -73,6 +93,7 @@ func (a *sessionAccount) resolveDatabase(ctx context.Context, rdb *resilient.Res
 		return err
 	}
 	a.databaseID = id
+	a.credentials = credentials
 	a.addresses = append(a.addresses, credentials...)
 	return nil
 }
@@ -87,8 +108,8 @@ func (s *Server) resolveSessionAccount(ctx context.Context, a *sessionAccount, t
 		// Recover its mapping before KickUser invalidates the proxy caches.
 		for _, tracker := range trackers {
 			for _, cached := range tracker.CachedRemoteAddresses(address) {
-				if answered != "" && !strings.EqualFold(answered, cached) {
-					return errors.New("conflicting cached accounts for the submitted address")
+				if answered != "" && !sameAddress(answered, cached) {
+					return fmt.Errorf("%w: cached logins name %s and %s", errAmbiguousAccount, answered, cached)
 				}
 				answered = cached
 			}
@@ -99,6 +120,11 @@ func (s *Server) resolveSessionAccount(ctx context.Context, a *sessionAccount, t
 	}
 	if err := a.resolveDatabase(ctx, s.rdb, answered); err != nil {
 		return err
+	}
+	// The database found the address itself as a credential of an account the lookup
+	// does not answer with: two owners. (Found through the answer, it is one owner.)
+	if a.databaseID != 0 && answered != "" && !slices.ContainsFunc(a.credentials, func(c string) bool { return sameAddress(c, answered) }) {
+		return fmt.Errorf("%w: the database has it as a credential of account %d, the remote lookup answers %s", errAmbiguousAccount, a.databaseID, answered)
 	}
 	if a.databaseID != 0 {
 		if lookupErr != nil {
@@ -111,10 +137,12 @@ func (s *Server) resolveSessionAccount(ctx context.Context, a *sessionAccount, t
 	}
 	if s.accountLookup != nil && answered == "" {
 		// The submitted address itself may be the canonical address of a
-		// tracked login. Otherwise the alias alone is no evidence of its ID.
+		// tracked login, or of a cached one whose sessions have all ended (a
+		// revoked account must still lose them). Otherwise the alias alone is no
+		// evidence of its ID.
 		for _, id := range a.ids() {
 			for _, tracker := range trackers {
-				if tracker.GetConnectionCount(id) > 0 {
+				if tracker.GetConnectionCount(id) > 0 || tracker.HasCachedLogins(id) {
 					return nil
 				}
 			}

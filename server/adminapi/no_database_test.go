@@ -388,8 +388,8 @@ func TestKickRefusedAliasRespectsProtocol(t *testing.T) {
 	kick := func(protocol string) int {
 		return serveAdminRequest(t, h, http.MethodPost, "/admin/connections/kick", KickConnectionsRequest{UserEmail: alias, Protocol: protocol}).Code
 	}
-	if code := kick(""); code != http.StatusInternalServerError {
-		t.Fatalf("conflicting mappings: got %d, want 500", code)
+	if code := kick(""); code != http.StatusConflict {
+		t.Fatalf("conflicting mappings: got %d, want 409", code)
 	}
 	select {
 	case <-imap:

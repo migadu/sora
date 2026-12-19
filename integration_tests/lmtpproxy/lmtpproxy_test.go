@@ -1424,7 +1424,7 @@ func TestLMTPProxyRemoteLookupFallbackToDefault(t *testing.T) {
 			defer mockRemoteLookupServer.Close()
 
 			// Get HTTP URL for remotelookup
-			remotelookupURL := fmt.Sprintf("http://%s/lookup", remotelookupAddr)
+			remotelookupURL := fmt.Sprintf("http://%s/lookup?email=$email", remotelookupAddr)
 
 			// Set up LMTP proxy with remotelookup
 			proxyAddress, proxyWrapper := setupLMTPProxyWithRemoteLookup(t, backendServer.Address, remotelookupURL, tc.fallbackToDefault)

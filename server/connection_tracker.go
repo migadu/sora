@@ -289,6 +289,33 @@ func (ct *ConnectionTracker) CachedRemoteAddresses(address string) []string {
 	return cache.CachedRemoteAddresses(ct.serverName, address)
 }
 
+// HasCachedLogins reports whether the lookup cache on this tracker still lets the
+// account sign in: evidence of the account after its last session here has ended.
+func (ct *ConnectionTracker) HasCachedLogins(accountID int64) bool {
+	if ct == nil {
+		return false
+	}
+	type accountCache interface {
+		CachesAccount(accountID int64) bool
+	}
+	cache, ok := ct.lookupCache.(accountCache)
+	return ok && cache.CachesAccount(accountID)
+}
+
+// invalidateLogin drops what the lookup cache holds for a submitted login: every
+// +detail spelling of it when the cache can (lookupcache.InvalidateLogin), else the
+// entry for that exact username.
+func (ct *ConnectionTracker) invalidateLogin(username string) {
+	type loginCache interface {
+		InvalidateLogin(serverName, username string)
+	}
+	if cache, ok := ct.lookupCache.(loginCache); ok {
+		cache.InvalidateLogin(ct.serverName, username)
+		return
+	}
+	ct.lookupCache.InvalidateUser(ct.serverName, username)
+}
+
 // SetAuthCache sets the node's persistent auth cache, so that a kick or forgotten logins
 // drop the account from it as well: otherwise the next login misses the lookup cache and
 // is answered from the auth cache, with the old password.
@@ -829,7 +856,7 @@ func (ct *ConnectionTracker) forgetLogins(accountID int64, username string) {
 		return
 	}
 	if username != "" {
-		ct.lookupCache.InvalidateUser(ct.serverName, username)
+		ct.invalidateLogin(username)
 	}
 	ct.lookupCache.InvalidateAccount(accountID)
 	logger.Debug("Connection tracker: Invalidated cached logins", "name", ct.name, "server", ct.serverName, "user", username, "account_id", accountID)

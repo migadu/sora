@@ -1662,6 +1662,10 @@ func (s *Server) handleKickConnections(w http.ResponseWriter, r *http.Request) {
 	ctx = context.WithValue(ctx, consts.UseMasterDBKey, true)
 	if err := s.resolveSessionAccount(ctx, &account, trackers); err != nil {
 		logger.Warn("HTTP API: Cannot resolve account to kick", "name", s.name, "email", req.UserEmail, "error", err)
+		if errors.Is(err, errAmbiguousAccount) {
+			s.writeError(w, http.StatusConflict, "The address belongs to different accounts; kick each account by its own address")
+			return
+		}
 		s.writeError(w, http.StatusInternalServerError, "Failed to resolve account")
 		return
 	}
@@ -1684,6 +1688,12 @@ func (s *Server) handleKickConnections(w http.ResponseWriter, r *http.Request) {
 		}
 		if !kicked {
 			continue
+		}
+
+		// The cached logins of the submitted address go too, whichever account they
+		// name: one the address was moved away from keeps no login through it.
+		if err := tracker.ForgetLogins(0, account.addresses[0]); err != nil {
+			logger.Warn("HTTP API: Error dropping cached logins of the address", "name", s.name, "email", req.UserEmail, "tracker", key, "error", err)
 		}
 
 		kickedProtocols = append(kickedProtocols, key)
@@ -1758,6 +1768,11 @@ func (s *Server) handleGetUserConnections(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := s.resolveSessionAccount(r.Context(), &account, trackers); err != nil {
+		if errors.Is(err, errAmbiguousAccount) {
+			logger.Warn("HTTP API: Address belongs to different accounts", "name", s.name, "email", email, "error", err)
+			s.writeError(w, http.StatusConflict, "The address belongs to different accounts; list each account by its own address")
+			return
+		}
 		logger.Warn("HTTP API: Cannot fully resolve account, listing the entries known here",
 			"name", s.name, "email", email, "error", err)
 	}

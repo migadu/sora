@@ -47,7 +47,9 @@ func TestCachedRemoteAddresses(t *testing.T) {
 	hits, misses, size, _ := c.GetStats()
 	got := tracker.CachedRemoteAddresses(alias)
 	slices.Sort(got)
-	if !slices.Equal(got, []string{"first@example.org", "second@example.org"}) {
+	// A +detail spelling is the same login: the lookup is asked without it
+	// (MasterAddress), so a proxy signs it in as the same user. A different token is not.
+	if !slices.Equal(got, []string{"detail@example.org", "first@example.org", "second@example.org"}) {
 		t.Errorf("cached addresses for %s = %v", alias, got)
 	}
 	if h, m, n, _ := c.GetStats(); hits != h || misses != m || size != n || c.Generation() != generation {

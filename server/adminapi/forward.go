@@ -379,7 +379,7 @@ func (s *Server) applyForwardedChange(effect forwardedEffect, address, answered 
 		return
 	}
 	a := sessionAccount{addresses: []string{address}}
-	if answered != "" && !strings.EqualFold(answered, address) {
+	if answered != "" && !sameAddress(answered, address) {
 		a.addresses = append(a.addresses, answered)
 	}
 	if effect == effectEndSessions {

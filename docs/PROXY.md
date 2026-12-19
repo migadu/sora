@@ -335,6 +335,8 @@ a loopback address: the request and the answer carry password hashes. Sora refus
 - a plain `http://` URL to any other host;
 - a URL that does not parse, has no host, or has a scheme other than `http` or `https`;
 - `$email` or `$ip` in the host part of the URL;
+- no `$email` in the path or the query, the only parts sent that carry the user (a `$email` in
+  the fragment or in credentials written into the URL is not sent);
 - a `timeout`, `circuit_breaker` or `transport` duration, or a `remote_port`, that does not parse.
 
 This holds with `lookup_local_users` or without. Credentials written into the URL

@@ -2538,6 +2538,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            The address belongs to different accounts: the database has it as a credential of
+            one account and the remote lookup answers another, or two proxies' cached logins
+            name different accounts. Nothing is kicked; kick each account by its own address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: Account resolution failed before any kick, or the kick could not be issued on any tracker.
           content:
@@ -2603,6 +2612,15 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: >-
+            The address belongs to different accounts: the database has it as a credential of
+            one account and the remote lookup answers another, or two proxies' cached logins
+            name different accounts. Nothing is listed; list each account by its own address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: Internal server error.
           content:

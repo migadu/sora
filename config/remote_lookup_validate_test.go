@@ -45,6 +45,18 @@ func TestServerConfigValidateRemoteLookup(t *testing.T) {
 		{name: "$ip in host", enabled: true,
 			lookup:  "url = \"https://$ip.lookup.example.com/lookup?email=$email\"\n",
 			wantErr: "$ip is allowed only in the path and query"},
+		// $email is the only thing that tells the lookup service which user is meant.
+		{name: "no $email", enabled: true,
+			lookup:  "url = \"https://lookup.example.com/lookup\"\n",
+			wantErr: "$email must be in the path or the query"},
+		{name: "$email in the fragment only", enabled: true,
+			lookup:  "url = \"https://lookup.example.com/lookup?ip=$ip#$email\"\n",
+			wantErr: "$email must be in the path or the query"},
+		{name: "$email in the credentials only", enabled: true,
+			lookup:  "url = \"https://$email@lookup.example.com/lookup\"\n",
+			wantErr: "$email must be in the path or the query"},
+		{name: "$email in the path", enabled: true,
+			lookup: "url = \"https://lookup.example.com/users/$email\"\n"},
 		{name: "plaintext to a remote host", enabled: true,
 			lookup:  "url = \"http://lookup.example.com/lookup?email=$email\"\n",
 			wantErr: "remote_lookup.url must use https:// for non-loopback hosts"},
@@ -131,12 +143,12 @@ func TestValidateRemoteLookupURL(t *testing.T) {
 		url     string
 		wantErr bool
 	}{
-		{"https://lookup.example.com/auth", false},
-		{"https://example.com", false},
-		{"http://localhost:8080/lookup", false},
-		{"http://127.0.0.1/lookup", false},
-		{"http://[::1]:9000/lookup", false},
-		{"http://127.0.0.5/lookup", false}, // 127.0.0.0/8 is loopback
+		{"https://lookup.example.com/auth?email=$email", false},
+		{"https://example.com?email=$email", false},
+		{"http://localhost:8080/lookup?email=$email", false},
+		{"http://127.0.0.1/lookup?email=$email", false},
+		{"http://[::1]:9000/lookup?email=$email", false},
+		{"http://127.0.0.5/lookup?email=$email", false}, // 127.0.0.0/8 is loopback
 		{"http://example.com/lookup", true},
 		{"http://10.0.0.5:8080/lookup", true},
 		{"http://lookup.internal/auth", true},
@@ -144,6 +156,7 @@ func TestValidateRemoteLookupURL(t *testing.T) {
 		{"ftp://localhost/lookup", true},
 		{"//localhost/lookup", true},
 		{"file://127.0.0.1/lookup", true},
+		{"https://lookup.example.com/auth", true}, // no $email: every lookup asks about the same URL
 	}
 	for _, c := range cases {
 		err := validateRemoteLookupURL(c.url)
@@ -190,7 +203,7 @@ func TestRemoteLookupRequestURLKeepsValidTemplateParseable(t *testing.T) {
 	templates := []string{
 		"https://lookup.example.com/lookup?email=$email&ip=$ip",
 		"https://lookup.example.com/user/$email/$ip/info",
-		"https://$email:$ip@lookup.example.com/lookup",
+		"https://$email:$ip@lookup.example.com/lookup?email=$email",
 		"https://lookup.example.com:8443/lookup?email=$email#$ip",
 		"http://[::1]:8080/$email?ip=$ip",
 	}

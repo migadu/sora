@@ -620,9 +620,19 @@ func roundToTwoDecimals(val float64) float64 {
 
 // --- Methods for Proxy Usage ---
 
+// sameLogin reports whether a cache key's submitted login names the same user as want:
+// the same address once +detail is dropped, as the remote lookup is asked it
+// (Address.MasterAddress). A token after a second @ is kept: another token can name
+// another user.
+func sameLogin(login string, want server.Address) bool {
+	addr, err := server.NewAddress(login)
+	return err == nil && addr.MasterAddress() == want.MasterAddress()
+}
+
 // CachedRemoteAddresses returns the addresses a proxy can still use to sign in
-// this submitted login from its cache. The lookup service may since have refused
-// the login. Reading the mappings neither counts a login nor refreshes a TTL.
+// this submitted login from its cache, under any +detail spelling of it. The lookup
+// service may since have refused the login. Reading the mappings neither counts a
+// login nor refreshes a TTL.
 func (c *LookupCache) CachedRemoteAddresses(serverName, username string) []string {
 	if c == nil {
 		return nil
@@ -647,22 +657,20 @@ func (c *LookupCache) CachedRemoteAddresses(serverName, username string) []strin
 		if !ok {
 			continue
 		}
-		local, _, _ := strings.Cut(strings.TrimSpace(login), "@")
-		if strings.ToLower(local) == want.LocalPart() {
+		if sameLocalPart(login, want) {
 			candidates = append(candidates, candidate{login, it.entry.ActualEmail})
 		}
 	}
 	c.mu.RUnlock()
 
-	// FullAddress folds the mailbox and domain but preserves +detail and the
-	// case-sensitive token after a second @. A different token can name another user.
 	var addresses []string
 	seen := make(map[string]bool)
 	for _, entry := range candidates {
-		addr, err := server.NewAddress(entry.login)
-		if err != nil || addr.FullAddress() != want.FullAddress() {
+		if !sameLogin(entry.login, want) {
 			continue
 		}
+		// Addresses compare in the lower case DeriveAccountIDFromEmail keys them by,
+		// never case-folded: σ and ς are two addresses with two account IDs.
 		actual := strings.TrimSpace(entry.actual)
 		key := strings.ToLower(actual)
 		if actual != "" && !seen[key] {
@@ -671,6 +679,57 @@ func (c *LookupCache) CachedRemoteAddresses(serverName, username string) []strin
 		}
 	}
 	return addresses
+}
+
+// sameLocalPart is the cheap test done under the lock before sameLogin parses a key:
+// whether the login's local part, without +detail, is want's.
+func sameLocalPart(login string, want server.Address) bool {
+	local, _, _ := strings.Cut(strings.TrimSpace(login), "@")
+	base, _, _ := strings.Cut(strings.ToLower(local), "+")
+	return base == want.BaseLocalPart()
+}
+
+// InvalidateLogin removes every entry a proxy cached for a submitted login under
+// serverName, in any +detail spelling of it (sameLogin), positive or negative, so
+// that its next login asks the remote lookup again. It is for a login whose owner
+// may have changed: the entries may name any account. Safe on a nil receiver.
+func (c *LookupCache) InvalidateLogin(serverName, username string) {
+	if c == nil {
+		return
+	}
+	want, err := server.NewAddress(username)
+	if err != nil {
+		c.InvalidateUser(serverName, username)
+		return
+	}
+	prefix := makeKey(serverName, "")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+	for key, it := range c.entries {
+		login, ok := strings.CutPrefix(key, prefix)
+		if ok && sameLocalPart(login, want) && sameLogin(login, want) {
+			c.remove(it)
+		}
+	}
+	c.entriesGauge.Set(float64(len(c.entries)))
+}
+
+// CachesAccount reports whether an unexpired positive entry still lets accountID
+// sign in: evidence that the account exists, after its sessions have ended.
+func (c *LookupCache) CachesAccount(accountID int64) bool {
+	if c == nil || accountID == 0 {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := time.Now()
+	for it := c.positive.back; it != nil && now.Before(it.entry.ExpiresAt); it = it.prev {
+		if it.entry.AccountID == accountID && it.entry.Result == AuthSuccess {
+			return true
+		}
+	}
+	return false
 }
 
 // Get retrieves a cached entry

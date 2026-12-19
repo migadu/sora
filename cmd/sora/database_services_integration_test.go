@@ -24,7 +24,7 @@ func TestInitializeServices_ConnectsDatabaseForServersThatQueryIt(t *testing.T) 
 		dbName = "sora_test_db"
 	}
 	remoteLookup := func(enabled, localUsers bool) *config.RemoteLookupConfig {
-		return &config.RemoteLookupConfig{Enabled: enabled, URL: "http://127.0.0.1:9/lookup", LookupLocalUsers: localUsers}
+		return &config.RemoteLookupConfig{Enabled: enabled, URL: "http://127.0.0.1:9/lookup?email=$email", LookupLocalUsers: localUsers}
 	}
 	proxy := func(typ string, rl *config.RemoteLookupConfig) config.ServerConfig {
 		return config.ServerConfig{

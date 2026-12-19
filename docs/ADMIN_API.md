@@ -1121,8 +1121,10 @@ a `note`.
 ```
 
 The entries have the same fields as in 11.1. Sora resolves the account as for a kick (11.4)
-and lists entries under its database ID or any of its known addresses, compared
-case-insensitively. If resolution fails, Sora logs a warning and lists what it can identify.
+and lists entries under its database ID or any of its known addresses, compared in lower case
+(not case-folded: `σ@` and `ς@` are two addresses, as they are two account IDs). An address that
+belongs to two accounts (11.4) gives `409` and lists nothing. If resolution fails otherwise, Sora
+logs a warning and lists what it can identify.
 Entries with `local_count: 0` (sessions on peers only) are included. An address that does
 not parse gives `400`. Without trackers the answer is an empty list with a `note`.
 
@@ -1147,11 +1149,26 @@ from every credential of the database account. If only the lookup knows the alia
 its answer against the database too.
 
 With the Admin API's own [remote lookup](#21-without-a-database), a refused or removed alias
-can still name a session through an unexpired login on a selected proxy on this node. If the
-caches disagree, or if neither the database, a cache nor a session tracked directly under the
-address identifies the account, the kick fails. Use the address shown in `GET /admin/connections`
-when the alias mapping has expired. During a lookup outage Sora uses the database's IDs if
-the database knows the submitted address. Otherwise the kick fails.
+can still name a session through an unexpired login on a selected proxy on this node, under
+the alias or any `+detail` spelling of it (the lookup is asked without the detail). An account's
+own address is found the same way after its last session has ended, as long as a proxy still
+caches a login to it. If neither the database, a cache nor a session tracked directly under the
+address identifies the account, the kick fails with `500`. Use the address shown in
+`GET /admin/connections` when the alias mapping has expired. During a lookup outage Sora uses
+the database's IDs if the database knows the submitted address. Otherwise the kick fails.
+
+**An address of two accounts.** When the database has the address as a credential of one
+account and the lookup answers it with another, or two proxies' caches sign it in to different
+accounts, the kick answers `409` and ends nothing: ending both would end another user's
+sessions, ending one would leave the other's open. Kick each account by its own address, and
+correct the database or the lookup service.
+
+**A moved alias.** The kick also drops every login the chosen trackers' proxies cached for the
+submitted address, in every `+detail` spelling and whatever account it names, here and on
+cluster peers. After the lookup service moves an alias to another account, a kick of the alias
+ends the new owner's sessions and leaves no cached login to the previous owner through it. The
+previous owner's sessions opened through the alias cannot be told from its others; kick that
+account by its own address to end them.
 
 For each chosen tracker, the kick closes every session the account has on this node at once
 and drops its cached logins there, so the next login is looked up afresh. In cluster mode it
@@ -1179,6 +1196,7 @@ Errors:
 | 400 | `Invalid JSON body`, `user_email is required for kick operation`, `invalid email address: ...` |
 | 404 | `No connection trackers found for protocol: imap` |
 | 503 | `Connection tracking not available (requires cluster mode)`: this node has no tracker. |
+| 409 | `The address belongs to different accounts; kick each account by its own address`. Nothing is kicked. |
 | 500 | `Failed to resolve account` when a database query fails or the account cannot be resolved as described above. Nothing is kicked. |
 | 500 | `Failed to kick user on any protocol` |
 
