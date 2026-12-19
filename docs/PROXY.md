@@ -1272,8 +1272,12 @@ On a node without database access:
 An `http_admin_api` server on a proxy node lets you see the proxies' backend health with
 `sora-admin health status --backends`, since that state lives in the proxy process. With its own
 `[server.remote_lookup]` (and `lookup_local_users = false`) it needs no database: it lists and
-kicks sessions, asking the lookup which account an address belongs to, and answers `503` for the
-endpoints that manage accounts ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)).
+kicks sessions, asking the lookup which account an address belongs to
+([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)). It provisions and manages
+accounts by forwarding each account request to the Admin API of the account's pool, which a
+pool names with `admin_api_url` and `admin_api_key`
+([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)); without those, the
+account endpoints answer `503`.
 Without that block the Admin API needs the database, so such a node connects to PostgreSQL, and
 then also honors backend maintenance.
 

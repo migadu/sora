@@ -398,17 +398,20 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 		method, path string
 		handlers     []string
 		request      any
-		database     bool // the route wraps the handler in requireDatabase
+		// wrapper is the function the route wraps the handler in: requireDatabase, or
+		// accountRoute, whose forwarding (forwardAccount) answers and reads a query
+		// parameter of its own on a node without a database.
+		wrapper string
 	}{
-		{"POST", "/connections/kick", []string{"handleKickConnections"}, KickConnectionsRequest{}, false},
-		{"POST", "/accounts/{email}/credentials", []string{"handleAddCredential"}, AddCredentialRequest{}, true},
-		{"DELETE", "/accounts/{email}", []string{"handleDeleteAccount", "handlePurgeAccount"}, nil, true},
-		{"POST", "/accounts/{email}/messages/restore", []string{"handleRestoreMessages"}, nil, true},
-		{"DELETE", "/credentials/{email}", []string{"handleDeleteCredential"}, nil, true},
-		{"GET", "/usage/accounts", []string{"handleAccountUsage"}, nil, true},
-		{"GET", "/cache/metrics", []string{"handleCacheMetrics"}, nil, true},
-		{"GET", "/uploader/status", []string{"handleUploaderStatus"}, nil, true},
-		{"GET", "/uploader/failed", []string{"handleFailedUploads"}, nil, true},
+		{"POST", "/connections/kick", []string{"handleKickConnections"}, KickConnectionsRequest{}, ""},
+		{"POST", "/accounts/{email}/credentials", []string{"handleAddCredential"}, AddCredentialRequest{}, "accountRoute"},
+		{"DELETE", "/accounts/{email}", []string{"handleDeleteAccount", "handlePurgeAccount"}, nil, "accountRoute"},
+		{"POST", "/accounts/{email}/messages/restore", []string{"handleRestoreMessages"}, nil, "accountRoute"},
+		{"DELETE", "/credentials/{email}", []string{"handleDeleteCredential"}, nil, "accountRoute"},
+		{"GET", "/usage/accounts", []string{"handleAccountUsage"}, nil, "requireDatabase"},
+		{"GET", "/cache/metrics", []string{"handleCacheMetrics"}, nil, "requireDatabase"},
+		{"GET", "/uploader/status", []string{"handleUploaderStatus"}, nil, "requireDatabase"},
+		{"GET", "/uploader/failed", []string{"handleFailedUploads"}, nil, "requireDatabase"},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			op := openAPIOperation(t, tc.method, tc.path)
@@ -419,8 +422,14 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 
 			documented := openAPIResponses(t, op)
 			answering := accessMiddleware(t)
-			if tc.database {
+			readers := fns
+			switch tc.wrapper {
+			case "requireDatabase":
 				answering = append(answering, handlerFunc(t, "requireDatabase"))
+			case "accountRoute":
+				forward := handlerFunc(t, "forwardAccount")
+				answering = append(answering, handlerFunc(t, "accountRoute"), forward)
+				readers = append(slices.Clone(fns), forward)
 			}
 			written := handlerResponses(t, append(answering, fns...)...)
 			var codes []string
@@ -446,7 +455,7 @@ func TestOpenAPIOperationsMatchHandlers(t *testing.T) {
 				}
 			}
 
-			if spec, wire := openAPIQueryParameters(op), handlerQueryParameters(fns...); !slices.Equal(spec, wire) {
+			if spec, wire := openAPIQueryParameters(op), handlerQueryParameters(readers...); !slices.Equal(spec, wire) {
 				t.Errorf("query parameters do not match what the handler reads\n  spec: %v\n  read: %v", spec, wire)
 			}
 

@@ -1706,6 +1706,11 @@ timeouts.min_bytes_per_minute = 512         # Slowloris guard (bytes/min, 0 = di
 # remote_tls_use_starttls = false       # IMAP/POP3/LMTP/ManageSieve dial plaintext and STARTTLS after the greeting; the User API always uses implicit TLS
 # remote_tls_verify = true
 # remote_tls_ca_file = "/etc/sora/sora0-ca.pem"  # private-CA / self-signed backends; default: system roots
+# On a node without a database, the Admin API forwards account requests (create, change, delete)
+# for this pool's accounts to the Admin API of the installation behind it (docs/ADMIN_API.md 2.2):
+# admin_api_url = "https://admin.sora0.example:8080"   # https:// unless loopback
+# admin_api_key = ""                                   # that Admin API's api_key
+# admin_api_ca_file = "/etc/sora/sora0-ca.pem"         # [OPTIONAL] default: system roots
 #
 # [[pool]]
 # name = "sora1"
@@ -2460,8 +2465,9 @@ proxy_protocol_timeout = "5s"
 
 # [OPTIONAL] On a proxy node whose users all come from a remote lookup, the Admin API can run
 # without a database: give it the lookup the proxies use. It then lists and kicks sessions (asking
-# the lookup which account an alias belongs to) and shows proxy backend health; the endpoints that
-# manage accounts answer 503. With lookup_local_users = true it needs the database as before.
+# the lookup which account an alias belongs to) and shows proxy backend health. Account requests go
+# to the Admin API of the account's [[pool]] (admin_api_url there); without one they answer 503.
+# With lookup_local_users = true it needs the database as before.
 # [server.remote_lookup]
 # enabled = true
 # url = "https://auth-api.example.com/lookup?email=$email"

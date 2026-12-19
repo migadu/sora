@@ -1219,6 +1219,9 @@ carries its own backend settings: nothing is inherited from the `[[server]]` tha
 | `remote_use_xclient` | bool | `false` | POP3 and LMTP only. |
 | `remote_use_utf8` | bool | `false` | POP3 only, Sora backends only. |
 | `remote_skip_forwarding_with_proxy_protocol` | bool | `false` | IMAP and POP3 only. Leave out ID or XCLIENT on a connection to this pool that starts with a PROXY header. Needs `remote_use_proxy_protocol` and `remote_use_id_command` or `remote_use_xclient`; without them it is warned about. |
+| `admin_api_url` | string | none | The Admin API of the installation behind this pool. An `http_admin_api` on a node without a database forwards the account endpoints of the pool's accounts there ([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)). `https://` unless the host is a loopback address; no credentials, query or fragment. Warned about on a node where no Admin API runs without a database. |
+| `admin_api_key` | string | none | That Admin API's `api_key`. Required with `admin_api_url`. |
+| `admin_api_ca_file` | string | none | PEM file of CA certificates for that Admin API's certificate; without it, the system roots. Needs `admin_api_url`. |
 
 At startup Sora checks the pools as a whole (`Config.ValidatePools` in
 [config/pools.go](../config/pools.go)) and stops with a `[[pool]]` error when:
@@ -1229,6 +1232,9 @@ At startup Sora checks the pools as a whole (`Config.ValidatePools` in
   without a port clashes with any entry for the same host; entries with explicit, different ports
   may share a host (for example one pool per protocol on one machine);
 - `remote_tls_use_starttls` or `remote_tls_ca_file` is set without `remote_tls`;
+- `admin_api_url` is not an absolute `https://` URL (or `http://` to a loopback address) with a
+  host and without credentials, query or fragment, or has no `admin_api_key`; or
+  `admin_api_key` or `admin_api_ca_file` is set without `admin_api_url`;
 - `remote_ports` has a key that is not a proxy protocol, or a port outside 1-65535;
 - more than one pool has `default = true`;
 - a proxy server also has `remote_addrs`;

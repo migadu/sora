@@ -62,6 +62,7 @@ type Server struct {
 	settings       atomic.Pointer[reloadableSettings] // the settings ReloadConfig replaces
 	rdb            *resilient.ResilientDatabase       // nil on a node without a database (requireDatabase)
 	accountLookup  AccountLookup                      // the server's [server.remote_lookup], nil without one
+	pools          []poolAdminAPI                     // the [[pool]] blocks: where accountRoute forwards without a database
 	cache          *cache.Cache
 	uploader       *uploader.UploadWorker
 	storage        *storage.S3Storage
@@ -144,6 +145,7 @@ type ServerOptions struct {
 	ProxyServers       func() map[string]ProxyServer               // snapshot of proxy name -> proxy server (for backend health), see Server.trackers
 	AuthCache          AuthCacheStats                              // persistent auth cache (optional)
 	AccountLookup      AccountLookup                               // the server's [server.remote_lookup] client; nil without one
+	Pools              []config.PoolConfig                         // the [[pool]] blocks; their admin_api_url receives the account endpoints without a database
 	RedirectRateLimit  int
 	RedirectRateWindow time.Duration
 	MaxRedirectHops    int
@@ -321,6 +323,11 @@ func New(rdb *resilient.ResilientDatabase, options ServerOptions) (*Server, erro
 		sieveExtensions:    sieveengine.EffectiveExtensions(options.SieveExtensions),
 		sharedMailboxes:    options.SharedMailboxes,
 	}
+	pools, err := newPoolAdminAPIs(options.Pools)
+	if err != nil {
+		return nil, err
+	}
+	s.pools = pools
 	defaultStorage, err := options.Quota.DefaultStorage()
 	if err != nil {
 		return nil, fmt.Errorf("[quota]: %w", err)
@@ -531,30 +538,33 @@ func (s *Server) Run(ctx context.Context) error {
 func (s *Server) setupRoutes() http.Handler {
 	mux := http.NewServeMux()
 	// db marks a handler that reads or writes the database: on a node without one it
-	// answers 503 (requireDatabase), after the route has checked the method.
+	// answers 503 (requireDatabase), after the route has checked the method. account
+	// marks one that changes or reads one account: on a node without a database it is
+	// forwarded to the Admin API of the account's pool (accountRoute).
 	db := s.requireDatabase
+	account := func(h http.HandlerFunc) http.HandlerFunc { return s.accountRoute(h, effectNone) }
 
 	// Account management routes. {email} is one segment of the escaped path, which
 	// r.PathValue decodes once: a "/" in a local part (atext, RFC 5322 §3.2.3)
 	// arrives as %2F and is part of the address, never a separator (RFC 3986 §2.4).
-	mux.HandleFunc("/admin/accounts", s.routeHandler("POST", db(s.handleCreateAccount)))
+	mux.HandleFunc("/admin/accounts", s.routeHandler("POST", account(s.handleCreateAccount)))
 	mux.HandleFunc("/admin/accounts/{email}", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET":    db(s.handleGetAccount),
-		"PUT":    db(s.handleUpdateAccount),
-		"DELETE": db(s.handleDeleteAccount),
+		"GET":    account(s.handleGetAccount),
+		"PUT":    s.accountRoute(s.handleUpdateAccount, effectForgetLogins),
+		"DELETE": s.accountRoute(s.handleDeleteAccount, effectEndSessions),
 	}))
-	mux.HandleFunc("/admin/accounts/{email}/exists", s.routeHandler("GET", db(s.handleAccountExists)))
+	mux.HandleFunc("/admin/accounts/{email}/exists", s.routeHandler("GET", account(s.handleAccountExists)))
 	mux.HandleFunc("/admin/accounts/{email}/quota", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET": db(s.handleGetAccountQuota),
-		"PUT": db(s.handleSetAccountQuota),
+		"GET": account(s.handleGetAccountQuota),
+		"PUT": account(s.handleSetAccountQuota),
 	}))
-	mux.HandleFunc("/admin/accounts/{email}/restore", s.routeHandler("POST", db(s.handleRestoreAccount)))
+	mux.HandleFunc("/admin/accounts/{email}/restore", s.routeHandler("POST", account(s.handleRestoreAccount)))
 	mux.HandleFunc("/admin/accounts/{email}/credentials", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET":  db(s.handleListCredentials),
-		"POST": db(s.handleAddCredential),
+		"GET":  account(s.handleListCredentials),
+		"POST": account(s.handleAddCredential),
 	}))
-	mux.HandleFunc("/admin/accounts/{email}/messages/deleted", s.routeHandler("GET", db(s.handleListDeletedMessages)))
-	mux.HandleFunc("/admin/accounts/{email}/messages/restore", s.routeHandler("POST", db(s.handleRestoreMessages)))
+	mux.HandleFunc("/admin/accounts/{email}/messages/deleted", s.routeHandler("GET", account(s.handleListDeletedMessages)))
+	mux.HandleFunc("/admin/accounts/{email}/messages/restore", s.routeHandler("POST", account(s.handleRestoreMessages)))
 
 	// Domain-scoped account management routes
 	mux.HandleFunc("/admin/domains/", s.handleDomainOperations)
@@ -564,8 +574,8 @@ func (s *Server) setupRoutes() http.Handler {
 
 	// Credential management routes
 	mux.HandleFunc("/admin/credentials/{email}", s.multiMethodHandler(map[string]http.HandlerFunc{
-		"GET":    db(s.handleGetCredential),
-		"DELETE": db(s.handleDeleteCredential),
+		"GET":    account(s.handleGetCredential),
+		"DELETE": s.accountRoute(s.handleDeleteCredential, effectForgetLogins),
 	}))
 
 	// Connection management routes
