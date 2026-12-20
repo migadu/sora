@@ -170,8 +170,9 @@ auth_token = "lookup-token"
   a database their results are not stored, so the health endpoints (17) on other nodes do not
   show them.
 
-`sora-admin config validate` warns when the Admin API will run without a database, even if the
-file includes database settings. It rejects a file that needs a database but has none configured.
+`sora-admin config validate` prints the same warning when the Admin API will run without a
+database, even if the file includes database settings. It rejects a file that needs a database
+but has none configured.
 
 ### 2.2 Forwarding account endpoints
 
@@ -1676,9 +1677,11 @@ database query answers `500`.
 }
 ```
 
-`cache_management` is `false` on a node without a cache. `account_management`,
-`health_monitoring`, `uploader_monitoring` and `message_restoration` are `false` on a node
-without a database ([section 2.1](#21-without-a-database)). The other flags are always `true`.
+`cache_management` is `false` on a node without a cache. `health_monitoring` and
+`uploader_monitoring` are `false` on a node without a database
+([section 2.1](#21-without-a-database)). So are `account_management` and
+`message_restoration`, unless a pool names an Admin API to forward the account endpoints to
+([section 2.2](#22-forwarding-account-endpoints)). The other flags are always `true`.
 The flags say what the API can do, not what this node runs: section 6 lists what each endpoint
 needs. `endpoints` lists every endpoint, grouped as `account_management`, `domain_management`,
 `usage`, `credential_management`, `message_restoration`, `connection_management`,

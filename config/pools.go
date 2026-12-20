@@ -194,6 +194,18 @@ func (c *Config) poolWarnings() []string {
 	return warnings
 }
 
+// AdminAPIPools returns the names of the pools that name an Admin API (admin_api_url):
+// the pools an Admin API without a database forwards account endpoints to.
+func (c *Config) AdminAPIPools() []string {
+	var names []string
+	for i := range c.Pools {
+		if c.Pools[i].AdminAPIURL != "" {
+			names = append(names, c.Pools[i].Name)
+		}
+	}
+	return names
+}
+
 // HasPools reports whether the file declares named backend pools.
 func (c *Config) HasPools() bool {
 	return len(c.Pools) > 0

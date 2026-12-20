@@ -672,6 +672,15 @@ func TestConfigValidateReportsFileOnlyStartupWarnings(t *testing.T) {
 			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no database on this node; only the endpoints that read this node's memory are served, the others answer 503"},
 		},
 		{
+			// It says what start-up logs: the account endpoints are not 503 there.
+			name: "Admin API without a database, forwarding to the pools' Admin APIs",
+			content: adminAPI + lookup +
+				"[[pool]]\nname = \"pool-a\"\nbackends = [\"192.0.2.10\"]\ndefault = true\nadmin_api_url = \"https://admin.pool-a.example:8080\"\nadmin_api_key = \"pool-a-key\"\n\n" +
+				"[[pool]]\nname = \"pool-b\"\nbackends = [\"192.0.2.20\"]\n\n" +
+				"[[pool]]\nname = \"pool-c\"\nbackends = [\"192.0.2.30\"]\nadmin_api_url = \"https://admin.pool-c.example:8080\"\nadmin_api_key = \"pool-c-key\"\n",
+			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no database on this node; account endpoints are forwarded to the Admin API of the account's pool (pool-a, pool-c), the other database endpoints answer 503"},
+		},
+		{
 			name:     "Admin API with a configured database no server needs",
 			content:  dbOnly + adminAPI + lookup,
 			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no database on this node"},

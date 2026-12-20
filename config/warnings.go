@@ -130,7 +130,12 @@ func (c *Config) Warnings() []string {
 		}
 		if s.Type == "http_admin_api" {
 			if !database {
-				warn("Server %s (type: %s): no database on this node; only the endpoints that read this node's memory are served, the others answer 503", s.Name, s.Type)
+				// As start-up logs it (startDynamicHTTPAdminAPIServer).
+				if pools := c.AdminAPIPools(); len(pools) > 0 {
+					warn("Server %s (type: %s): no database on this node; account endpoints are forwarded to the Admin API of the account's pool (%s), the other database endpoints answer 503", s.Name, s.Type, strings.Join(pools, ", "))
+				} else {
+					warn("Server %s (type: %s): no database on this node; only the endpoints that read this node's memory are served, the others answer 503", s.Name, s.Type)
+				}
 			} else if !c.HasMailBackend() {
 				warn("Server %s (type: %s): no upload worker on this node (no imap, pop3 or lmtp server), POST /admin/mail/deliver will answer 503", s.Name, s.Type)
 			}

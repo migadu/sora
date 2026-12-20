@@ -2370,16 +2370,19 @@ func (s *Server) handleConfigInfo(w http.ResponseWriter, r *http.Request) {
 	// Return basic configuration information (non-sensitive)
 	// This is useful for debugging and system information
 
+	// Without a database the account endpoints, message restoration among them, are
+	// served by forwarding them to the account's pool (accountRoute).
+	accounts := s.rdb != nil || s.forwards()
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"server_type": "sora-http-api",
 		"features_enabled": map[string]bool{
-			"account_management":    s.rdb != nil,
+			"account_management":    accounts,
 			"connection_management": true,
 			"cache_management":      s.cache != nil,
 			"health_monitoring":     s.rdb != nil,
 			"auth_statistics":       true,
 			"uploader_monitoring":   s.rdb != nil,
-			"message_restoration":   s.rdb != nil,
+			"message_restoration":   accounts,
 		},
 		"endpoints": map[string][]string{
 			"account_management": {

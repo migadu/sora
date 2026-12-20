@@ -2414,12 +2414,7 @@ func startDynamicHTTPAdminAPIServer(ctx context.Context, deps *serverDependencie
 	if deps.resilientDB == nil {
 		// The node connects to no database: this server's remote_lookup answers for every
 		// user (config.ServerConfig.NeedsDatabase).
-		var forwardsTo []string
-		for _, p := range deps.config.Pools {
-			if p.AdminAPIURL != "" {
-				forwardsTo = append(forwardsTo, p.Name)
-			}
-		}
+		forwardsTo := deps.config.AdminAPIPools()
 		if len(forwardsTo) == 0 {
 			logger.Warn("HTTP Admin API: no database on this node; only the endpoints that read this node's memory are served, the others answer 503", "name", serverConfig.Name)
 		} else {

@@ -146,8 +146,12 @@ timeout = "5s"
 			Features map[string]bool `json:"features_enabled"`
 		}
 		admin.expect(http.MethodGet, "/admin/config", nil, http.StatusOK, &cfg)
-		if cfg.Features["account_management"] {
-			t.Error("features_enabled.account_management = true on a node without a database")
+		// The account endpoints are served, by forwarding; what needs a database here is not.
+		if !cfg.Features["account_management"] {
+			t.Error("features_enabled.account_management = false on a node that forwards account endpoints")
+		}
+		if cfg.Features["health_monitoring"] {
+			t.Error("features_enabled.health_monitoring = true on a node without a database")
 		}
 		admin.expect(http.MethodGet, "/admin/usage/accounts", nil, http.StatusServiceUnavailable, nil)
 	})

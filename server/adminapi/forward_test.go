@@ -356,3 +356,30 @@ func TestForwardAccountReadOnlyKey(t *testing.T) {
 		t.Errorf("the pool got %+v, want the GET alone, with the pool's key", got)
 	}
 }
+
+// GET /admin/config on a node that forwards says the account endpoints are served,
+// message restoration among them: they are, by the pool's Admin API. What needs this
+// node's own database stays false.
+func TestConfigInfoOfAForwardingNode(t *testing.T) {
+	h, _, _ := forwardingServer(t, &routedLookup{}, nil)
+	rec := serveAdminRequest(t, h, http.MethodGet, "/admin/config", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /admin/config: %d %s", rec.Code, rec.Body)
+	}
+	var cfg struct {
+		Features map[string]bool `json:"features_enabled"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for feature, want := range map[string]bool{
+		"account_management":  true,
+		"message_restoration": true,
+		"health_monitoring":   false,
+		"uploader_monitoring": false,
+	} {
+		if got := cfg.Features[feature]; got != want {
+			t.Errorf("features_enabled.%s = %v on a node that forwards account endpoints, want %v", feature, got, want)
+		}
+	}
+}
