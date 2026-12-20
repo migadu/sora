@@ -231,7 +231,7 @@ that cannot be read or parsed has no `[logging]` to follow: that error goes to s
 | An `imap` server's `client_filters` entry has none of `client_name`, `client_version` and `ja4_fingerprints` (empty ones count as unset), or an empty `ja4_fingerprints` pattern | `server "<name>": client_filters #<n>: none of client_name, client_version and ja4_fingerprints is set, so it matches no client` or `server "<name>": client_filters #<n>: ja4_fingerprints "": an empty pattern matches every TLS fingerprint` |
 | A server's `auth_rate_limit` has a negative count or duration, or a `delay_multiplier` that is negative, `nan` or `inf` | `server "<name>": auth_rate_limit.<key> must not be negative, got <value>` or `server "<name>": auth_rate_limit.delay_multiplier must be a finite number, got <value>` |
 | An `lmtp` or `http_admin_api` server has a `limits.redirect_rate_window` of zero or less | `server "<name>": limits.redirect_rate_window must be positive, got "<value>" (set limits.redirect_rate_limit = 0 to disable the limit)` |
-| A proxy server has a `remote_port` that is not a port number | `server "<name>": invalid remote_port: ...` |
+| A proxy or `http_admin_api` server has a `remote_port` that is not a port number | `server "<name>": invalid remote_port: ...` |
 | A proxy or `http_admin_api` server has `remote_lookup` enabled without a `url`; with a `url` that is not an absolute `http://` or `https://` URL with a host, has `$email` or `$ip` in the host, has no `$email` in the path or query, or uses `http://` to a host other than `localhost` or a loopback address (see [PROXY.md section 4.1](PROXY.md#41-the-request)); or with a `timeout`, `remote_port`, `circuit_breaker` or `transport` value that does not parse | `server "<name>": remote_lookup.url is required when remote_lookup is enabled`, `server "<name>": remote_lookup.url must use https:// for non-loopback hosts ...` or `server "<name>": invalid remote_lookup.<key>: ...` |
 | An `http_admin_api` server has `remote_lookup` enabled with a `timeout` of zero or less | `server "<name>": remote_lookup.timeout must be positive, got "<value>"` |
 | A `metrics` server's `path` does not begin with `/`, or is not a pattern Go's `http.ServeMux` accepts | `server "<name>": metrics path "<path>" must begin with '/'` or `server "<name>": invalid metrics path "<path>": ...` |
@@ -1088,7 +1088,7 @@ names it.
 | Key | Type | Default | Applies to | Meaning |
 |---|---|---|---|---|
 | `remote_addrs` | list of strings | none | proxies | Backends. Required unless the file has `[[pool]]` blocks, and not allowed together with them. An entry without a host (`""`, `":143"`), or one with whitespace inside it, is refused. |
-| `remote_port` | integer or string | none | proxies | Port for backends written without one (`remote_addrs` entries and `[[pool]]` members). |
+| `remote_port` | integer or string | none | proxies, `http_admin_api` | Port for backends written without one (`remote_addrs` entries and `[[pool]]` members). On an `http_admin_api` without a database: the port of the Admin API on the pools' backends, for a pool without `remote_ports.admin_api`; default the port of its own `addr` ([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)). |
 | `remote_tls` | bool | `false` | proxies | TLS to the backends (HTTPS for `user_api_proxy`). |
 | `remote_tls_use_starttls` | bool | `false` | line proxies | STARTTLS to the backends. Needs `remote_tls`; without it the key is ignored with a warning and the backend leg is plaintext. |
 | `remote_tls_verify` | bool | `false` | proxies | Verify backend certificates. |
@@ -1208,7 +1208,7 @@ carries its own backend settings: nothing is inherited from the `[[server]]` tha
 |---|---|---|---|
 | `name` | string | required | Unique, without spaces. |
 | `backends` | list of strings | required | Backend hosts. A host without a port gets `remote_ports` for the dialing proxy's protocol, else that proxy's `remote_port`. |
-| `remote_ports` | table | none | Port per protocol for the backends without a port, keyed `imap`, `pop3`, `managesieve`, `lmtp`, `user_api`: `{ imap = 993, pop3 = 995 }`. A protocol left out uses the proxy's `remote_port`. Warned about when every backend has a port. |
+| `remote_ports` | table | none | Port per protocol for the backends without a port, keyed `imap`, `pop3`, `managesieve`, `lmtp`, `user_api`: `{ imap = 993, pop3 = 995 }`. A protocol left out uses the proxy's `remote_port`. Warned about when every backend has a port. The `admin_api` key is the port of the Admin API on every backend of the pool, written with a port or not: where an `http_admin_api` without a database forwards the pool's account requests ([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)). Left out, that Admin API's `remote_port`, else its own port. |
 | `default` | bool | `false` | Route users the lookup answers without a pool into this pool. At most one. |
 | `remote_tls` | bool | `false` | |
 | `remote_tls_use_starttls` | bool | `false` | Needs `remote_tls`. |
@@ -1219,9 +1219,7 @@ carries its own backend settings: nothing is inherited from the `[[server]]` tha
 | `remote_use_xclient` | bool | `false` | POP3 and LMTP only. |
 | `remote_use_utf8` | bool | `false` | POP3 only, Sora backends only. |
 | `remote_skip_forwarding_with_proxy_protocol` | bool | `false` | IMAP and POP3 only. Leave out ID or XCLIENT on a connection to this pool that starts with a PROXY header. Needs `remote_use_proxy_protocol` and `remote_use_id_command` or `remote_use_xclient`; without them it is warned about. |
-| `admin_api_url` | string | none | The Admin API of the installation behind this pool. An `http_admin_api` on a node without a database forwards the account endpoints of the pool's accounts there ([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)). `https://` unless the host is a loopback address; no credentials, query or fragment. Warned about on a node where no Admin API runs without a database. |
-| `admin_api_key` | string | none | That Admin API's `api_key`. Required with `admin_api_url`. |
-| `admin_api_ca_file` | string | none | PEM file of CA certificates for that Admin API's certificate; without it, the system roots. Needs `admin_api_url`. |
+| `admin_api_key` | string | none | The key the account requests forwarded to this pool's backends carry, when their Admin API takes another `api_key` than this node's. Without it, the client's own key goes through. Warned about, like `remote_ports.admin_api`, on a node where no Admin API forwards. |
 
 At startup Sora checks the pools as a whole (`Config.ValidatePools` in
 [config/pools.go](../config/pools.go)) and stops with a `[[pool]]` error when:
@@ -1232,10 +1230,9 @@ At startup Sora checks the pools as a whole (`Config.ValidatePools` in
   without a port clashes with any entry for the same host; entries with explicit, different ports
   may share a host (for example one pool per protocol on one machine);
 - `remote_tls_use_starttls` or `remote_tls_ca_file` is set without `remote_tls`;
-- `admin_api_url` is not an absolute `https://` URL (or `http://` to a loopback address) with a
-  host and without credentials, query or fragment, or has no `admin_api_key`; or
-  `admin_api_key` or `admin_api_ca_file` is set without `admin_api_url`;
-- `remote_ports` has a key that is not a proxy protocol, or a port outside 1-65535;
+- `remote_ports` has a key that is not a proxy protocol or `admin_api`, or a port outside 1-65535;
+- an `http_admin_api` server forwards account requests (no database on the node), a pool has no
+  `remote_ports.admin_api`, and the server has neither `remote_port` nor a port in `addr`;
 - more than one pool has `default = true`;
 - a proxy server also has `remote_addrs`;
 - a pool backend has no port, its pool's `remote_ports` lacks the proxy's protocol, and the proxy

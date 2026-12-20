@@ -76,10 +76,9 @@ components:
                 error: "Host not allowed"
     AccountNotServed:
       description: >-
-        This node has no database and cannot forward the account to the Admin API of
-        its pool: no [[pool]] names an admin_api_url ("Not available on this node: no
-        database"), the account's pool names none ("Not available on this node: pool
-        ... has no admin_api_url"), or the remote lookup gives no answer or routes the
+        This node has no database and cannot forward the account to the Admin API on
+        the backends of its pool: the node has no [[pool]] blocks ("Not available on
+        this node: no database"), or the remote lookup gives no answer or routes the
         account to no pool of this node ("Cannot route the account: ...").
       content:
         application/json:
@@ -89,9 +88,9 @@ components:
             error: "Not available on this node: no database"
     PoolAdminAPIFailed:
       description: >-
-        Only on an Admin API without a database: the Admin API of the account's pool
-        could not be reached, or refused this node's admin_api_key or address (401 or
-        403 there).
+        Only on an Admin API without a database: the Admin API on no backend of the
+        account's pool could be reached, or it refused the key (the client's, or the
+        pool's admin_api_key) or this node's address (401 or 403 there).
       content:
         application/json:
           schema:

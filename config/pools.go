@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,16 +48,25 @@ type PoolConfig struct {
 	// ports differ from the proxies' remote_port, such as an older server on implicit-TLS
 	// ports next to Sora pools on plaintext ones. A protocol it does not name keeps the
 	// proxy's remote_port, and a port written on a backend always wins.
+	//
+	// The admin_api key is the port of the Admin API on this pool's backends, where an
+	// Admin API on a node without a database forwards the pool's account requests. A port
+	// written on a backend is its mail port and does not apply there; without the key the
+	// Admin API's remote_port is used, else the port it listens on itself
+	// (ServerConfig.AdminAPIBackendPort).
 	RemotePorts map[string]int `toml:"remote_ports"`
 
-	// AdminAPIURL is the Admin API of the installation behind this pool. An Admin API on a
-	// node without a database forwards the account endpoints of the pool's accounts there,
-	// with AdminAPIKey as its bearer token; AdminAPICAFile, a PEM file of CA certificates,
-	// verifies its certificate in place of the system roots.
-	AdminAPIURL    string `toml:"admin_api_url"`
-	AdminAPIKey    string `toml:"admin_api_key" secret:"true"`
-	AdminAPICAFile string `toml:"admin_api_ca_file"`
+	// AdminAPIKey is the bearer token those forwarded requests carry, for an installation
+	// whose Admin APIs take another api_key than this node's. Empty, the client's own key
+	// goes through: the backends run the same Admin API with the same keys.
+	AdminAPIKey string `toml:"admin_api_key" secret:"true"`
 }
+
+// AdminAPIPortKey is the remote_ports key of the Admin API on a pool's backends.
+const AdminAPIPortKey = "admin_api"
+
+// poolPortKeys are the keys remote_ports accepts: the proxies' protocols and the Admin API.
+var poolPortKeys = append(slices.Clone(PoolProtocols), AdminAPIPortKey)
 
 // BackendHost is the host of a pool backend or of a backend a remote lookup names, in
 // the spelling pools compare hosts in: lower case, IP addresses canonical, no brackets
@@ -68,38 +76,8 @@ func BackendHost(addr string) string {
 	return host
 }
 
-// validateAdminAPIURL checks a pool's admin_api_url: an absolute http(s) URL with a host
-// and no credentials, query or fragment, on https:// unless the host is a loopback
-// address. The requests carry the pool's admin_api_key and account passwords.
-func validateAdminAPIURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid admin_api_url: %w", MaskURLError(err))
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("invalid admin_api_url: scheme must be http or https (got %q)", u.Scheme)
-	}
-	if u.Hostname() == "" {
-		return fmt.Errorf("invalid admin_api_url: no host")
-	}
-	if u.User != nil {
-		return fmt.Errorf("invalid admin_api_url: credentials belong in admin_api_key, not in the URL")
-	}
-	if u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(rawURL, "?") || strings.HasSuffix(rawURL, "#") {
-		return fmt.Errorf("invalid admin_api_url: no query or fragment allowed; the request path and query are appended")
-	}
-	if u.Scheme == "https" {
-		return nil
-	}
-	host := u.Hostname()
-	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
-		return nil
-	}
-	return fmt.Errorf("admin_api_url must use https:// for non-loopback hosts (got scheme %q); plaintext exposes the Admin API key and account passwords", u.Scheme)
-}
-
-// PoolProtocols are the keys of a pool's remote_ports: the protocol of each proxy server
-// type, its type without the "_proxy" suffix (see PoolProtocol).
+// PoolProtocols are the keys of a pool's remote_ports for its proxies: the protocol of each
+// proxy server type, its type without the "_proxy" suffix (see PoolProtocol).
 var PoolProtocols = []string{"imap", "pop3", "managesieve", "lmtp", "user_api"}
 
 // PoolProtocol is the remote_ports key of a proxy server type ("imap_proxy" -> "imap",
@@ -150,7 +128,9 @@ func (p *PoolConfig) GetRemoteTLSVerify() bool {
 
 // WarnUnusedConfigOptions logs warnings for [[pool]] options that have no effect.
 func (p *PoolConfig) WarnUnusedConfigOptions(logger func(format string, args ...any)) {
-	if len(p.RemotePorts) > 0 && !p.hasPortlessBackend() {
+	// A port written on a backend is a mail port: remote_ports.admin_api applies anyway.
+	proxyPorts := slices.ContainsFunc(PoolProtocols, func(protocol string) bool { return p.RemotePorts[protocol] != 0 })
+	if proxyPorts && !p.hasPortlessBackend() {
 		logger("WARNING: [[pool]] %q has 'remote_ports' configured, but every backend has a port of its own, so it has no effect", p.Name)
 	}
 	if !p.RemoteSkipForwardingWithProxyProtocol {
@@ -175,35 +155,61 @@ func (c *Config) poolWarnings() []string {
 			warnings = append(warnings, fmt.Sprintf(format, args...))
 		})
 	}
-	// Only an Admin API on a node without a database forwards account endpoints. The
-	// servers are read here directly: GetAllServers calls this function.
-	adminAPI, database := false, false
-	for i := range c.DynamicServers {
-		if s := &c.DynamicServers[i]; s.IsEnabled() {
-			adminAPI = adminAPI || s.Type == "http_admin_api"
-			database = database || s.NeedsDatabase()
+	forwards := c.AdminAPIForwards()
+	for i := range c.Pools {
+		p := &c.Pools[i]
+		var unused []string
+		if p.AdminAPIKey != "" {
+			unused = append(unused, "'admin_api_key'")
 		}
-	}
-	if !adminAPI || database {
-		for i := range c.Pools {
-			if c.Pools[i].AdminAPIURL != "" {
-				warnings = append(warnings, fmt.Sprintf("WARNING: [[pool]] %q has 'admin_api_url' configured, but no Admin API on this node forwards to it: only an http_admin_api server on a node without a database does", c.Pools[i].Name))
-			}
+		if p.RemotePorts[AdminAPIPortKey] != 0 {
+			unused = append(unused, "'remote_ports.admin_api'")
+		}
+		switch {
+		case !forwards && len(unused) > 0:
+			warnings = append(warnings, fmt.Sprintf("WARNING: [[pool]] %q has %s configured, but no Admin API on this node forwards to the pool's backends: only an http_admin_api server on a node without a database does", p.Name, strings.Join(unused, " and ")))
+		case forwards && !p.RemoteTLS && !allLoopback(p.Backends):
+			warnings = append(warnings, fmt.Sprintf("WARNING: [[pool]] %q has remote_tls = false: the Admin API on this node forwards account requests to the Admin API of its backends in plaintext, with the Admin API key and the passwords they set", p.Name))
 		}
 	}
 	return warnings
 }
 
-// AdminAPIPools returns the names of the pools that name an Admin API (admin_api_url):
-// the pools an Admin API without a database forwards account endpoints to.
-func (c *Config) AdminAPIPools() []string {
-	var names []string
-	for i := range c.Pools {
-		if c.Pools[i].AdminAPIURL != "" {
-			names = append(names, c.Pools[i].Name)
+// AdminAPIForwards reports whether an Admin API on this node forwards the account
+// endpoints to the Admin API of the pools' backends: the file declares [[pool]] blocks,
+// an enabled http_admin_api server, and no server that needs the database. The servers
+// are read here directly: GetAllServers calls poolWarnings.
+func (c *Config) AdminAPIForwards() bool {
+	adminAPI := false
+	for i := range c.DynamicServers {
+		if s := &c.DynamicServers[i]; s.IsEnabled() {
+			if s.NeedsDatabase() {
+				return false
+			}
+			adminAPI = adminAPI || s.Type == "http_admin_api"
 		}
 	}
+	return adminAPI && c.HasPools()
+}
+
+// PoolNames returns the names of the [[pool]] blocks, in file order.
+func (c *Config) PoolNames() []string {
+	names := make([]string, 0, len(c.Pools))
+	for i := range c.Pools {
+		names = append(names, c.Pools[i].Name)
+	}
 	return names
+}
+
+// allLoopback reports whether every backend is a loopback address or localhost.
+func allLoopback(backends []string) bool {
+	for _, b := range backends {
+		host := BackendHost(b)
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return false
+		}
+	}
+	return true
 }
 
 // HasPools reports whether the file declares named backend pools.
@@ -229,7 +235,7 @@ func (c *Config) DefaultPool() *PoolConfig {
 //     proxy's remote_port (or its pool's remote_ports), so it clashes with any other entry
 //     for that host; entries with explicit, different ports may share a host (one pool
 //     per protocol on one machine);
-//   - remote_ports names only PoolProtocols, with ports from 1 to 65535;
+//   - remote_ports names only PoolProtocols and admin_api, with ports from 1 to 65535;
 //   - remote_tls_use_starttls only comes with remote_tls;
 //   - at most one pool is the default;
 //   - a proxy server lists remote_addrs OR the file declares pools, never both;
@@ -299,8 +305,8 @@ func (c *Config) ValidatePools() error {
 			}
 		}
 		for _, protocol := range slices.Sorted(maps.Keys(p.RemotePorts)) {
-			if !slices.Contains(PoolProtocols, protocol) {
-				return fmt.Errorf("[[pool]] %q: remote_ports: unknown protocol %q (one of %s)", p.Name, protocol, strings.Join(PoolProtocols, ", "))
+			if !slices.Contains(poolPortKeys, protocol) {
+				return fmt.Errorf("[[pool]] %q: remote_ports: unknown protocol %q (one of %s)", p.Name, protocol, strings.Join(poolPortKeys, ", "))
 			}
 			if port := p.RemotePorts[protocol]; port < 1 || port > 65535 {
 				return fmt.Errorf("[[pool]] %q: remote_ports.%s = %d is not a port (1-65535)", p.Name, protocol, port)
@@ -312,16 +318,6 @@ func (c *Config) ValidatePools() error {
 		if p.RemoteTLSCAFile != "" && !p.RemoteTLS {
 			return fmt.Errorf("[[pool]] %q: remote_tls_ca_file needs remote_tls = true", p.Name)
 		}
-		if p.AdminAPIURL != "" {
-			if err := validateAdminAPIURL(p.AdminAPIURL); err != nil {
-				return fmt.Errorf("[[pool]] %q: %w", p.Name, err)
-			}
-			if p.AdminAPIKey == "" {
-				return fmt.Errorf("[[pool]] %q: admin_api_url needs admin_api_key, the api_key of that Admin API", p.Name)
-			}
-		} else if p.AdminAPIKey != "" || p.AdminAPICAFile != "" {
-			return fmt.Errorf("[[pool]] %q: admin_api_key and admin_api_ca_file need admin_api_url", p.Name)
-		}
 		if p.Default {
 			defaults++
 			if defaults > 1 {
@@ -332,7 +328,17 @@ func (c *Config) ValidatePools() error {
 
 	// Match the startup path: stanzas with enabled = false are retained in the file,
 	// but do not constrain the backend pools used by the servers that will run.
+	forwards := c.AdminAPIForwards()
 	for _, s := range c.GetAllServers() {
+		if s.Type == "http_admin_api" && forwards {
+			if _, err := s.AdminAPIBackendPort(); err != nil {
+				for i := range c.Pools {
+					if c.Pools[i].RemotePorts[AdminAPIPortKey] == 0 {
+						return fmt.Errorf("server %q: %w, and pool %q has no remote_ports.admin_api: set remote_port to the port of the Admin API on the pools' backends", s.Name, err, c.Pools[i].Name)
+					}
+				}
+			}
+		}
 		if !strings.HasSuffix(s.Type, "_proxy") {
 			continue
 		}

@@ -3,10 +3,14 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +21,7 @@ import (
 	"github.com/migadu/sora/server/proxy"
 )
 
-// fakePoolAdminAPI is the Admin API of one installation behind a pool: it records the
+// fakePoolAdminAPI is the Admin API on one or more backends of a pool: it records the
 // requests it gets and answers each with status and body.
 type fakePoolAdminAPI struct {
 	*httptest.Server
@@ -28,30 +32,59 @@ type fakePoolAdminAPI struct {
 }
 
 type recordedRequest struct {
-	method, rawPath, query, auth, contentType, body string
+	method, host, rawPath, query, auth, contentType, body string
 }
 
 func newFakePoolAdminAPI(t *testing.T) *fakePoolAdminAPI {
 	t.Helper()
 	f := &fakePoolAdminAPI{status: http.StatusOK, body: `{"message":"ok"}`}
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		f.mu.Lock()
-		f.requests = append(f.requests, recordedRequest{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)})
-		status, answer := f.status, f.body
-		f.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = io.WriteString(w, answer)
-	}))
+	f.Server = httptest.NewServer(f)
 	t.Cleanup(f.Close)
 	return f
+}
+
+func (f *fakePoolAdminAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	f.mu.Lock()
+	f.requests = append(f.requests, recordedRequest{r.Method, r.Host, r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)})
+	status, answer := f.status, f.body
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, answer)
 }
 
 func (f *fakePoolAdminAPI) got() []recordedRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]recordedRequest(nil), f.requests...)
+}
+
+// backendNetwork stands for the network between this node and the pools' backends: a
+// backend address (host:port, as the Admin API dials it) reaches the listener it maps
+// to, and any other address cannot be connected to.
+type backendNetwork struct {
+	mu     sync.Mutex
+	routes map[string]string
+	dialed []string
+}
+
+func (n *backendNetwork) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	n.mu.Lock()
+	n.dialed = append(n.dialed, addr)
+	target, ok := n.routes[addr]
+	n.mu.Unlock()
+	if !ok {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: errors.New("connection refused")}
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, target)
+}
+
+func (n *backendNetwork) attempts() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.dialed...)
 }
 
 // routedLookup answers route-only lookups with a pool, a pinned server or neither.
@@ -76,31 +109,54 @@ func (l *routedLookup) LookupUserRouteWithOptions(_ context.Context, email, pass
 	return nil, proxy.AuthUserNotFound, nil
 }
 
-const (
-	poolAKey = "pool-a-admin-api-key-0123"
-	poolBKey = "pool-b-admin-api-key-0123"
-)
+const poolBKey = "pool-b-admin-api-key-0123"
 
-// forwardingServer is an Admin API without a database in front of pool-a (the default)
-// and pool-b, each with its own fake Admin API.
-func forwardingServer(t *testing.T, lookup AccountLookup, trackers map[string]*server.ConnectionTracker) (http.Handler, *fakePoolAdminAPI, *fakePoolAdminAPI) {
+// testPools are the [[pool]] blocks of forwardingServer:
+//   - pool-a, the default: two backends, one written with its IMAP port, whose Admin
+//     API is at the node's backend port (8080), with the node's keys;
+//   - pool-b: one backend, whose Admin API is at remote_ports.admin_api and takes
+//     another key (admin_api_key);
+//   - pool-c: one backend that cannot be connected to.
+func testPools() []config.PoolConfig {
+	return []config.PoolConfig{
+		{Name: "pool-a", Backends: []string{"10.0.1.1", "10.0.1.2:143"}, Default: true},
+		{Name: "pool-b", Backends: []string{"10.0.2.1"}, RemotePorts: map[string]int{"imap": 993, config.AdminAPIPortKey: 9443}, AdminAPIKey: poolBKey},
+		{Name: "pool-c", Backends: []string{"10.0.3.1"}},
+	}
+}
+
+// newForwardingServer is an Admin API without a database in front of pools, its backends
+// reached through network.
+func newForwardingServer(t *testing.T, opts ServerOptions, network *backendNetwork) http.Handler {
 	t.Helper()
-	a, b := newFakePoolAdminAPI(t), newFakePoolAdminAPI(t)
-	s, err := New(nil, ServerOptions{
-		Name:          "forwarding",
-		APIKey:        rwKey,
-		AccountLookup: lookup,
-		Pools: []config.PoolConfig{
-			{Name: "pool-a", Backends: []string{"10.0.1.1", "10.0.1.2:143"}, Default: true, AdminAPIURL: a.URL + "/", AdminAPIKey: poolAKey},
-			{Name: "pool-b", Backends: []string{"10.0.2.1"}, AdminAPIURL: b.URL, AdminAPIKey: poolBKey},
-			{Name: "pool-c", Backends: []string{"10.0.3.1"}},
-		},
-		ConnectionTrackers: func() map[string]*server.ConnectionTracker { return trackers },
-	})
+	opts.Name, opts.APIKey = "forwarding", rwKey
+	if opts.BackendPort == 0 {
+		opts.BackendPort = 8080
+	}
+	s, err := New(nil, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s.setupRoutes(), a, b
+	s.dialBackend = network.dial
+	return s.setupRoutes()
+}
+
+// forwardingServer is an Admin API without a database in front of testPools, pool-a's
+// backends answered by one fake Admin API and pool-b's by another.
+func forwardingServer(t *testing.T, lookup AccountLookup, trackers map[string]*server.ConnectionTracker) (http.Handler, *fakePoolAdminAPI, *fakePoolAdminAPI) {
+	t.Helper()
+	a, b := newFakePoolAdminAPI(t), newFakePoolAdminAPI(t)
+	network := &backendNetwork{routes: map[string]string{
+		"10.0.1.1:8080": a.Listener.Addr().String(),
+		"10.0.1.2:8080": a.Listener.Addr().String(),
+		"10.0.2.1:9443": b.Listener.Addr().String(),
+	}}
+	h := newForwardingServer(t, ServerOptions{
+		AccountLookup:      lookup,
+		Pools:              testPools(),
+		ConnectionTrackers: func() map[string]*server.ConnectionTracker { return trackers },
+	}, network)
+	return h, a, b
 }
 
 func errorOf(t *testing.T, body []byte) string {
@@ -112,13 +168,14 @@ func errorOf(t *testing.T, body []byte) string {
 	return e["error"]
 }
 
-// Without a database the account endpoints reach the Admin API of the account's pool:
-// the pool the remote lookup routes the account to, the pool holding the server it
-// pins, or the default pool; for an account the lookup does not know (a new one), the
-// pool the request names, else the default pool. The request goes as sent, with the
-// pool's key in place of the client's and without the pool parameter, and its answer
-// comes back as sent.
-func TestForwardAccountRoutesToThePoolsAdminAPI(t *testing.T) {
+// Without a database the account endpoints reach the Admin API on a backend of the
+// account's pool: the pool the remote lookup routes the account to, the pool holding the
+// server it pins, or the default pool; for an account the lookup does not know (a new
+// one), the pool the request names, else the default pool. The request goes as sent, to
+// the backend's host at the Admin API port (never the port written on the backend), with
+// the client's own key, or the pool's admin_api_key when it has one, and without the
+// pool parameter; its answer comes back as sent.
+func TestForwardAccountRoutesToThePoolsBackends(t *testing.T) {
 	lookup := &routedLookup{routes: map[string]proxy.UserRoutingInfo{
 		"anna@example.com":   {PoolName: "pool-b"},
 		"pinned@example.com": {ServerAddress: "10.0.2.1:143"},
@@ -146,9 +203,9 @@ func TestForwardAccountRoutesToThePoolsAdminAPI(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h, a, b := forwardingServer(t, lookup, nil)
-			want, other, key := a, b, poolAKey
+			want, other, key, hosts := a, b, rwKey, []string{"10.0.1.1:8080", "10.0.1.2:8080"}
 			if tt.wantPool == "b" {
-				want, other, key = b, a, poolBKey
+				want, other, key, hosts = b, a, poolBKey, []string{"10.0.2.1:9443"}
 			}
 			want.status, want.body = http.StatusCreated, `{"message":"from the pool"}`
 
@@ -170,8 +227,11 @@ func TestForwardAccountRoutesToThePoolsAdminAPI(t *testing.T) {
 			if r.method != tt.method || r.rawPath != tt.wantPath || r.query != tt.wantQuery {
 				t.Errorf("forwarded %s %s?%s, want %s %s?%s", r.method, r.rawPath, r.query, tt.method, tt.wantPath, tt.wantQuery)
 			}
+			if !strings.Contains(strings.Join(hosts, " "), r.host) {
+				t.Errorf("forwarded to %s, want one of %v", r.host, hosts)
+			}
 			if r.auth != "Bearer "+key {
-				t.Errorf("forwarded Authorization %q, want the pool's key", r.auth)
+				t.Errorf("forwarded Authorization %q, want %q", r.auth, "Bearer "+key)
 			}
 			if tt.body != nil {
 				sent, _ := json.Marshal(tt.body)
@@ -183,12 +243,11 @@ func TestForwardAccountRoutesToThePoolsAdminAPI(t *testing.T) {
 	}
 }
 
-// What cannot be routed is answered here, and reaches no pool.
+// What cannot be routed is answered here, and reaches no backend.
 func TestForwardAccountRefusals(t *testing.T) {
 	lookup := &routedLookup{routes: map[string]proxy.UserRoutingInfo{
 		"anna@example.com":   {PoolName: "pool-b"},
 		"bob@example.com":    {PoolName: "pool-a"},
-		"carol@example.com":  {PoolName: "pool-c"},
 		"stray@example.com":  {ServerAddress: "192.0.2.99:143"},
 		"absent@example.com": {PoolName: "pool-z"},
 	}}
@@ -204,7 +263,6 @@ func TestForwardAccountRefusals(t *testing.T) {
 		{"no address", "POST", "/admin/accounts", map[string]string{"password": "pw-123456"}, http.StatusBadRequest, "email is required"},
 		{"bad JSON", "POST", "/admin/accounts", "{", http.StatusBadRequest, "Invalid JSON body"},
 		{"bad address", "GET", "/admin/accounts/not-an-address", nil, http.StatusBadRequest, "invalid email address"},
-		{"pool without admin_api_url", "GET", "/admin/accounts/carol@example.com", nil, http.StatusServiceUnavailable, `pool "pool-c" has no admin_api_url`},
 		{"pinned server in no pool", "GET", "/admin/accounts/stray@example.com", nil, http.StatusServiceUnavailable, "which is in 0 pools"},
 		{"pool this node does not have", "GET", "/admin/accounts/absent@example.com", nil, http.StatusServiceUnavailable, `names pool "pool-z"`},
 	}
@@ -255,10 +313,14 @@ func TestForwardAccountRefusals(t *testing.T) {
 	})
 }
 
-// The pool's Admin API answers are passed on, except a refusal of this node's key or
-// address, which is this node's misconfiguration and not the client's: 502.
+// The backend's answers are passed on, except a refusal of the key or of this node's
+// address, which is a fault in the configuration and not in the client's request: 502.
+// A pool none of whose backends can be connected to is 502 too.
 func TestForwardAccountUpstreamAnswers(t *testing.T) {
-	lookup := &routedLookup{routes: map[string]proxy.UserRoutingInfo{"anna@example.com": {PoolName: "pool-b"}}}
+	lookup := &routedLookup{routes: map[string]proxy.UserRoutingInfo{
+		"anna@example.com":  {PoolName: "pool-b"},
+		"carol@example.com": {PoolName: "pool-c"},
+	}}
 	for _, tt := range []struct {
 		upstream int
 		want     int
@@ -281,7 +343,133 @@ func TestForwardAccountUpstreamAnswers(t *testing.T) {
 	b.Close()
 	rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com", nil)
 	if rec.Code != http.StatusBadGateway || !strings.Contains(errorOf(t, rec.Body.Bytes()), `pool "pool-b" unreachable`) {
-		t.Errorf("pool down: answer %d %s, want 502", rec.Code, rec.Body)
+		t.Errorf("pool's backend down: answer %d %s, want 502", rec.Code, rec.Body)
+	}
+	rec = serveAdminRequest(t, h, "GET", "/admin/accounts/carol@example.com", nil)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(errorOf(t, rec.Body.Bytes()), `pool "pool-c" unreachable`) {
+		t.Errorf("pool without a reachable backend: answer %d %s, want 502", rec.Code, rec.Body)
+	}
+}
+
+// The pool's backends share its database, so any of them serves the account. One that
+// cannot be connected to never got the request, and the next one is tried; it is then
+// tried after the others for a while. A request a backend got is never sent again, even
+// when its answer is lost: it may have changed the account.
+func TestForwardAccountFailsOverBetweenBackends(t *testing.T) {
+	pools := []config.PoolConfig{{Name: "pool-a", Backends: []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"}, Default: true}}
+	body := map[string]string{"email": "new@example.com", "password": "pw-123456"}
+
+	t.Run("an unreachable backend is passed over", func(t *testing.T) {
+		live := newFakePoolAdminAPI(t)
+		network := &backendNetwork{routes: map[string]string{"10.0.1.2:8080": live.Listener.Addr().String()}}
+		// The lookup pins the account to the unreachable 10.0.1.1, so it is tried first.
+		lookup := &routedLookup{routes: map[string]proxy.UserRoutingInfo{"anna@example.com": {ServerAddress: "10.0.1.1:143"}}}
+		h := newForwardingServer(t, ServerOptions{AccountLookup: lookup, Pools: pools}, network)
+		for i := range 3 {
+			if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com", nil); rec.Code != http.StatusOK {
+				t.Fatalf("request %d: answer %d %s, want the live backend's 200", i, rec.Code, rec.Body)
+			}
+		}
+		for i := range 3 {
+			if rec := serveAdminRequest(t, h, "POST", "/admin/accounts", body); rec.Code != http.StatusOK {
+				t.Fatalf("creation %d: answer %d %s, want the live backend's 200", i, rec.Code, rec.Body)
+			}
+		}
+		if n := len(live.got()); n != 6 {
+			t.Errorf("the live backend got %d requests, want 6", n)
+		}
+		// Each unreachable backend is dialed at most once: afterwards it is tried after
+		// the others, and the live one answers first.
+		dialed := map[string]int{}
+		for _, addr := range network.attempts() {
+			dialed[addr]++
+		}
+		if dialed["10.0.1.1:8080"] != 1 || dialed["10.0.1.3:8080"] > 1 {
+			t.Errorf("dialed %v, want the pinned unreachable backend once and the other at most once", network.attempts())
+		}
+	})
+
+	t.Run("a pinned server is asked first", func(t *testing.T) {
+		live := newFakePoolAdminAPI(t)
+		network := &backendNetwork{routes: map[string]string{
+			"10.0.1.1:8080": live.Listener.Addr().String(),
+			"10.0.1.2:8080": live.Listener.Addr().String(),
+			"10.0.1.3:8080": live.Listener.Addr().String(),
+		}}
+		lookup := &routedLookup{routes: map[string]proxy.UserRoutingInfo{"anna@example.com": {ServerAddress: "10.0.1.3:143"}}}
+		h := newForwardingServer(t, ServerOptions{AccountLookup: lookup, Pools: pools}, network)
+		if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com", nil); rec.Code != http.StatusOK {
+			t.Fatalf("answer %d %s", rec.Code, rec.Body)
+		}
+		if got := live.got(); len(got) != 1 || got[0].host != "10.0.1.3:8080" {
+			t.Errorf("forwarded to %+v, want the pinned 10.0.1.3:8080", got)
+		}
+	})
+
+	t.Run("a request sent is not sent again", func(t *testing.T) {
+		var mu sync.Mutex
+		got := 0
+		lost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			got++
+			mu.Unlock()
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close() // the request arrived; its answer never leaves
+			}
+		}))
+		t.Cleanup(lost.Close)
+		network := &backendNetwork{routes: map[string]string{
+			"10.0.1.1:8080": lost.Listener.Addr().String(),
+			"10.0.1.2:8080": lost.Listener.Addr().String(),
+			"10.0.1.3:8080": lost.Listener.Addr().String(),
+		}}
+		h := newForwardingServer(t, ServerOptions{AccountLookup: &routedLookup{}, Pools: pools}, network)
+		rec := serveAdminRequest(t, h, "POST", "/admin/accounts", body)
+		if rec.Code != http.StatusBadGateway {
+			t.Errorf("answer %d %s, want 502", rec.Code, rec.Body)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if got != 1 {
+			t.Errorf("the account creation reached the backends %d times, want once", got)
+		}
+	})
+}
+
+// A pool with remote_tls = true is spoken to over TLS, its certificate checked as the
+// proxies check it: against remote_tls_ca_file (else the system roots), for the name the
+// backend is configured by.
+func TestForwardAccountOverTLS(t *testing.T) {
+	backend := httptest.NewTLSServer(newFakePoolAdminAPI(t))
+	t.Cleanup(backend.Close)
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: backend.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// httptest's certificate is issued for example.com.
+	network := &backendNetwork{routes: map[string]string{"example.com:8443": backend.Listener.Addr().String()}}
+	pool := func(ca string) []config.PoolConfig {
+		return []config.PoolConfig{{Name: "pool-a", Backends: []string{"example.com"}, Default: true, RemoteTLS: true, RemoteTLSCAFile: ca, RemotePorts: map[string]int{config.AdminAPIPortKey: 8443}}}
+	}
+
+	h := newForwardingServer(t, ServerOptions{AccountLookup: &routedLookup{}, Pools: pool(caFile)}, network)
+	if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com", nil); rec.Code != http.StatusOK {
+		t.Errorf("with the pool's CA: answer %d %s, want 200", rec.Code, rec.Body)
+	}
+
+	h = newForwardingServer(t, ServerOptions{AccountLookup: &routedLookup{}, Pools: pool("")}, network)
+	if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com", nil); rec.Code != http.StatusBadGateway {
+		t.Errorf("a certificate the system roots do not trust: answer %d %s, want 502", rec.Code, rec.Body)
+	}
+}
+
+// Every pool needs a port for the Admin API on its backends: remote_ports.admin_api,
+// else the server's (remote_port, or its own listening port).
+func TestForwardingNeedsABackendPort(t *testing.T) {
+	_, err := New(nil, ServerOptions{Name: "forwarding", APIKey: rwKey, Pools: []config.PoolConfig{{Name: "pool-a", Backends: []string{"10.0.1.1"}, Default: true}}})
+	if err == nil || !strings.Contains(err.Error(), "remote_ports.admin_api") {
+		t.Errorf("New = %v, want an error naming remote_ports.admin_api", err)
 	}
 }
 
@@ -328,17 +516,19 @@ func TestForwardedDeletionEndsSessionsHere(t *testing.T) {
 }
 
 // A read-only client reads through the forwarding as it reads locally, and writes
-// nothing: the key check runs here, before any request reaches a pool.
+// nothing: the key check runs here, before any request reaches a backend, and the
+// backend gets the same read-only key.
 func TestForwardAccountReadOnlyKey(t *testing.T) {
 	const roKey = "read-only-admin-api-key-0123"
 	a := newFakePoolAdminAPI(t)
 	s, err := New(nil, ServerOptions{
-		Name: "forwarding", APIKey: rwKey, ReadOnlyAPIKey: roKey,
-		Pools: []config.PoolConfig{{Name: "pool-a", Backends: []string{"10.0.1.1"}, Default: true, AdminAPIURL: a.URL, AdminAPIKey: poolAKey}},
+		Name: "forwarding", APIKey: rwKey, ReadOnlyAPIKey: roKey, BackendPort: 8080,
+		Pools: []config.PoolConfig{{Name: "pool-a", Backends: []string{"10.0.1.1"}, Default: true}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.dialBackend = (&backendNetwork{routes: map[string]string{"10.0.1.1:8080": a.Listener.Addr().String()}}).dial
 	h := s.setupRoutes()
 	for _, tc := range []struct {
 		method string
@@ -352,13 +542,13 @@ func TestForwardAccountReadOnlyKey(t *testing.T) {
 			t.Errorf("%s with the read-only key: %d %s, want %d", tc.method, rec.Code, rec.Body, tc.status)
 		}
 	}
-	if got := a.got(); len(got) != 1 || got[0].method != "GET" || got[0].auth != "Bearer "+poolAKey {
-		t.Errorf("the pool got %+v, want the GET alone, with the pool's key", got)
+	if got := a.got(); len(got) != 1 || got[0].method != "GET" || got[0].auth != "Bearer "+roKey {
+		t.Errorf("the backend got %+v, want the GET alone, with the client's read-only key", got)
 	}
 }
 
 // GET /admin/config on a node that forwards says the account endpoints are served,
-// message restoration among them: they are, by the pool's Admin API. What needs this
+// message restoration among them: they are, by the pool's backends. What needs this
 // node's own database stays false.
 func TestConfigInfoOfAForwardingNode(t *testing.T) {
 	h, _, _ := forwardingServer(t, &routedLookup{}, nil)

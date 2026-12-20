@@ -131,8 +131,8 @@ func (c *Config) Warnings() []string {
 		if s.Type == "http_admin_api" {
 			if !database {
 				// As start-up logs it (startDynamicHTTPAdminAPIServer).
-				if pools := c.AdminAPIPools(); len(pools) > 0 {
-					warn("Server %s (type: %s): no database on this node; account endpoints are forwarded to the Admin API of the account's pool (%s), the other database endpoints answer 503", s.Name, s.Type, strings.Join(pools, ", "))
+				if c.HasPools() {
+					warn("Server %s (type: %s): no database on this node; account endpoints are forwarded to the Admin API on the backends of the account's pool (%s), the other database endpoints answer 503", s.Name, s.Type, strings.Join(c.PoolNames(), ", "))
 				} else {
 					warn("Server %s (type: %s): no database on this node; only the endpoints that read this node's memory are served, the others answer 503", s.Name, s.Type)
 				}

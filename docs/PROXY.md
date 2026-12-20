@@ -1276,10 +1276,11 @@ An `http_admin_api` server on a proxy node lets you see the proxies' backend hea
 `[server.remote_lookup]` (and `lookup_local_users = false`) it needs no database: it lists and
 kicks sessions, asking the lookup which account an address belongs to
 ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)). It provisions and manages
-accounts by forwarding each account request to the Admin API of the account's pool, which a
-pool names with `admin_api_url` and `admin_api_key`
-([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)); without those, the
-account endpoints answer `503`.
+accounts by forwarding each account request to the Admin API on a backend of the account's
+pool, at the pool's `remote_ports.admin_api` (else the Admin API's `remote_port`, else its own
+port), with the pool's TLS settings and the client's own key
+([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)); on a node without
+`[[pool]]` blocks, the account endpoints answer `503`.
 Without that block the Admin API needs the database, so such a node connects to PostgreSQL, and
 then also honors backend maintenance.
 

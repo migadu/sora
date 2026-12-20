@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -29,23 +30,24 @@ import (
 
 const (
 	forwardNodeKey = "forward-node-admin-api-key-0123"
-	poolAAdminKey  = "pool-a-backend-admin-key-0123"
 	poolBAdminKey  = "pool-b-backend-admin-key-0123"
 )
 
 // TestSoraNodeAdminAPIWithoutDatabase starts the real sora binary as a proxy node with no
 // database: an IMAP proxy and an Admin API that both ask the same remote lookup, and two
-// pools whose installations each run an Admin API on the database. From the outside it
-// checks the whole path:
+// pools whose backends each run an Admin API on the database. pool-a's takes the node's
+// own key, which the node passes through; pool-b's takes another, the pool's
+// admin_api_key. From the outside it checks the whole path:
 //
-//   - an account provisioned through the node's Admin API is created by the Admin API of the
-//     pool it is routed to (each installation gives new accounts its own default quota), and
-//     a user then signs in through the node's IMAP proxy to the pool's IMAP backend;
+//   - an account provisioned through the node's Admin API is created by the Admin API on
+//     the backend of the pool it is routed to (each pool gives new accounts its own default
+//     quota), and a user then signs in through the node's IMAP proxy to the pool's IMAP
+//     backend;
 //   - the node lists and kicks a session signed in through an alias the lookup resolves;
 //   - a deletion forwarded through the node ends the account's session on the node's proxy,
 //     and the backend refuses the account afterwards;
-//   - a pool the lookup contradicts is refused, an unreachable pool Admin API is a 502, and an
-//     endpoint that is not account-scoped answers 503.
+//   - a pool the lookup contradicts is refused, a pool whose backend's Admin API cannot be
+//     reached is a 502, and an endpoint that is not account-scoped answers 503.
 func TestSoraNodeAdminAPIWithoutDatabase(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 	bin := common.GetSoraBinary(t)
@@ -54,7 +56,7 @@ func TestSoraNodeAdminAPIWithoutDatabase(t *testing.T) {
 	defer imapBackend.Close()
 	rdb := imapBackend.ResilientDB
 
-	adminA := startBackendAdminAPI(t, rdb, poolAAdminKey, "1gb")
+	adminA := startBackendAdminAPI(t, rdb, forwardNodeKey, "1gb")
 	adminB := startBackendAdminAPI(t, rdb, poolBAdminKey, "2gb")
 	quotaA, quotaB := quotaBytes(t, "1gb"), quotaBytes(t, "2gb")
 
@@ -82,19 +84,19 @@ addr = %q
 node_id = "forward-node"
 secret_key = %q
 
+# The port written on a backend is its IMAP port; its Admin API is at remote_ports.admin_api.
 [[pool]]
 name = "pool-a"
 backends = [%q]
 default = true
 remote_use_proxy_protocol = true
-admin_api_url = %q
-admin_api_key = %q
+remote_ports = { admin_api = %d }
 
 [[pool]]
 name = "pool-b"
 backends = ["127.0.0.1:1"]
 remote_use_proxy_protocol = true
-admin_api_url = %q
+remote_ports = { admin_api = %d }
 admin_api_key = %q
 
 [[server]]
@@ -122,8 +124,8 @@ url = %q
 timeout = "5s"
 `,
 		clusterAddr, clusterSecret(t),
-		imapBackend.Address, adminA.url, poolAAdminKey,
-		adminB.url, poolBAdminKey,
+		imapBackend.Address, adminA.port,
+		adminB.port, poolBAdminKey,
 		imapAddr, lookupURL,
 		adminAddr, forwardNodeKey, lookupURL,
 	)
@@ -234,15 +236,15 @@ timeout = "5s"
 		}
 	})
 
-	t.Run("an unreachable pool Admin API is a 502", func(t *testing.T) {
+	t.Run("a pool whose backend's Admin API cannot be reached is a 502", func(t *testing.T) {
 		adminB.stop()
 		admin.expect(http.MethodGet, "/admin/accounts/"+bob, nil, http.StatusBadGateway, nil)
 	})
 }
 
-// backendAdminAPI is the Admin API of one installation behind a pool, on the database.
+// backendAdminAPI is the Admin API on the backend of a pool, on the database.
 type backendAdminAPI struct {
-	url  string
+	port int
 	stop func()
 }
 
@@ -273,8 +275,15 @@ func startBackendAdminAPI(t *testing.T, rdb *resilient.ResilientDatabase, key, d
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var once sync.Once
-	api := &backendAdminAPI{url: "http://" + addr}
+	api := &backendAdminAPI{}
+	if api.port, err = strconv.Atoi(port); err != nil {
+		t.Fatal(err)
+	}
 	api.stop = func() {
 		once.Do(func() {
 			cancel()

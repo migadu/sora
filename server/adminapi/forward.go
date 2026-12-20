@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"slices"
-	"strings"
+	"strconv"
 	"time"
 
 	"github.com/migadu/sora/config"
@@ -22,68 +24,96 @@ import (
 )
 
 // An Admin API on a node without a database (config.ServerConfig.NeedsDatabase) serves
-// the account endpoints by forwarding them to the Admin API of the installation that
-// holds the account: the [[pool]] the remote lookup routes the account's logins into,
-// as a proxy on this node would. Each pool names that Admin API in admin_api_url.
+// the account endpoints by forwarding them to the Admin API on a backend of the [[pool]]
+// the remote lookup routes the account's logins into, as a proxy on this node would.
+// The backends run the same Admin API on the pool's database, with the same keys: the
+// request goes to any one of them, with the client's own key.
 
 const (
 	// maxForwardedBody bounds the body of a forwarded request. The account endpoints
 	// take small JSON objects; the body is read whole before it is sent, so that a body
-	// too large is refused here and not as a broken upstream connection.
+	// too large is refused here and not as a broken upstream connection, and so that it
+	// can be sent again to another backend when the first cannot be reached.
 	maxForwardedBody = 1 << 20
 	// forwardTimeout bounds one forwarded request, as the Admin API's own write timeout
 	// bounds its answer: a message restore may take minutes.
 	forwardTimeout = 5 * time.Minute
+	// forwardConnectTimeout bounds the connection to one backend; the next is tried after it.
+	forwardConnectTimeout = 5 * time.Second
+	// backendDownFor is how long a backend that could not be reached is tried after the
+	// pool's others.
+	backendDownFor = 30 * time.Second
 )
 
-// poolAdminAPI is the Admin API behind one [[pool]].
-type poolAdminAPI struct {
+// poolBackends is one [[pool]] as the account requests are forwarded to it: the Admin
+// API on each of its backends.
+type poolBackends struct {
 	name      string
 	isDefault bool
-	hosts     []string // config.BackendHost of every backend, to place a lookup answer's server
-	baseURL   string   // admin_api_url without a trailing "/"; "" when the pool names none
-	apiKey    string
+	hosts     []string // config.BackendHost of every backend, each once: the Admin API runs on each
+	port      int      // the backends' Admin API port: remote_ports.admin_api, else the server's
+	scheme    string   // "https" with the pool's remote_tls, else "http"
+	apiKey    string   // the pool's admin_api_key; "" sends the client's own key
 	client    *http.Client
 }
 
-// newPoolAdminAPIs builds the forwarding targets from the [[pool]] blocks. A pool
-// without admin_api_url is kept: an account routed into it is answered 503.
-func newPoolAdminAPIs(pools []config.PoolConfig) ([]poolAdminAPI, error) {
-	out := make([]poolAdminAPI, 0, len(pools))
+// newPoolBackends builds the forwarding targets from the [[pool]] blocks. A port written
+// on a backend is its mail port: the Admin API is reached at the pool's
+// remote_ports.admin_api, else at port (ServerOptions.BackendPort).
+func (s *Server) newPoolBackends(pools []config.PoolConfig, port int) ([]poolBackends, error) {
+	out := make([]poolBackends, 0, len(pools))
 	for _, p := range pools {
-		target := poolAdminAPI{name: p.Name, isDefault: p.Default, baseURL: strings.TrimRight(p.AdminAPIURL, "/"), apiKey: p.AdminAPIKey}
+		target := poolBackends{name: p.Name, isDefault: p.Default, port: p.RemotePorts[config.AdminAPIPortKey], scheme: "http", apiKey: p.AdminAPIKey}
+		if target.port == 0 {
+			target.port = port
+		}
+		if target.port <= 0 || target.port > 65535 {
+			return nil, fmt.Errorf("[[pool]] %q: no port for the Admin API on its backends: set remote_ports.admin_api, or remote_port on the Admin API", p.Name)
+		}
 		for _, b := range p.Backends {
-			if host := config.BackendHost(b); host != "" {
+			if host := config.BackendHost(b); host != "" && !slices.Contains(target.hosts, host) {
 				target.hosts = append(target.hosts, host)
 			}
 		}
-		if target.baseURL != "" {
-			client, err := newForwardClient(p.AdminAPICAFile)
-			if err != nil {
-				return nil, fmt.Errorf("[[pool]] %q: admin_api_ca_file: %w", p.Name, err)
-			}
-			target.client = client
+		if p.RemoteTLS {
+			target.scheme = "https"
 		}
+		client, err := s.newForwardClient(p)
+		if err != nil {
+			return nil, fmt.Errorf("[[pool]] %q: remote_tls_ca_file: %w", p.Name, err)
+		}
+		target.client = client
 		out = append(out, target)
 	}
 	return out, nil
 }
 
-// newForwardClient returns the HTTP client for one pool's Admin API. It follows no
-// redirect: the request carries the pool's API key, which must reach admin_api_url only.
-func newForwardClient(caFile string) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	if caFile != "" {
-		pem, err := os.ReadFile(caFile)
+// newForwardClient returns the HTTP client for one pool's backends, with the pool's
+// certificate checks (remote_tls_verify, remote_tls_ca_file) as its proxies have them. It
+// dials the backend directly, never through an HTTP proxy of the environment, and
+// follows no redirect: the request carries an Admin API key.
+func (s *Server) newForwardClient(p config.PoolConfig) (*http.Client, error) {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: !p.GetRemoteTLSVerify()}
+	if p.RemoteTLSCAFile != "" {
+		pem, err := os.ReadFile(p.RemoteTLSCAFile)
 		if err != nil {
 			return nil, err
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("%s holds no PEM certificate", caFile)
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%s holds no PEM certificate", p.RemoteTLSCAFile)
 		}
-		transport.TLSClientConfig.RootCAs = pool
+		tlsConfig.RootCAs = roots
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return s.dialBackend(ctx, network, addr)
+		},
+		TLSClientConfig:     tlsConfig,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        100,
+		IdleConnTimeout:     90 * time.Second,
 	}
 	return &http.Client{
 		Transport: transport,
@@ -94,10 +124,14 @@ func newForwardClient(caFile string) (*http.Client, error) {
 	}, nil
 }
 
+func defaultDialBackend(ctx context.Context, network, addr string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: forwardConnectTimeout, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+}
+
 // forwards reports whether this node forwards account endpoints: it has no database
-// and some pool names an Admin API.
+// and declares [[pool]] blocks.
 func (s *Server) forwards() bool {
-	return s.rdb == nil && slices.ContainsFunc(s.pools, func(p poolAdminAPI) bool { return p.baseURL != "" })
+	return s.rdb == nil && len(s.pools) > 0
 }
 
 // forwardedEffect is what a successful forwarded change does on this node, as the
@@ -155,7 +189,7 @@ func (s *Server) forwardAccount(w http.ResponseWriter, r *http.Request, effect f
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	pool, answered, err := s.routeAccount(r.Context(), addresses, r.URL.Query().Get("pool"))
+	pool, pinned, answered, err := s.routeAccount(r.Context(), addresses, r.URL.Query().Get("pool"))
 	if err != nil {
 		// Written with each status constant, as every other answer of the API is.
 		var routing *accountRoutingError
@@ -169,42 +203,32 @@ func (s *Server) forwardAccount(w http.ResponseWriter, r *http.Request, effect f
 		}
 		return
 	}
-	if pool.baseURL == "" {
-		s.writeError(w, http.StatusServiceUnavailable, fmt.Sprintf("Not available on this node: pool %q has no admin_api_url", pool.name))
-		return
-	}
 
-	// The pool parameter is this node's; the Admin API behind the pool has none.
+	// The pool parameter is this node's; the Admin API on the backends has none.
 	query := r.URL.Query()
 	query.Del("pool")
-	target := pool.baseURL + r.URL.EscapedPath()
+	target := r.URL.EscapedPath()
 	if encoded := query.Encode(); encoded != "" {
 		target += "?" + encoded
 	}
-	upstream, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(body))
-	if err != nil {
-		logger.Warn("HTTP API: Cannot build the forwarded request", "name", s.name, "pool", pool.name, "error", config.MaskURLError(err))
-		s.writeError(w, http.StatusInternalServerError, "Cannot forward the request")
-		return
+	authorization := r.Header.Get("Authorization")
+	if pool.apiKey != "" {
+		authorization = "Bearer " + pool.apiKey
 	}
-	if ct := r.Header.Get("Content-Type"); ct != "" {
-		upstream.Header.Set("Content-Type", ct)
-	}
-	upstream.Header.Set("Authorization", "Bearer "+pool.apiKey)
 
-	resp, err := pool.client.Do(upstream)
+	resp, backend, err := s.sendToPool(r, pool, s.backendOrder(pool, pinned, addresses[0]), target, authorization, body)
 	if err != nil {
-		logger.Warn("HTTP API: Admin API of the pool unreachable", "name", s.name, "pool", pool.name, "error", config.MaskURLError(err))
+		logger.Warn("HTTP API: No Admin API of the pool answered", "name", s.name, "pool", pool.name, "error", err)
 		s.writeError(w, http.StatusBadGateway, fmt.Sprintf("Admin API of pool %q unreachable", pool.name))
 		return
 	}
 	defer resp.Body.Close()
 
-	// A refusal of this node's key or address is a fault in this node's configuration,
-	// not in the client's request: the client's own key was accepted here.
+	// The client's key was accepted here. A refusal there is a fault in the configuration:
+	// the backends take other keys, or their allowed_hosts do not admit this node.
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		logger.Warn("HTTP API: Admin API of the pool refused this node's request; check the pool's admin_api_key and that Admin API's allowed_hosts",
-			"name", s.name, "pool", pool.name, "status", resp.StatusCode)
+		logger.Warn("HTTP API: Admin API of the pool refused this node's request; its api_key (or the pool's admin_api_key) and its allowed_hosts must admit this node's requests",
+			"name", s.name, "pool", pool.name, "backend", backend, "status", resp.StatusCode)
 		s.writeError(w, http.StatusBadGateway, fmt.Sprintf("Admin API of pool %q refused this node's request (%d)", pool.name, resp.StatusCode))
 		return
 	}
@@ -216,12 +240,96 @@ func (s *Server) forwardAccount(w http.ResponseWriter, r *http.Request, effect f
 	}
 	w.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(w, resp.Body); err != nil {
-		logger.Debug("HTTP API: Forwarded answer cut short", "name", s.name, "pool", pool.name, "error", err)
+		logger.Debug("HTTP API: Forwarded answer cut short", "name", s.name, "pool", pool.name, "backend", backend, "error", err)
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		s.applyForwardedChange(effect, addresses[0], answered)
 	}
+}
+
+// sendToPool sends the request to the Admin API on the first of hosts that can be
+// connected to, and returns its answer and the backend that gave it. A backend that
+// cannot be connected to never got the request, and the next one is tried; once a
+// request is sent it is never sent again, as it may have changed the account.
+func (s *Server) sendToPool(r *http.Request, pool *poolBackends, hosts []string, target, authorization string, body []byte) (*http.Response, string, error) {
+	var errs []error
+	for _, host := range hosts {
+		backend := net.JoinHostPort(host, strconv.Itoa(pool.port))
+		upstream, err := http.NewRequestWithContext(r.Context(), r.Method, pool.scheme+"://"+backend+target, bytes.NewReader(body))
+		if err != nil {
+			return nil, backend, err
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			upstream.Header.Set("Content-Type", ct)
+		}
+		if authorization != "" {
+			upstream.Header.Set("Authorization", authorization)
+		}
+		resp, err := pool.client.Do(upstream)
+		if err == nil {
+			s.markBackendUp(backend)
+			return resp, backend, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", backend, err))
+		var dial *net.OpError
+		if !errors.As(err, &dial) || dial.Op != "dial" || r.Context().Err() != nil {
+			return nil, backend, errors.Join(errs...)
+		}
+		s.markBackendDown(backend)
+		logger.Warn("HTTP API: Cannot connect to the Admin API of a pool backend, trying the next", "name", s.name, "pool", pool.name, "backend", backend, "error", err)
+	}
+	if len(errs) == 0 {
+		return nil, "", fmt.Errorf("pool %q has no backend", pool.name)
+	}
+	return nil, "", errors.Join(errs...)
+}
+
+// backendOrder is the order the pool's backends are tried in: the server the remote
+// lookup pins the account to first, else starting at one the account's address picks,
+// so its requests go to one backend while it answers; a backend recently unreachable
+// comes after the others.
+func (s *Server) backendOrder(pool *poolBackends, pinned, address string) []string {
+	hosts := slices.Clone(pool.hosts)
+	if i := slices.Index(hosts, pinned); pinned != "" && i >= 0 {
+		hosts = append(append([]string{pinned}, hosts[:i]...), hosts[i+1:]...)
+	} else if len(hosts) > 1 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(address))
+		start := int(h.Sum32() % uint32(len(hosts)))
+		hosts = slices.Concat(hosts[start:], hosts[:start])
+	}
+	var up, down []string
+	for _, host := range hosts {
+		if s.backendIsDown(net.JoinHostPort(host, strconv.Itoa(pool.port))) {
+			down = append(down, host)
+		} else {
+			up = append(up, host)
+		}
+	}
+	return append(up, down...)
+}
+
+func (s *Server) backendIsDown(backend string) bool {
+	s.backendMu.Lock()
+	defer s.backendMu.Unlock()
+	until, ok := s.backendDown[backend]
+	return ok && time.Now().Before(until)
+}
+
+func (s *Server) markBackendDown(backend string) {
+	s.backendMu.Lock()
+	defer s.backendMu.Unlock()
+	if s.backendDown == nil {
+		s.backendDown = make(map[string]time.Time)
+	}
+	s.backendDown[backend] = time.Now().Add(backendDownFor)
+}
+
+func (s *Server) markBackendUp(backend string) {
+	s.backendMu.Lock()
+	defer s.backendMu.Unlock()
+	delete(s.backendDown, backend)
 }
 
 // forwardedAccountAddresses returns the addresses that name the account of a request:
@@ -259,30 +367,31 @@ func forwardedAccountAddresses(r *http.Request, body []byte) ([]string, error) {
 }
 
 // routeAccount picks the pool of the account the addresses name, and returns the
-// address the remote lookup answers for the first of them ("" when it does not know
-// it). An address the lookup knows goes where a proxy routes its logins: the pool the
-// answer names, the pool holding the server it pins, or the default pool. requested
-// (the pool query parameter) must agree with that. An account the lookup does not
-// know (a new one, or one it refuses) goes to requested, else the default pool.
-func (s *Server) routeAccount(ctx context.Context, addresses []string, requested string) (poolAdminAPI, string, error) {
+// backend host the remote lookup pins the first of them to ("" when it pins none) and
+// the address it answers for it ("" when it does not know it). An address the lookup
+// knows goes where a proxy routes its logins: the pool the answer names, the pool
+// holding the server it pins, or the default pool. requested (the pool query
+// parameter) must agree with that. An account the lookup does not know (a new one, or
+// one it refuses) goes to requested, else the default pool.
+func (s *Server) routeAccount(ctx context.Context, addresses []string, requested string) (*poolBackends, string, string, error) {
 	if requested != "" && s.poolNamed(requested) == nil {
-		return poolAdminAPI{}, "", &accountRoutingError{http.StatusBadRequest, fmt.Sprintf("unknown pool %q", requested)}
+		return nil, "", "", &accountRoutingError{http.StatusBadRequest, fmt.Sprintf("unknown pool %q", requested)}
 	}
 
-	routed, answered := "", ""
+	routed, pinned, answered := "", "", ""
 	for i, address := range addresses {
-		pool, account, known, err := s.lookupAccountPool(ctx, address)
+		pool, host, account, known, err := s.lookupAccountPool(ctx, address)
 		if err != nil {
-			return poolAdminAPI{}, "", err
+			return nil, "", "", err
 		}
 		if i == 0 {
-			answered = account
+			pinned, answered = host, account
 		}
 		if !known {
 			continue
 		}
 		if routed != "" && pool != routed {
-			return poolAdminAPI{}, "", &accountRoutingError{http.StatusBadRequest,
+			return nil, "", "", &accountRoutingError{http.StatusBadRequest,
 				fmt.Sprintf("the remote lookup routes the account's addresses to different pools (%q, %q)", routed, pool)}
 		}
 		routed = pool
@@ -291,7 +400,7 @@ func (s *Server) routeAccount(ctx context.Context, addresses []string, requested
 	name := routed
 	switch {
 	case routed != "" && requested != "" && requested != routed:
-		return poolAdminAPI{}, "", &accountRoutingError{http.StatusBadRequest,
+		return nil, "", "", &accountRoutingError{http.StatusBadRequest,
 			fmt.Sprintf("pool %q differs from the pool the remote lookup routes the account to (%q)", requested, routed)}
 	case routed == "" && requested != "":
 		name = requested
@@ -301,26 +410,29 @@ func (s *Server) routeAccount(ctx context.Context, addresses []string, requested
 		}
 	}
 	if name == "" {
-		return poolAdminAPI{}, "", &accountRoutingError{http.StatusBadRequest, "no pool for the account: name one with the pool parameter, or set default = true on a [[pool]]"}
+		return nil, "", "", &accountRoutingError{http.StatusBadRequest, "no pool for the account: name one with the pool parameter, or set default = true on a [[pool]]"}
 	}
-	return *s.poolNamed(name), answered, nil
+	return s.poolNamed(name), pinned, answered, nil
 }
 
-// lookupAccountPool asks the remote lookup where address is routed. known is false
-// when the lookup does not know the address or refuses it (a proxy routes it nowhere);
-// a lookup that gives no answer is an error, as forwarding by a guess could change an
-// account in the wrong installation.
-func (s *Server) lookupAccountPool(ctx context.Context, address string) (pool, answered string, known bool, err error) {
+// lookupAccountPool asks the remote lookup where address is routed: the pool, and the
+// backend host when the lookup pins the account to a server. known is false when the
+// lookup does not know the address or refuses it (a proxy routes it nowhere); a lookup
+// that gives no answer is an error, as forwarding by a guess could change an account
+// in the wrong installation. A pinned server must be a backend of exactly one pool:
+// the request goes to a backend of this node's configuration only, with the pool's
+// TLS settings.
+func (s *Server) lookupAccountPool(ctx context.Context, address string) (pool, pinned, answered string, known bool, err error) {
 	if s.accountLookup == nil {
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	info, result, lookupErr := s.accountLookup.LookupUserRouteWithOptions(ctx, address, "", true)
 	switch {
 	case lookupErr != nil || result == proxy.AuthTemporarilyUnavailable:
 		logger.Warn("HTTP API: Remote lookup gave no answer; the account is not forwarded", "name", s.name, "email", address, "error", lookupErr)
-		return "", "", false, &accountRoutingError{http.StatusServiceUnavailable, "Cannot route the account: remote lookup unavailable"}
+		return "", "", "", false, &accountRoutingError{http.StatusServiceUnavailable, "Cannot route the account: remote lookup unavailable"}
 	case result != proxy.AuthSuccess || info == nil:
-		return "", "", false, nil
+		return "", "", "", false, nil
 	}
 	switch {
 	case info.ServerAddress != "":
@@ -332,27 +444,27 @@ func (s *Server) lookupAccountPool(ctx context.Context, address string) (pool, a
 			}
 		}
 		if len(owners) != 1 {
-			return "", "", false, &accountRoutingError{http.StatusServiceUnavailable,
+			return "", "", "", false, &accountRoutingError{http.StatusServiceUnavailable,
 				fmt.Sprintf("Cannot route the account: the remote lookup pins it to %s, which is in %d pools", info.ServerAddress, len(owners))}
 		}
-		return owners[0], info.ActualEmail, true, nil
+		return owners[0], host, info.ActualEmail, true, nil
 	case info.PoolName != "":
 		if s.poolNamed(info.PoolName) == nil {
-			return "", "", false, &accountRoutingError{http.StatusServiceUnavailable,
+			return "", "", "", false, &accountRoutingError{http.StatusServiceUnavailable,
 				fmt.Sprintf("Cannot route the account: the remote lookup names pool %q, which this node does not have", info.PoolName)}
 		}
-		return info.PoolName, info.ActualEmail, true, nil
+		return info.PoolName, "", info.ActualEmail, true, nil
 	default:
 		p := s.defaultPool()
 		if p == nil {
-			return "", "", false, &accountRoutingError{http.StatusServiceUnavailable,
+			return "", "", "", false, &accountRoutingError{http.StatusServiceUnavailable,
 				"Cannot route the account: the remote lookup names no pool and no [[pool]] has default = true"}
 		}
-		return p.name, info.ActualEmail, true, nil
+		return p.name, "", info.ActualEmail, true, nil
 	}
 }
 
-func (s *Server) poolNamed(name string) *poolAdminAPI {
+func (s *Server) poolNamed(name string) *poolBackends {
 	for i := range s.pools {
 		if s.pools[i].name == name {
 			return &s.pools[i]
@@ -361,7 +473,7 @@ func (s *Server) poolNamed(name string) *poolAdminAPI {
 	return nil
 }
 
-func (s *Server) defaultPool() *poolAdminAPI {
+func (s *Server) defaultPool() *poolBackends {
 	for i := range s.pools {
 		if s.pools[i].isDefault {
 			return &s.pools[i]

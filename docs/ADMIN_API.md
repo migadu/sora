@@ -145,13 +145,13 @@ auth_token = "lookup-token"
   `lookup_local_users = true`, or without the block, the Admin API needs the database as before.
   When the node has a database anyway, the Admin API uses it and serves every endpoint.
 - **What it serves.** Without a database, the account endpoints are forwarded to the Admin API
-  of the account's pool when the `[[pool]]` blocks name one
+  on the backends of the account's pool when the file declares `[[pool]]` blocks
   ([section 2.2](#22-forwarding-account-endpoints)). Every other endpoint that reads or writes
   the database answers `503 {"error":"Not available on this node: no database"}`, without
   `Retry-After` ([section 6](#6-what-an-endpoint-needs-on-the-node)), and so do the account
-  endpoints when no pool names an Admin API. The method is checked first, so a wrong method is
-  still `405`. At start-up Sora logs `HTTP Admin API: no database on this node; ...`, saying
-  which of the two it does.
+  endpoints on a node without pools. The method is checked first, so a wrong method is still
+  `405`. At start-up Sora logs `HTTP Admin API: no database on this node; ...`, saying which of
+  the two it does.
 - **Session tracking.** IMAP, POP3 and ManageSieve proxies need [cluster mode](CLUSTER.md) to
   list and kick sessions. The LMTP proxy tracks connections locally.
 - **Alias resolution.** For one account's sessions (11.3) and kicks (11.4), the Admin API sends
@@ -179,18 +179,30 @@ but has none configured.
 An account still has to exist in the database of the Sora installation that serves its mail:
 the backends create no accounts by themselves. A proxy node can front several installations,
 each with its own database, as named pools ([PROXY.md section 5](PROXY.md#5-named-backend-pools)).
-An Admin API without a database provisions and manages accounts there by forwarding each account
-request to the Admin API of the installation that holds the account. Name that Admin API on the
-pool:
+The backends of a pool are Sora servers on that pool's database, and run the same Admin API.
+An Admin API without a database provisions and manages accounts by forwarding each account
+request to the Admin API on a backend of the account's pool, as its proxies forward a login.
+The pools need nothing more than their proxies need:
 
 ```toml
+[[server]]
+type = "http_admin_api"
+name = "admin-api"
+addr = "10.0.0.5:8080"
+api_key = "the-same-api_key-as-the-backends"
+# remote_port = 8080          # the Admin API port on the backends; default: the port of addr
+
+[server.remote_lookup]
+enabled = true
+url = "https://auth-api.example.com/lookup?email=$email"
+
 [[pool]]
 name = "pool-a"
 backends = ["10.0.1.1", "10.0.1.2"]
 default = true
-admin_api_url = "https://admin.pool-a.example:8080"
-admin_api_key = "the-api_key-of-that-admin-api"
-# admin_api_ca_file = "/etc/sora/pool-a-ca.pem"   # instead of the system roots
+remote_tls = true
+# remote_ports = { admin_api = 8443 }    # the Admin API port on this pool's backends
+# admin_api_key = "..."                  # when this pool's Admin APIs take another api_key
 ```
 
 **What is forwarded.** The endpoints that name one account: `POST /admin/accounts`, everything
@@ -204,7 +216,7 @@ does at login, and forwards where the proxies route the account's logins:
 | Lookup answer | Pool |
 |---|---|
 | `200` with `pool` | That pool. |
-| `200` with `server` | The pool whose `backends` hold that host. In no pool, or in several: `503`. |
+| `200` with `server` | The pool whose `backends` hold that host; that backend is asked first. In no pool, or in several: `503`. |
 | `200` with neither | The default pool. |
 | `404`, `3xx`, `401`, `403` (a new account, or one the lookup refuses) | The pool the request names with `?pool=<name>`, else the default pool. |
 | No answer (timeout, `5xx`, other `4xx`, open breaker) | None: `503 {"error":"Cannot route the account: remote lookup unavailable"}`. A change is never sent to a guessed installation. |
@@ -212,31 +224,48 @@ does at login, and forwards where the proxies route the account's logins:
 `?pool=` on an account the lookup knows must name the pool the lookup routes it to, or the
 request gets `400`. `POST /admin/accounts` with `credentials` asks the lookup about every
 address; addresses the lookup routes to different pools get `400`. A pool that is not
-declared gets `400 {"error":"unknown pool \"...\""}`; a pool without `admin_api_url` gets
-`503 {"error":"Not available on this node: pool \"...\" has no admin_api_url"}`.
+declared gets `400 {"error":"unknown pool \"...\""}`.
 
-**The request.** It goes to `admin_api_url` plus the request's path and query, with the same
-method, body and `Content-Type`, and `Authorization: Bearer <admin_api_key>` in place of the
-client's key. The `pool` parameter is removed. The body may be at most 1 MiB (`413` otherwise).
-The answer comes back as the pool's Admin API sent it, status and body, with its `Content-Type`,
-`Allow`, `Retry-After` and `Location`. Two answers are replaced, because they concern this
-node's configuration and not the client's request: a `401` or `403` there becomes
-`502 {"error":"Admin API of pool \"...\" refused this node's request (401)"}`, and a pool
-that cannot be reached gets `502 {"error":"Admin API of pool \"...\" unreachable"}`. The
-request may take up to 5 minutes.
+**Which backend.** Every backend of the pool serves the account, as they share its database.
+The request goes to the server the lookup pins, else to the backend the account's address
+picks, so one account's requests go to one backend while it answers. A backend that cannot be
+connected to never got the request: the next one is tried, and for 30 seconds the failed one is
+tried after the others. A request a backend got is never sent again, even when its answer is
+lost, as it may have changed the account. Backend maintenance is not read: it is in the
+database ([PROXY.md section 13](PROXY.md#13-proxy-nodes-and-the-database)).
 
-**Keys and addresses.** The client's own key is checked here first: the read-only key still
-opens only `GET`. The pool's Admin API sees every request with `admin_api_key` and from this
-node's address, so its `allowed_hosts` must admit this node. `admin_api_key` must be that
-Admin API's `api_key`: with its `read_only_api_key`, every forwarded write is refused there,
-and answered here with `502`.
+**Where on the backend.** The backend's host, at the Admin API port: the pool's
+`remote_ports.admin_api`, else this Admin API's `remote_port`, else the port this Admin API
+listens on. A port written on a backend (`"10.0.1.1:143"`) is its mail port and is not used.
+With the pool's `remote_tls = true` the request goes over TLS, its certificate checked as the
+pool's proxies check it: against `remote_tls_ca_file` (the system roots without one), for the
+name the backend is written with, unless `remote_tls_verify = false`. Without TLS the request
+crosses the network in plaintext, with the Admin API key and the passwords it sets: start-up
+warns about such a pool unless its backends are loopback addresses.
+
+**The request.** It keeps the method, the path and the query, less the `pool` parameter, and
+the body and its `Content-Type`. The body may be at most 1 MiB (`413` otherwise). It carries the
+client's own `Authorization`, as the backends take the same keys, or `Bearer <admin_api_key>`
+when the pool sets one. The answer comes back as the backend sent it, status and body, with its
+`Content-Type`, `Allow`, `Retry-After` and `Location`. Two answers are replaced, because they
+concern the configuration and not the client's request: a `401` or `403` there becomes
+`502 {"error":"Admin API of pool \"...\" refused this node's request (401)"}`, and a pool none
+of whose backends can be reached gets `502 {"error":"Admin API of pool \"...\" unreachable"}`.
+The request may take up to 5 minutes.
+
+**Keys and addresses.** The client's key is checked here first: the read-only key still opens
+only `GET`, and goes on as the client sent it. The backends see every request from this node's
+address, so their `allowed_hosts` must admit this node, and their Admin API must listen on an
+address this node can reach, not only on `127.0.0.1`. A pool's `admin_api_key` must be the
+`api_key` of its backends' Admin API: with their `read_only_api_key`, every forwarded write is
+refused there, and answered here with `502`.
 
 **On this node.** After a forwarded `2xx`, the change has the same effect on this node's
 proxies as a local one: a deleted account (`DELETE /admin/accounts/{email}`, also with
 `purge=true`) has its sessions ended, and a password change (`PUT /admin/accounts/{email}`) or
 a removed address (`DELETE /admin/credentials/{email}`) drops its cached logins. The account is
 named by the request's address and by the address the lookup answered for it, the one a proxy
-here keys its logins by. The pool's Admin API does the same on its own node.
+here keys its logins by. The backend's Admin API does the same on its own node.
 
 **Passwords.** The proxies on this node check passwords against the remote lookup, not against
 the installation's database. A password set through a forwarded request is the one in that
@@ -244,11 +273,11 @@ database: it is what a client logging in to the installation directly, or throug
 uses. Change the lookup service's password for logins through these proxies. In the same way, a
 new account reaches clients through the proxies only once the lookup service knows it.
 
-**Validation.** At start-up, and in `sora-admin config validate`, `admin_api_url` must be an
-absolute `https://` URL (`http://` only to a loopback address) with a host and without
-credentials, query or fragment; a path prefix is kept. It needs `admin_api_key`, and
-`admin_api_key` and `admin_api_ca_file` need it. A pool with `admin_api_url` on a node where no
-Admin API runs without a database is warned about: nothing forwards to it.
+**Validation.** At start-up, and in `sora-admin config validate`, `remote_ports.admin_api` must
+be a port from 1 to 65535, and an Admin API that forwards needs a port for every pool: one
+without `remote_ports.admin_api`, whose `addr` has no port (`:0`), needs `remote_port`. A pool's
+`admin_api_key` or `remote_ports.admin_api` on a node where no Admin API forwards is warned
+about.
 
 ---
 
@@ -432,7 +461,7 @@ that create them. An endpoint that needs a missing part answers as listed here.
 
 | Endpoint | Needs on this node | Without it |
 |---|---|---|
-| `POST /admin/accounts`, `/admin/accounts/{email}*`, `/admin/credentials/{email}` | The database, or on a node without one the `admin_api_url` of the account's pool ([section 2.2](#22-forwarding-account-endpoints)) | `503 {"error":"Not available on this node: no database"}`, no `Retry-After`. |
+| `POST /admin/accounts`, `/admin/accounts/{email}*`, `/admin/credentials/{email}` | The database, or on a node without one the Admin API on the backends of the account's pool ([section 2.2](#22-forwarding-account-endpoints)) | `503 {"error":"Not available on this node: no database"}`, no `Retry-After`. |
 | `/admin/domains/*`, usage, ACLs, health, cache metrics, upload queue, `POST /admin/mail/deliver` | The database | `503 {"error":"Not available on this node: no database"}`, no `Retry-After`. |
 | `DELETE /admin/accounts/{email}?purge=true` | Database to record the request; a purge worker on any node with S3 to carry it out | The request is recorded. It waits until a node with S3 runs. |
 | `POST /admin/mail/deliver` | Also the upload worker: an `imap`, `pop3` or `lmtp` server on this node | `503 {"error":"Mail delivery not available on this node: no upload worker"}` with `Retry-After: 60`. Sora logs a warning at start-up. |
@@ -1680,7 +1709,7 @@ database query answers `500`.
 `cache_management` is `false` on a node without a cache. `health_monitoring` and
 `uploader_monitoring` are `false` on a node without a database
 ([section 2.1](#21-without-a-database)). So are `account_management` and
-`message_restoration`, unless a pool names an Admin API to forward the account endpoints to
+`message_restoration`, unless the node forwards the account endpoints to its pools' backends
 ([section 2.2](#22-forwarding-account-endpoints)). The other flags are always `true`.
 The flags say what the API can do, not what this node runs: section 6 lists what each endpoint
 needs. `endpoints` lists every endpoint, grouped as `account_management`, `domain_management`,

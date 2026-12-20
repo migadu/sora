@@ -673,12 +673,21 @@ func TestConfigValidateReportsFileOnlyStartupWarnings(t *testing.T) {
 		},
 		{
 			// It says what start-up logs: the account endpoints are not 503 there.
-			name: "Admin API without a database, forwarding to the pools' Admin APIs",
+			name: "Admin API without a database, forwarding to the pools' backends",
 			content: adminAPI + lookup +
-				"[[pool]]\nname = \"pool-a\"\nbackends = [\"192.0.2.10\"]\ndefault = true\nadmin_api_url = \"https://admin.pool-a.example:8080\"\nadmin_api_key = \"pool-a-key\"\n\n" +
-				"[[pool]]\nname = \"pool-b\"\nbackends = [\"192.0.2.20\"]\n\n" +
-				"[[pool]]\nname = \"pool-c\"\nbackends = [\"192.0.2.30\"]\nadmin_api_url = \"https://admin.pool-c.example:8080\"\nadmin_api_key = \"pool-c-key\"\n",
-			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no database on this node; account endpoints are forwarded to the Admin API of the account's pool (pool-a, pool-c), the other database endpoints answer 503"},
+				"[[pool]]\nname = \"pool-a\"\nbackends = [\"192.0.2.10\"]\ndefault = true\nremote_tls = true\n\n" +
+				"[[pool]]\nname = \"pool-b\"\nbackends = [\"192.0.2.20\"]\nremote_tls = true\nremote_ports = { admin_api = 9443 }\nadmin_api_key = \"pool-b-key\"\n",
+			wantWarn: []string{"[WARN] Server admin-api (type: http_admin_api): no database on this node; account endpoints are forwarded to the Admin API on the backends of the account's pool (pool-a, pool-b), the other database endpoints answer 503"},
+		},
+		{
+			// The requests carry the Admin API key and the passwords they set.
+			name: "Admin API forwarding to a pool in plaintext",
+			content: adminAPI + lookup +
+				"[[pool]]\nname = \"pool-a\"\nbackends = [\"192.0.2.10\"]\ndefault = true\n",
+			wantWarn: []string{
+				"[WARN] Server admin-api (type: http_admin_api): no database on this node; account endpoints are forwarded",
+				"[WARN] [[pool]] \"pool-a\" has remote_tls = false: the Admin API on this node forwards account requests to the Admin API of its backends in plaintext",
+			},
 		},
 		{
 			name:     "Admin API with a configured database no server needs",

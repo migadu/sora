@@ -151,7 +151,8 @@ func TestWarnUnusedConfigOptions_KeysOnlySomeServerTypesRead(t *testing.T) {
 		{"debug", func(s *ServerConfig) { s.Debug = true }, debugReaders},
 
 		// The proxies' backend legs.
-		{"remote_port", func(s *ServerConfig) { s.RemotePort = int64(143) }, proxies},
+		// The Admin API forwards account requests to the pools' backends at remote_port.
+		{"remote_port", func(s *ServerConfig) { s.RemotePort = int64(143) }, append(slices.Clone(proxies), "http_admin_api")},
 		{"connect_timeout", func(s *ServerConfig) { s.ConnectTimeout = "10s" }, proxies},
 		{"remote_dns_refresh", func(s *ServerConfig) { s.RemoteDNSRefresh = "1m" }, proxies},
 		{"remote_health_checks", func(s *ServerConfig) { s.RemoteHealthChecks = &yes }, proxies},

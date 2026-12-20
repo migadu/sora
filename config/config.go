@@ -2963,6 +2963,25 @@ func (s *ServerConfig) GetMinBytesPerMinute() int64 {
 	return 0 // Default: disabled (0 bytes/min = no throughput checking)
 }
 
+// AdminAPIBackendPort is the port an http_admin_api server without a database forwards
+// account requests to on a pool's backends, for a pool without remote_ports.admin_api:
+// its remote_port, else the port it listens on itself, as the backends run the same
+// Admin API.
+func (s *ServerConfig) AdminAPIBackendPort() (int, error) {
+	if port, err := s.GetRemotePort(); err != nil || port > 0 {
+		return port, err
+	}
+	_, p, err := net.SplitHostPort(s.Addr)
+	if err != nil {
+		return 0, fmt.Errorf("no remote_port, and addr %q has no port to use instead", s.Addr)
+	}
+	port, err := strconv.Atoi(p)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("no remote_port, and addr %q has no port to use instead", s.Addr)
+	}
+	return port, nil
+}
+
 func (s *ServerConfig) GetRemotePort() (int, error) {
 	if s.RemotePort == nil {
 		return 0, nil // No port configured
@@ -3352,6 +3371,14 @@ func (s *ServerConfig) Validate() error {
 		}
 	}
 
+	// Without a database the Admin API forwards account requests to the pools' backends at
+	// its remote_port (ValidatePools).
+	if s.Type == "http_admin_api" {
+		if _, err := s.GetRemotePort(); err != nil {
+			return fmt.Errorf("server %q: invalid remote_port: %w", s.Name, err)
+		}
+	}
+
 	// The Admin API builds a lookup client from its enabled remote_lookup to resolve the
 	// accounts it ends sessions for, and refuses to start with one that does not pass.
 	if s.Type == "http_admin_api" && s.RemoteLookup != nil && s.RemoteLookup.Enabled {
@@ -3640,7 +3667,8 @@ var serverTypeKeys = []struct {
 	// nothing with it.
 	{"debug", func(s *ServerConfig) bool { return s.Debug }, []string{"imap", "lmtp", "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy"}},
 	// The proxies' backend legs.
-	{"remote_port", func(s *ServerConfig) bool { return s.RemotePort != nil }, proxyServerTypes},
+	// The Admin API forwards account requests to the pools' backends at remote_port.
+	{"remote_port", func(s *ServerConfig) bool { return s.RemotePort != nil }, append(slices.Clone(proxyServerTypes), "http_admin_api")},
 	{"connect_timeout", func(s *ServerConfig) bool { return s.ConnectTimeout != "" }, proxyServerTypes},
 	{"remote_dns_refresh", func(s *ServerConfig) bool { return s.RemoteDNSRefresh != "" }, proxyServerTypes},
 	{"remote_health_checks", func(s *ServerConfig) bool { return s.RemoteHealthChecks != nil }, proxyServerTypes},

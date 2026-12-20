@@ -2414,11 +2414,11 @@ func startDynamicHTTPAdminAPIServer(ctx context.Context, deps *serverDependencie
 	if deps.resilientDB == nil {
 		// The node connects to no database: this server's remote_lookup answers for every
 		// user (config.ServerConfig.NeedsDatabase).
-		forwardsTo := deps.config.AdminAPIPools()
-		if len(forwardsTo) == 0 {
+		if !deps.config.HasPools() {
 			logger.Warn("HTTP Admin API: no database on this node; only the endpoints that read this node's memory are served, the others answer 503", "name", serverConfig.Name)
 		} else {
-			logger.Warn("HTTP Admin API: no database on this node; account endpoints are forwarded to the Admin API of the account's pool, the other database endpoints answer 503", "name", serverConfig.Name, "pools", forwardsTo)
+			logger.Warn("HTTP Admin API: no database on this node; account endpoints are forwarded to the Admin API on the backends of the account's pool, the other database endpoints answer 503",
+				"name", serverConfig.Name, "pools", deps.config.PoolNames(), "backend_port", options.BackendPort)
 		}
 	} else if options.Uploader == nil {
 		logger.Warn("HTTP Admin API: no upload worker on this node (no imap, pop3 or lmtp server), POST /admin/mail/deliver will answer 503", "name", serverConfig.Name)
@@ -2458,6 +2458,9 @@ func startDynamicHTTPAdminAPIServer(ctx context.Context, deps *serverDependencie
 // instance SieveExtensions, which decides what a user's Sieve script compiles against in
 // the /admin/mail/deliver path).
 func buildAdminAPIServerOptions(deps *serverDependencies, serverConfig config.ServerConfig) adminapi.ServerOptions {
+	// Checked by ValidatePools where it is needed; 0 leaves it to remote_ports.admin_api.
+	backendPort, _ := serverConfig.AdminAPIBackendPort()
+
 	// Collect valid backends from all configured proxy servers ([[server]] entries).
 	validBackends := make(map[string][]string)
 	proxyProtocolByType := map[string]string{
@@ -2543,7 +2546,8 @@ func buildAdminAPIServerOptions(deps *serverDependencies, serverConfig config.Se
 		MaxRedirectHops:    serverConfig.GetMaxRedirectHops(),
 		SieveExtensions:    deps.config.Sieve.EnabledExtensions,
 		SharedMailboxes:    deps.config.SharedMailboxes,
-		Pools:              deps.config.Pools, // admin_api_url: where account endpoints go without a database
+		Pools:              deps.config.Pools, // without a database, account endpoints go to the Admin API on these backends
+		BackendPort:        backendPort,
 		Quota:              deps.config.Quota,
 		// Incoming PROXY headers, accepted only from trusted_networks.
 		ProxyProtocol:        serverConfig.ProxyProtocol,

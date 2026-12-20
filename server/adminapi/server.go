@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,10 +60,13 @@ type reloadableSettings struct {
 type Server struct {
 	name           string
 	addr           string
-	settings       atomic.Pointer[reloadableSettings] // the settings ReloadConfig replaces
-	rdb            *resilient.ResilientDatabase       // nil on a node without a database (requireDatabase)
-	accountLookup  AccountLookup                      // the server's [server.remote_lookup], nil without one
-	pools          []poolAdminAPI                     // the [[pool]] blocks: where accountRoute forwards without a database
+	settings       atomic.Pointer[reloadableSettings]                                // the settings ReloadConfig replaces
+	rdb            *resilient.ResilientDatabase                                      // nil on a node without a database (requireDatabase)
+	accountLookup  AccountLookup                                                     // the server's [server.remote_lookup], nil without one
+	pools          []poolBackends                                                    // the [[pool]] blocks: where accountRoute forwards without a database
+	dialBackend    func(ctx context.Context, network, addr string) (net.Conn, error) // connects to a pool backend's Admin API
+	backendMu      sync.Mutex
+	backendDown    map[string]time.Time // pool backend (host:port) -> until when it is tried after the others
 	cache          *cache.Cache
 	uploader       *uploader.UploadWorker
 	storage        *storage.S3Storage
@@ -145,7 +149,8 @@ type ServerOptions struct {
 	ProxyServers       func() map[string]ProxyServer               // snapshot of proxy name -> proxy server (for backend health), see Server.trackers
 	AuthCache          AuthCacheStats                              // persistent auth cache (optional)
 	AccountLookup      AccountLookup                               // the server's [server.remote_lookup] client; nil without one
-	Pools              []config.PoolConfig                         // the [[pool]] blocks; their admin_api_url receives the account endpoints without a database
+	Pools              []config.PoolConfig                         // the [[pool]] blocks; without a database the Admin API on their backends receives the account endpoints
+	BackendPort        int                                         // that Admin API's port for a pool without remote_ports.admin_api (config.ServerConfig.AdminAPIBackendPort)
 	RedirectRateLimit  int
 	RedirectRateWindow time.Duration
 	MaxRedirectHops    int
@@ -323,11 +328,14 @@ func New(rdb *resilient.ResilientDatabase, options ServerOptions) (*Server, erro
 		sieveExtensions:    sieveengine.EffectiveExtensions(options.SieveExtensions),
 		sharedMailboxes:    options.SharedMailboxes,
 	}
-	pools, err := newPoolAdminAPIs(options.Pools)
-	if err != nil {
-		return nil, err
+	s.dialBackend = defaultDialBackend
+	if rdb == nil {
+		pools, err := s.newPoolBackends(options.Pools, options.BackendPort)
+		if err != nil {
+			return nil, err
+		}
+		s.pools = pools
 	}
-	s.pools = pools
 	defaultStorage, err := options.Quota.DefaultStorage()
 	if err != nil {
 		return nil, fmt.Errorf("[quota]: %w", err)
