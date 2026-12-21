@@ -2446,8 +2446,11 @@ func (i *Importer) syncMailboxUIDs(mailboxID int64, name string, list *DovecotUI
 
 		// A writer we waited for may have appended the first message. Read
 		// with a fresh snapshot after taking its lock, in a separate statement.
+		// Expunged rows count: they hold their UIDs until the cleaner purges
+		// them, so a highest_uid set below them makes every delivery ask for a
+		// UID that is taken.
 		err = tx.QueryRow(i.ctx, `
-			SELECT EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1 AND expunged_at IS NULL)
+			SELECT EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1)
 		`, mailboxID).Scan(&hasMessages)
 		if err != nil || hasMessages || i.options.DryRun {
 			return err

@@ -677,6 +677,20 @@ func reserveMailboxUIDs(ctx context.Context, tx pgx.Tx, mailboxID, count, maxPre
 	return highest, nil
 }
 
+// mailboxHasMessageRows reports whether the mailbox has any message row, expunged ones
+// included. It is what "empty" means for an import that preserves UIDs: only an empty
+// mailbox takes the UIDVALIDITY and the UIDs of another server. A UID is unique in a
+// mailbox across every row (idx_messages_mailbox_id_uid), and the rows of deleted
+// messages stay until the cleaner purges them. A mailbox that has only those is not
+// empty: with a UIDVALIDITY of its own it keeps it, and an imported message gets the
+// next free UID, as in a mailbox with live messages. Taken for empty, it had its
+// UIDVALIDITY replaced and was asked for UIDs its rows still hold.
+func mailboxHasMessageRows(ctx context.Context, tx pgx.Tx, mailboxID int64) (bool, error) {
+	var has bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1)`, mailboxID).Scan(&has)
+	return has, err
+}
+
 // An import can set UIDVALIDITY before reserving its first UID.
 func setPreservedUIDValidity(ctx context.Context, tx pgx.Tx, mailboxID int64, validity uint32) error {
 	tag, err := tx.Exec(ctx, `UPDATE mailboxes SET uid_validity = $2 WHERE id = $1 AND deleted_at IS NULL`, mailboxID, validity)
@@ -753,13 +767,7 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 	if options.PreservedUID != nil && options.PreservedUIDValidity != nil {
 		// Check if any messages already exist in this mailbox
 		var hasMessages bool
-		err = tx.QueryRow(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM messages
-				WHERE mailbox_id = $1
-				AND expunged_at IS NULL
-				LIMIT 1
-			)`, options.MailboxID).Scan(&hasMessages)
+		hasMessages, err = mailboxHasMessageRows(ctx, tx, options.MailboxID)
 		if err != nil {
 			logger.Error("Database: failed to check for existing messages", "err", err)
 			return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBQueryFailed, err)
@@ -1141,13 +1149,7 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 	if options.PreservedUID != nil && options.PreservedUIDValidity != nil {
 		// Check if any messages already exist in this mailbox
 		var hasMessages bool
-		err = tx.QueryRow(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM messages
-				WHERE mailbox_id = $1
-				AND expunged_at IS NULL
-				LIMIT 1
-			)`, options.MailboxID).Scan(&hasMessages)
+		hasMessages, err = mailboxHasMessageRows(ctx, tx, options.MailboxID)
 		if err != nil {
 			logger.Error("Database: failed to check for existing messages", "err", err)
 			return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBQueryFailed, err)
@@ -1635,8 +1637,10 @@ func (d *Database) InsertMessagesBatch(
 	// 5. Bulk UID Allocation
 	// Handle preserved UIDVALIDITY first
 	if isImporter && uniqueProcessed[0].Opt.PreservedUID != nil && uniqueProcessed[0].Opt.PreservedUIDValidity != nil {
-		var hasMessages bool
-		_ = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE mailbox_id = $1 AND expunged_at IS NULL LIMIT 1)`, mailboxID).Scan(&hasMessages)
+		hasMessages, err := mailboxHasMessageRows(ctx, tx, mailboxID)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %w", consts.ErrDBQueryFailed, err)
+		}
 		var currentUIDValidity uint32
 		_ = tx.QueryRow(ctx, `SELECT uid_validity FROM mailboxes WHERE id = $1`, mailboxID).Scan(&currentUIDValidity)
 
