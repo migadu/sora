@@ -170,8 +170,8 @@ func errorOf(t *testing.T, body []byte) string {
 
 // Without a database the account endpoints reach the Admin API on a backend of the
 // account's pool: the pool the remote lookup routes the account to, the pool holding the
-// server it pins, or the default pool; for an account the lookup does not know (a new
-// one), the pool the request names, else the default pool. The request goes as sent, to
+// server it pins, or the default pool when its answer names neither; for a new account,
+// or one the lookup does not know, the pool the request names. The request goes as sent, to
 // the backend's host at the Admin API port (never the port written on the backend), with
 // the client's own key, or the pool's admin_api_key when it has one, and without the
 // pool parameter; its answer comes back as sent.
@@ -189,16 +189,17 @@ func TestForwardAccountRoutesToThePoolsBackends(t *testing.T) {
 		wantPool             string // "a" or "b"
 		wantPath, wantQuery  string
 	}{
-		{"new account to the default pool", "POST", "/admin/accounts", map[string]string{"email": "new@example.com", "password": "pw-123456"}, "a", "/admin/accounts", ""},
 		{"new account to the pool it names", "POST", "/admin/accounts?pool=pool-b", map[string]string{"email": "new@example.com", "password": "pw-123456"}, "b", "/admin/accounts", ""},
-		{"new account with credentials", "POST", "/admin/accounts", map[string]any{"credentials": []map[string]any{{"email": "new@example.com", "password": "pw-123456", "is_primary": true}, {"email": "alias@example.com", "password": "pw-123456"}}}, "b", "/admin/accounts", ""},
+		{"new account whose address the lookup routes", "POST", "/admin/accounts?pool=pool-b", map[string]string{"email": "anna@example.com", "password": "pw-123456"}, "b", "/admin/accounts", ""},
+		{"new account with credentials", "POST", "/admin/accounts?pool=pool-b", map[string]any{"credentials": []map[string]any{{"email": "new@example.com", "password": "pw-123456", "is_primary": true}, {"email": "alias@example.com", "password": "pw-123456"}}}, "b", "/admin/accounts", ""},
 		{"account in the pool the lookup names", "GET", "/admin/accounts/anna@example.com", nil, "b", "/admin/accounts/anna@example.com", ""},
 		{"the pool named agrees with the lookup", "GET", "/admin/accounts/anna@example.com?pool=pool-b", nil, "b", "/admin/accounts/anna@example.com", ""},
 		{"account pinned to a pool's server", "PUT", "/admin/accounts/pinned@example.com", map[string]string{"password": "pw-123456"}, "b", "/admin/accounts/pinned@example.com", ""},
 		{"account the lookup routes without a pool", "GET", "/admin/accounts/plain@example.com/quota", nil, "a", "/admin/accounts/plain@example.com/quota", ""},
+		{"account the lookup does not know, in the pool named", "POST", "/admin/accounts/gone@example.com/restore?pool=pool-b", nil, "b", "/admin/accounts/gone@example.com/restore", ""},
 		{"alias", "GET", "/admin/credentials/alias@example.com", nil, "b", "/admin/credentials/alias@example.com", ""},
 		{"other query parameters stay", "DELETE", "/admin/accounts/anna@example.com?purge=true&pool=pool-b", nil, "b", "/admin/accounts/anna@example.com", "purge=true"},
-		{"escaped slash stays escaped", "GET", "/admin/accounts/a%2Fb@example.com/credentials", nil, "a", "/admin/accounts/a%2Fb@example.com/credentials", ""},
+		{"escaped slash stays escaped", "GET", "/admin/accounts/a%2Fb@example.com/credentials?pool=pool-a", nil, "a", "/admin/accounts/a%2Fb@example.com/credentials", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -259,7 +260,12 @@ func TestForwardAccountRefusals(t *testing.T) {
 	}{
 		{"pool the lookup contradicts", "GET", "/admin/accounts/anna@example.com?pool=pool-a", nil, http.StatusBadRequest, `pool "pool-a" differs from the pool the remote lookup routes the account to ("pool-b")`},
 		{"unknown pool", "POST", "/admin/accounts?pool=nope", map[string]string{"email": "new@example.com", "password": "pw-123456"}, http.StatusBadRequest, `unknown pool "nope"`},
-		{"credentials in two pools", "POST", "/admin/accounts", map[string]any{"credentials": []map[string]string{{"email": "anna@example.com", "password": "pw-123456"}, {"email": "bob@example.com", "password": "pw-123456"}}}, http.StatusBadRequest, "different pools"},
+		// pool-a is the default: a new account never goes there unnamed.
+		{"new account without a pool", "POST", "/admin/accounts", map[string]string{"email": "new@example.com", "password": "pw-123456"}, http.StatusBadRequest, "pool is required"},
+		{"new account the lookup routes, without a pool", "POST", "/admin/accounts", map[string]string{"email": "anna@example.com", "password": "pw-123456"}, http.StatusBadRequest, "pool is required"},
+		{"new account in another pool than the lookup's", "POST", "/admin/accounts?pool=pool-a", map[string]string{"email": "anna@example.com", "password": "pw-123456"}, http.StatusBadRequest, `differs from the pool the remote lookup routes the account to ("pool-b")`},
+		{"account the lookup does not know, without a pool", "GET", "/admin/accounts/stranger@example.com", nil, http.StatusBadRequest, "name its pool with ?pool=<name>"},
+		{"credentials in two pools", "POST", "/admin/accounts?pool=pool-a", map[string]any{"credentials": []map[string]string{{"email": "anna@example.com", "password": "pw-123456"}, {"email": "bob@example.com", "password": "pw-123456"}}}, http.StatusBadRequest, "different pools"},
 		{"no address", "POST", "/admin/accounts", map[string]string{"password": "pw-123456"}, http.StatusBadRequest, "email is required"},
 		{"bad JSON", "POST", "/admin/accounts", "{", http.StatusBadRequest, "Invalid JSON body"},
 		{"bad address", "GET", "/admin/accounts/not-an-address", nil, http.StatusBadRequest, "invalid email address"},
@@ -371,7 +377,7 @@ func TestForwardAccountFailsOverBetweenBackends(t *testing.T) {
 			}
 		}
 		for i := range 3 {
-			if rec := serveAdminRequest(t, h, "POST", "/admin/accounts", body); rec.Code != http.StatusOK {
+			if rec := serveAdminRequest(t, h, "POST", "/admin/accounts?pool=pool-a", body); rec.Code != http.StatusOK {
 				t.Fatalf("creation %d: answer %d %s, want the live backend's 200", i, rec.Code, rec.Body)
 			}
 		}
@@ -425,7 +431,7 @@ func TestForwardAccountFailsOverBetweenBackends(t *testing.T) {
 			"10.0.1.3:8080": lost.Listener.Addr().String(),
 		}}
 		h := newForwardingServer(t, ServerOptions{AccountLookup: &routedLookup{}, Pools: pools}, network)
-		rec := serveAdminRequest(t, h, "POST", "/admin/accounts", body)
+		rec := serveAdminRequest(t, h, "POST", "/admin/accounts?pool=pool-a", body)
 		if rec.Code != http.StatusBadGateway {
 			t.Errorf("answer %d %s, want 502", rec.Code, rec.Body)
 		}
@@ -454,12 +460,12 @@ func TestForwardAccountOverTLS(t *testing.T) {
 	}
 
 	h := newForwardingServer(t, ServerOptions{AccountLookup: &routedLookup{}, Pools: pool(caFile)}, network)
-	if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com", nil); rec.Code != http.StatusOK {
+	if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com?pool=pool-a", nil); rec.Code != http.StatusOK {
 		t.Errorf("with the pool's CA: answer %d %s, want 200", rec.Code, rec.Body)
 	}
 
 	h = newForwardingServer(t, ServerOptions{AccountLookup: &routedLookup{}, Pools: pool("")}, network)
-	if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com", nil); rec.Code != http.StatusBadGateway {
+	if rec := serveAdminRequest(t, h, "GET", "/admin/accounts/anna@example.com?pool=pool-a", nil); rec.Code != http.StatusBadGateway {
 		t.Errorf("a certificate the system roots do not trust: answer %d %s, want 502", rec.Code, rec.Body)
 	}
 }
@@ -534,7 +540,7 @@ func TestForwardAccountReadOnlyKey(t *testing.T) {
 		method string
 		status int
 	}{{"GET", http.StatusOK}, {"DELETE", http.StatusForbidden}} {
-		req := httptest.NewRequest(tc.method, "/admin/accounts/anna@example.com", nil)
+		req := httptest.NewRequest(tc.method, "/admin/accounts/anna@example.com?pool=pool-a", nil)
 		req.Header.Set("Authorization", "Bearer "+roKey)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

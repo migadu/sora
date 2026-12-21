@@ -1228,10 +1228,10 @@ paths:
           in: query
           required: false
           description: >-
-            Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            Required on an Admin API without a database (ignored on one with a
+            database): the [[pool]] whose Admin API creates the account. It is never
+            the default pool unnamed. When the remote lookup already routes one of the
+            account's addresses, it must name that pool. See ADMIN_API.md section 2.2.
           schema:
             type: string
       requestBody:
@@ -1363,9 +1363,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -1430,9 +1431,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       requestBody:
@@ -1530,9 +1532,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -1616,9 +1619,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -1683,9 +1687,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -1736,9 +1741,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -1793,9 +1799,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       requestBody:
@@ -1911,9 +1918,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -2017,9 +2025,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       requestBody:
@@ -2114,9 +2123,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -2192,9 +2202,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       requestBody:
@@ -2303,9 +2314,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:
@@ -2364,9 +2376,10 @@ paths:
           required: false
           description: >-
             Only on an Admin API without a database: the [[pool]] whose Admin API
-            receives the request for an account the remote lookup does not know (a new
-            one). For an account it knows it must name the pool the lookup routes to.
-            Without it, the default pool. See ADMIN_API.md section 2.2.
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
           schema:
             type: string
       responses:

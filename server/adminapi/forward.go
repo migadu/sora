@@ -189,7 +189,9 @@ func (s *Server) forwardAccount(w http.ResponseWriter, r *http.Request, effect f
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	pool, pinned, answered, err := s.routeAccount(r.Context(), addresses, r.URL.Query().Get("pool"))
+	// POST /admin/accounts is the one account route without an {email}.
+	creating := r.PathValue("email") == ""
+	pool, pinned, answered, err := s.routeAccount(r.Context(), addresses, r.URL.Query().Get("pool"), creating)
 	if err != nil {
 		// Written with each status constant, as every other answer of the API is.
 		var routing *accountRoutingError
@@ -371,11 +373,16 @@ func forwardedAccountAddresses(r *http.Request, body []byte) ([]string, error) {
 // the address it answers for it ("" when it does not know it). An address the lookup
 // knows goes where a proxy routes its logins: the pool the answer names, the pool
 // holding the server it pins, or the default pool. requested (the pool query
-// parameter) must agree with that. An account the lookup does not know (a new one, or
-// one it refuses) goes to requested, else the default pool.
-func (s *Server) routeAccount(ctx context.Context, addresses []string, requested string) (*poolBackends, string, string, error) {
-	if requested != "" && s.poolNamed(requested) == nil {
+// parameter) must agree with that. An account the lookup does not know (one it
+// refuses, or one being created) goes to requested: never to the default pool, which
+// would put an account in an installation nobody chose. Creating an account always
+// names its pool, also when the lookup already knows one of its addresses.
+func (s *Server) routeAccount(ctx context.Context, addresses []string, requested string, creating bool) (*poolBackends, string, string, error) {
+	switch {
+	case requested != "" && s.poolNamed(requested) == nil:
 		return nil, "", "", &accountRoutingError{http.StatusBadRequest, fmt.Sprintf("unknown pool %q", requested)}
+	case requested == "" && creating:
+		return nil, "", "", &accountRoutingError{http.StatusBadRequest, "pool is required: name the pool to create the account in with ?pool=<name>"}
 	}
 
 	routed, pinned, answered := "", "", ""
@@ -397,22 +404,16 @@ func (s *Server) routeAccount(ctx context.Context, addresses []string, requested
 		routed = pool
 	}
 
-	name := routed
 	switch {
 	case routed != "" && requested != "" && requested != routed:
 		return nil, "", "", &accountRoutingError{http.StatusBadRequest,
 			fmt.Sprintf("pool %q differs from the pool the remote lookup routes the account to (%q)", requested, routed)}
-	case routed == "" && requested != "":
-		name = requested
-	case routed == "":
-		if p := s.defaultPool(); p != nil {
-			name = p.name
-		}
+	case routed != "":
+		return s.poolNamed(routed), pinned, answered, nil
+	case requested != "":
+		return s.poolNamed(requested), pinned, answered, nil
 	}
-	if name == "" {
-		return nil, "", "", &accountRoutingError{http.StatusBadRequest, "no pool for the account: name one with the pool parameter, or set default = true on a [[pool]]"}
-	}
-	return s.poolNamed(name), pinned, answered, nil
+	return nil, "", "", &accountRoutingError{http.StatusBadRequest, "the remote lookup does not route the account to a pool: name its pool with ?pool=<name>"}
 }
 
 // lookupAccountPool asks the remote lookup where address is routed: the pool, and the

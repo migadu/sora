@@ -40,9 +40,9 @@ const (
 // admin_api_key. From the outside it checks the whole path:
 //
 //   - an account provisioned through the node's Admin API is created by the Admin API on
-//     the backend of the pool it is routed to (each pool gives new accounts its own default
-//     quota), and a user then signs in through the node's IMAP proxy to the pool's IMAP
-//     backend;
+//     the backend of the pool the request names (each pool gives new accounts its own
+//     default quota), never in the default pool unnamed, and a user then signs in
+//     through the node's IMAP proxy to the pool's IMAP backend;
 //   - the node lists and kicks a session signed in through an alias the lookup resolves;
 //   - a deletion forwarded through the node ends the account's session on the node's proxy,
 //     and the backend refuses the account afterwards;
@@ -158,15 +158,18 @@ timeout = "5s"
 		admin.expect(http.MethodGet, "/admin/usage/accounts", nil, http.StatusServiceUnavailable, nil)
 	})
 
-	t.Run("provisioning goes to the account's pool", func(t *testing.T) {
-		// Unknown to the lookup: the default pool, or the pool the request names.
-		admin.expect(http.MethodPost, "/admin/accounts", map[string]string{"email": anna, "password": password}, http.StatusCreated, nil)
+	t.Run("provisioning goes to the pool the request names", func(t *testing.T) {
+		// A new account names its pool: never the default one unnamed.
+		admin.expect(http.MethodPost, "/admin/accounts", map[string]string{"email": anna, "password": password}, http.StatusBadRequest, nil)
+		admin.expect(http.MethodPost, "/admin/accounts?pool=pool-a", map[string]string{"email": anna, "password": password}, http.StatusCreated, nil)
 		admin.expect(http.MethodPost, "/admin/accounts?pool=pool-b", map[string]string{"email": bob, "password": password}, http.StatusCreated, nil)
 
 		var quota struct {
 			StorageQuota *int64 `json:"storage_quota"`
 		}
-		admin.expect(http.MethodGet, "/admin/accounts/"+anna+"/quota", nil, http.StatusOK, &quota)
+		// Unknown to the lookup still: the pool is named on every request.
+		admin.expect(http.MethodGet, "/admin/accounts/"+anna+"/quota", nil, http.StatusBadRequest, nil)
+		admin.expect(http.MethodGet, "/admin/accounts/"+anna+"/quota?pool=pool-a", nil, http.StatusOK, &quota)
 		if quota.StorageQuota == nil || *quota.StorageQuota != quotaA {
 			t.Errorf("%s was created with quota %v, want pool-a's %d", anna, quota.StorageQuota, quotaA)
 		}

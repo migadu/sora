@@ -210,21 +210,28 @@ under `/admin/accounts/{email}`, and `/admin/credentials/{email}`. The domain li
 ACLs, health, cache metrics, the upload queue and mail delivery span an installation or more and
 are not forwarded: they answer `503` as in 2.1.
 
-**Which pool.** The Admin API asks its remote lookup about the account's address, as a proxy
-does at login, and forwards where the proxies route the account's logins:
+**Which pool.** Creating an account names its pool: `POST /admin/accounts?pool=<name>`.
+Without `?pool=` the request gets
+`400 {"error":"pool is required: name the pool to create the account in with ?pool=<name>"}`,
+also when a pool has `default = true`: a new account is never put in an installation nobody
+chose. On a node with a database `?pool=` is ignored, so one client serves both.
+
+For every other account endpoint the Admin API asks its remote lookup about the account's
+address, as a proxy does at login, and forwards where the proxies route the account's logins:
 
 | Lookup answer | Pool |
 |---|---|
 | `200` with `pool` | That pool. |
 | `200` with `server` | The pool whose `backends` hold that host; that backend is asked first. In no pool, or in several: `503`. |
-| `200` with neither | The default pool. |
-| `404`, `3xx`, `401`, `403` (a new account, or one the lookup refuses) | The pool the request names with `?pool=<name>`, else the default pool. |
+| `200` with neither | The default pool, where the proxies route the account's logins. |
+| `404`, `3xx`, `401`, `403` (an account the lookup does not know or refuses) | The pool the request names with `?pool=<name>`. Without it: `400`; never the default pool. |
 | No answer (timeout, `5xx`, other `4xx`, open breaker) | None: `503 {"error":"Cannot route the account: remote lookup unavailable"}`. A change is never sent to a guessed installation. |
 
-`?pool=` on an account the lookup knows must name the pool the lookup routes it to, or the
-request gets `400`. `POST /admin/accounts` with `credentials` asks the lookup about every
-address; addresses the lookup routes to different pools get `400`. A pool that is not
-declared gets `400 {"error":"unknown pool \"...\""}`.
+A creation asks the lookup too: when it already routes one of the new account's addresses,
+`?pool=` must name that pool. `?pool=` on an account the lookup routes must name the pool
+the lookup routes it to, or the request gets `400`. `POST /admin/accounts` with `credentials`
+asks the lookup about every address; addresses the lookup routes to different pools get
+`400`. A pool that is not declared gets `400 {"error":"unknown pool \"...\""}`.
 
 **Which backend.** Every backend of the pool serves the account, as they share its database.
 The request goes to the server the lookup pins, else to the backend the account's address
