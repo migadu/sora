@@ -72,7 +72,8 @@ func TestRestoreMessages_DoesNotRecreateInvalidMailboxName(t *testing.T) {
 			var mailboxName, path string
 			require.NoError(t, db.GetReadPool().QueryRow(ctx, `
 				SELECT mb.name, mb.path FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
-				WHERE m.id = $1`, restoredCopyID(t, db, msgID)).Scan(&mailboxName, &path))
+				WHERE m.account_id = $1 AND m.expunged_at IS NULL AND m.mailbox_path = mb.name
+				  AND m.content_hash = (SELECT content_hash FROM messages WHERE id = $2)`, accountID, msgID).Scan(&mailboxName, &path))
 			assert.Equal(t, target, mailboxName)
 			assert.Len(t, path, 16*len(tc.want), "the restored mailbox is not linked below its parents")
 		})

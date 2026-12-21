@@ -674,10 +674,14 @@ sora-admin --config config.toml messages restore --email user@example.com --ids 
 - Without `--confirm`, the command lists up to ten of the matching messages and asks
   `Continue with restoration? (yes/no)`. Only `yes` or `y` continues.
 - A mailbox that no longer exists is created again.
-  A mailbox whose name no mailbox can have today (an empty, `.` or `..` level, as in `x//y` or
-  `x/`: names made before v1.1.0) is not created under that name. Each such level becomes
-  `Recovered`, so messages deleted from `x//y` are restored into `x/Recovered/y`. The restore
-  logs a warning with both names.
+  If the recorded name is invalid, restore chooses a recovery folder even when the old mailbox
+  still exists. Empty, `.` and `..` levels become `Recovered`, so `x//y` becomes `x/Recovered/y`.
+  Tabs and line breaks become spaces. If the result is the shared namespace root, restore uses
+  its `Recovered` child. The warning log gives both the original and chosen names.
+- Recovery folders are owner-only when created. Restore reuses one only for the same original
+  name and only while no one else has access. If the name is taken, restore tries numbered
+  alternatives such as `Recovered (2)`. If the destination changes while restore waits for it,
+  the current chunk fails safely. Run the command again to choose a new destination.
 - Restored messages get new UIDs and new mod-sequences, so IMAP clients see them as new
   messages. The expunge of the old UID stays on record until the cleaner removes it, so a client
   that has not yet heard of the expunge still hears of it.

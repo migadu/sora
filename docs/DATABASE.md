@@ -720,6 +720,12 @@ added `NOT VALID`: PostgreSQL checks every row written from then on and does not
   PostgreSQL confirm it. This reads the whole table once and does not block reads or writes. It
   is optional and is never run by a migration.
 
+Migration `000005_mailbox_recovery_source` adds a nullable `mailboxes.recovery_source` column.
+It records the original name for folders created to receive recovered messages, including
+the empty string. Existing mailboxes keep `NULL`. Restore treats those as ordinary folders
+even if their names match a proposed recovery name. Rolling back this migration removes the
+mapping, so a later recovery may create another numbered folder.
+
 ### Moving a database to the baseline
 
 This applies once, to a database created by a release that still had migrations 000001 to
