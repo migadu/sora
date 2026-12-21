@@ -122,3 +122,31 @@ func MailboxNameValid(name string) bool {
 	created, err := MailboxNameToCreate(name)
 	return err == nil && created == name
 }
+
+// RecoveredMailboxLevel stands in for a hierarchy level that no mailbox name can
+// have, in MailboxNameRepaired.
+const RecoveredMailboxLevel = "Recovered"
+
+// MailboxNameRepaired returns the valid name (MailboxNameValid) that stands for name:
+// name itself when it is valid, otherwise name with every empty, "." or ".." level
+// replaced by RecoveredMailboxLevel and every TAB, CR or LF by a space. "" becomes
+// "Recovered", "x/" "x/Recovered", "/lead" "Recovered/lead" and "x//y"
+// "x/Recovered/y": a mailbox below a repaired one keeps its place below it.
+//
+// Mailboxes had such names before CREATE, RENAME and fileinto :create checked the
+// names they make, and messages deleted with one still record it. name must be
+// storable (MailboxNameStorable), as every name read from the database is.
+func MailboxNameRepaired(name string) string {
+	if MailboxNameValid(name) {
+		return name
+	}
+	name = strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(name)
+	delim := string(consts.MailboxDelimiter)
+	levels := strings.Split(name, delim)
+	for i, level := range levels {
+		if level == "" || level == "." || level == ".." {
+			levels[i] = RecoveredMailboxLevel
+		}
+	}
+	return strings.Join(levels, delim)
+}

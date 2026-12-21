@@ -637,6 +637,18 @@ func restoreMailbox(ctx context.Context, tx pgx.Tx, accountID int64, name string
 		return 0, "", fmt.Errorf("failed to check mailbox %s: %w", name, err)
 	}
 
+	// Gone, and the name it had is one no mailbox can have ("", "x/", "x//y"): mailboxes
+	// had such names before CREATE, RENAME and fileinto :create checked them, and their
+	// deleted messages still record it. Recreated as it was, no client could open the
+	// mailbox and delivery would not file into it; the messages go to the valid name
+	// that stands for it instead (helpers.MailboxNameRepaired).
+	if !helpers.MailboxNameValid(name) {
+		repaired := helpers.MailboxNameRepaired(name)
+		logger.Warn("Database: restore does not recreate a mailbox with an invalid name; using a valid one",
+			"account_id", accountID, "name", name, "restored_as", repaired)
+		return restoreMailbox(ctx, tx, accountID, repaired, asParent)
+	}
+
 	// Gone: recreate its parent first, so this one can be linked under it.
 	var parentPath string
 	if i := strings.LastIndex(name, string(consts.MailboxDelimiter)); i > 0 {
