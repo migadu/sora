@@ -365,6 +365,10 @@ keeps them under these rules:
 2. If the mailbox already has messages and a **different** UIDVALIDITY, Sora logs `Mailbox not
    empty and UIDVALIDITY mismatch - cannot safely update`, leaves it alone, and gives that
    folder's messages new UIDs. Clients then see a new folder and resynchronise it.
+   A mailbox counts as empty only when it holds no message at all. Deleted messages stay in
+   the database, with their UIDs, until the cleaner removes them after the grace period
+   ([STORAGE.md](STORAGE.md#92-removal-after-the-grace-period)). A mailbox that was emptied over
+   IMAP shortly before the import is therefore not empty yet, and this rule applies to it.
 3. A message listed in the uidlist gets its Dovecot UID. A message not listed gets the next free
    UID, above `N - 1`.
 4. If the Dovecot UID is already used in the mailbox, the message is **not imported** and is
