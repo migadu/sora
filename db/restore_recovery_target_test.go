@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/migadu/go-imap"
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/consts"
 	"github.com/stretchr/testify/require"
@@ -58,7 +60,8 @@ func TestRestoreMessages_RecoveryTargets(t *testing.T) {
 					require.NoError(t, err)
 					_, err = tx.Exec(ctx, "UPDATE mailboxes SET name='' WHERE id=$1", source)
 					require.NoError(t, err)
-					_, err = tx.Exec(ctx, "ALTER TABLE mailboxes ADD CONSTRAINT mailboxes_name_valid "+def)
+					def = strings.TrimSuffix(def, "NOT VALID")
+					_, err = tx.Exec(ctx, "ALTER TABLE mailboxes ADD CONSTRAINT mailboxes_name_valid "+def+" NOT VALID")
 					return err
 				}))
 				ids = append(ids, insertTestMessage(t, d, owner, sent, "Sent", "ordinary", "<ordinary@example.com>"))
@@ -89,4 +92,95 @@ func TestRestoreMessages_RecoveryTargets(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each call restores one message in its own transaction, just as consecutive
+// chunks or separate runs of messages restore do.
+func TestRestoreMessages_RecoveryAcrossChunks(t *testing.T) {
+	d, owner, email, inbox, _ := setupRestoreTestDatabase(t)
+	_, _, peer, _, _ := setupRestoreTestDatabase(t)
+	shared := config.SharedMailboxesConfig{Enabled: true, NamespacePrefix: "Shared/"}
+	ctx := context.WithValue(context.Background(), consts.ConfigContextKey, &config.Config{SharedMailboxes: shared})
+	pool := d.GetWritePool()
+	var uid imap.UID
+	restore := func(recorded, subject string) string {
+		t.Helper()
+		id := insertTestMessage(t, d, owner, inbox, "INBOX", subject, "<"+subject+"@example.com>")
+		uid++
+		expungeMessage(t, d, inbox, uid)
+		_, err := pool.Exec(ctx, "UPDATE messages SET mailbox_id = NULL, mailbox_path = $1 WHERE id = $2", recorded, id)
+		require.NoError(t, err)
+		require.NoError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			n, err := d.RestoreMessages(ctx, tx, RestoreMessagesParams{Email: email, MessageIDs: []int64{id}})
+			require.NoError(t, err)
+			require.Equal(t, int64(1), n)
+			return nil
+		}))
+		var name string
+		require.NoError(t, pool.QueryRow(ctx, `
+			SELECT b.name FROM messages m JOIN mailboxes b ON m.mailbox_id = b.id
+			WHERE m.account_id = $1 AND m.subject = $2 AND m.expunged_at IS NULL
+		`, owner, subject).Scan(&name))
+		return name
+	}
+
+	first := restore("Shared//Team", "first")
+	require.Equal(t, "Shared/Recovered/Team", first)
+	require.Equal(t, first, restore("Shared//Team", "second"))
+	require.NoError(t, d.GrantMailboxAccessByIdentifier(ctx, owner, peer, first, "lr"))
+	next := restore("Shared//Team", "third")
+	require.NotEqual(t, first, next)
+	require.Equal(t, next, restore("Shared//Team", "fourth"))
+
+	// A later chunk for a deleted, ordinary mailbox must not merge with
+	// the folder created for a different name in an earlier chunk.
+	recovered := restore("", "legacy")
+	require.NotEqual(t, recovered, restore("Recovered", "ordinary"))
+}
+
+// A grant can be in flight while the first lookup still sees only the owner.
+// The restore must recheck after waiting for the grant's mailbox lock.
+func TestRestoreMessages_RecoveryWaitsForGrant(t *testing.T) {
+	d, owner, email, inbox, _ := setupRestoreTestDatabase(t)
+	_, peer, address, _, _ := setupRestoreTestDatabase(t)
+	shared := config.SharedMailboxesConfig{Enabled: true, NamespacePrefix: "Shared/"}
+	ctx := context.WithValue(context.Background(), consts.ConfigContextKey, &config.Config{SharedMailboxes: shared})
+	pool := d.GetWritePool()
+	const source = "Shared//Team"
+	var first restoreTarget
+	require.NoError(t, pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		var err error
+		first, err = recoveryMailbox(ctx, tx, owner, shared, source)
+		return err
+	}))
+	msg := insertTestMessage(t, d, owner, inbox, "INBOX", "private", "<wait@example.com>")
+	expungeMessage(t, d, inbox, 1)
+	_, err := pool.Exec(ctx, "UPDATE messages SET mailbox_id = NULL, mailbox_path = $1 WHERE id = $2", source, msg)
+	require.NoError(t, err)
+
+	grant, _, err := d.beginACLWrite(ctx, first.id)
+	require.NoError(t, err)
+	defer grant.Rollback(ctx)
+	_, err = grant.Exec(ctx, `
+		INSERT INTO mailbox_acls (mailbox_id, account_id, identifier, rights)
+		VALUES ($1, $2, $3, 'lr')
+	`, first.id, peer, address)
+	require.NoError(t, err)
+	restore := func(tx pgx.Tx) error {
+		_, err := d.RestoreMessages(ctx, tx, RestoreMessagesParams{Email: email, MessageIDs: []int64{msg}})
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- pgx.BeginFunc(ctx, pool, restore) }()
+	waitForBlockedOn(t, d, int(grant.Conn().PgConn().PID()))
+	require.NoError(t, grant.Commit(ctx))
+	require.ErrorContains(t, <-done, "changed during restore")
+	requireNotRestored(t, d, msg)
+
+	require.NoError(t, pgx.BeginFunc(ctx, pool, restore))
+	var target int64
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT mailbox_id FROM messages WHERE account_id = $1 AND subject = 'private' AND expunged_at IS NULL
+	`, owner).Scan(&target))
+	require.NotEqual(t, first.id, target)
 }

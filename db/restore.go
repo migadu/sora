@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/logger"
@@ -351,7 +352,7 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 	}
 
 	query, args := restoreCandidatesQuery(accountID, params,
-		"m.id, "+effectiveMailboxName+", m.message_id, m.delivery_hash, m.content_hash")
+		"m.id, "+effectiveMailboxName+", m.message_id, m.delivery_hash, m.content_hash, COALESCE(m.mailbox_id, 0)")
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("failed to query messages for restoration: %w", err)
@@ -359,21 +360,27 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 	defer rows.Close()
 
 	// Collect messages and their target mailboxes
+	// An expunge from a recovery folder itself can return there. An older
+	// mailbox that happened to have that name is a different source.
+	type restoreSource struct {
+		name string
+		id   int64
+	}
 	type msgToRestore struct {
 		id           int64
-		mailboxName  string // effective name: live mailbox's current name, else the stored string
+		source       restoreSource
 		messageID    string
 		deliveryHash *string // set by MTA delivery only; deduplicates headerless redeliveries per mailbox
 		contentHash  string  // for the per-object lock shared with the cleaner
 	}
 
 	var messagesToRestore []msgToRestore
-	mailboxNames := make(map[string]bool)
+	sources := make(map[restoreSource]bool)
 
 	for rows.Next() {
 		var msg msgToRestore
 		var mailboxName *string
-		err := rows.Scan(&msg.id, &mailboxName, &msg.messageID, &msg.deliveryHash, &msg.contentHash)
+		err := rows.Scan(&msg.id, &mailboxName, &msg.messageID, &msg.deliveryHash, &msg.contentHash, &msg.source.id)
 		if err != nil {
 			return 0, fmt.Errorf("failed to scan message for restoration: %w", err)
 		}
@@ -383,9 +390,9 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 			// row) rather than guess.
 			return 0, fmt.Errorf("message %d has no mailbox and no recorded mailbox path and cannot be restored", msg.id)
 		}
-		msg.mailboxName = *mailboxName
+		msg.source.name = *mailboxName
 		messagesToRestore = append(messagesToRestore, msg)
-		mailboxNames[msg.mailboxName] = true
+		sources[msg.source] = true
 	}
 
 	if err := rows.Err(); err != nil {
@@ -400,26 +407,53 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 	// names first, so a run's work is deterministic (map iteration is random);
 	// restoreMailbox recreates missing ancestors itself, so correctness does not depend
 	// on this order.
-	names := make([]string, 0, len(mailboxNames))
-	for name := range mailboxNames {
-		names = append(names, name)
+	ordered := make([]restoreSource, 0, len(sources))
+	for source := range sources {
+		ordered = append(ordered, source)
 	}
 	delim := string(consts.MailboxDelimiter)
-	sort.Slice(names, func(i, j int) bool {
-		di, dj := strings.Count(names[i], delim), strings.Count(names[j], delim)
+	sort.Slice(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		di, dj := strings.Count(a.name, delim), strings.Count(b.name, delim)
 		if di != dj {
 			return di < dj
 		}
-		return names[i] < names[j]
+		if a.name != b.name {
+			return a.name < b.name
+		}
+		return a.id < b.id
 	})
 
-	mailboxIDMap := make(map[string]int64)
-	for _, mailboxName := range names {
-		mailboxID, _, err := restoreMailbox(ctx, tx, accountID, mailboxName, false)
+	var shared config.SharedMailboxesConfig
+	if cfg, ok := ctx.Value(consts.ConfigContextKey).(*config.Config); ok && cfg != nil {
+		shared = cfg.SharedMailboxes
+	}
+	// Reserve ordinary names first. If both "" and "Recovered" were deleted,
+	// the latter gets its original name and the former a separate destination.
+	targets := make(map[restoreSource]restoreTarget)
+	var recoveries []restoreSource
+	for _, source := range ordered {
+		if !helpers.MailboxNameValid(source.name) || shared.IsNamespaceRoot(source.name) {
+			recoveries = append(recoveries, source)
+			continue
+		}
+		target, err := restoreMailbox(ctx, tx, accountID, source.name, false, nil)
 		if err != nil {
 			return 0, err
 		}
-		mailboxIDMap[mailboxName] = mailboxID
+		if target.recovery && target.id != source.id {
+			// A previous chunk claimed this name for another mailbox.
+			recoveries = append(recoveries, source)
+			continue
+		}
+		targets[source] = target
+	}
+	for _, source := range recoveries {
+		target, err := recoveryMailbox(ctx, tx, accountID, shared, source.name)
+		if err != nil {
+			return 0, err
+		}
+		targets[source] = target
 	}
 
 	// Lock all target mailbox rows up-front in ascending id order before taking per-object
@@ -427,14 +461,32 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 	// (mailboxes -> advisory / messages -> mailbox_stats) instead of locking mailboxes
 	// ad-hoc via the per-message highest_uid UPDATE, and serializes reading each target
 	// mailbox's keyword registry against concurrent STORE, APPEND, COPY, and MOVE writes.
-	targetMailboxIDs := make([]int64, 0, len(mailboxIDMap))
-	for _, id := range mailboxIDMap {
-		targetMailboxIDs = append(targetMailboxIDs, id)
+	targetMailboxIDs := make([]int64, 0, len(targets))
+	for _, target := range targets {
+		targetMailboxIDs = append(targetMailboxIDs, target.id)
 	}
 	slices.Sort(targetMailboxIDs)
 	targetMailboxIDs = slices.Compact(targetMailboxIDs)
-	if _, err := tx.Exec(ctx, "SELECT id FROM mailboxes WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE", targetMailboxIDs); err != nil {
+	lock := "SELECT id FROM mailboxes WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE"
+	if len(recoveries) > 0 {
+		// ACL writers take FOR KEY SHARE (beginACLWrite). Wait for any
+		// pending grant before checking the recovery destinations again.
+		lock = "SELECT id FROM mailboxes WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+	}
+	if _, err := tx.Exec(ctx, lock, targetMailboxIDs); err != nil {
 		return 0, fmt.Errorf("failed to lock target mailboxes for restoration: %w", err)
+	}
+	for _, source := range recoveries {
+		target := targets[source]
+		ok, err := target.safeForRecovery(ctx, tx, source.name)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("recovery mailbox %q changed during restore, retry the restore", target.name)
+		}
+		logger.Warn("Database: restoring messages to a recovery mailbox",
+			"account_id", accountID, "name", source.name, "restored_as", target.name)
 	}
 
 	canonicalByMailbox := make(map[int64]map[string]string, len(targetMailboxIDs))
@@ -450,7 +502,8 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 	var restoredCount int64
 	var skippedCount int64
 	for _, msg := range messagesToRestore {
-		targetMailboxID := mailboxIDMap[msg.mailboxName]
+		target := targets[msg.source]
+		targetMailboxID := target.id
 
 		// Re-check the row under this transaction, and look for a live copy of the same
 		// Message-ID or non-empty delivery_hash in the TARGET mailbox (headerless MTA
@@ -490,14 +543,14 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 		}
 
 		if !restorable {
-			logger.Info("Database: skipping message restoration: message already restored or removed", "id", msg.id, "mailbox", msg.mailboxName)
+			logger.Info("Database: skipping message restoration: message already restored or removed", "id", msg.id, "mailbox", msg.source.name)
 			skippedCount++
 			continue
 		}
 
 		if alreadyExists {
 			// A non-expunged copy already exists in the target mailbox, skip restoration
-			logger.Info("Database: skipping message restoration: message already exists in target mailbox", "id", msg.id, "mailbox", msg.mailboxName)
+			logger.Info("Database: skipping message restoration: message already exists in target mailbox", "id", msg.id, "mailbox", msg.source.name)
 			skippedCount++
 			continue
 		}
@@ -558,7 +611,7 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 			SELECT r.id, $2::bigint, COALESCE(ms.flags & ~8, 0), $5::jsonb, now(), nextval('messages_modseq')
 			FROM restored r
 			LEFT JOIN message_state ms ON ms.message_id = $1
-		`, msg.id, targetMailboxID, msg.mailboxName, nextUID, customFlagsJSON)
+		`, msg.id, targetMailboxID, target.name, nextUID, customFlagsJSON)
 		if err != nil {
 			return 0, fmt.Errorf("failed to restore message %d: %w", msg.id, err)
 		}
@@ -603,7 +656,61 @@ func canonicalizeRestoredCustomFlags(canonical map[string]string, raw []byte, me
 	return string(encoded), nil
 }
 
-// restoreMailbox returns the id and path of the live mailbox called name, recreating it
+type restoreTarget struct {
+	id         int64
+	name, path string
+	recovery   bool
+}
+
+// A repaired name is only a suggestion. Its current owner may have created
+// that folder for unrelated mail, or shared it since the previous chunk.
+// Check the row that actually won the INSERT, including on a concurrent create.
+func (target restoreTarget) safeForRecovery(ctx context.Context, tx pgx.Tx, source string) (bool, error) {
+	var safe bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM mailboxes m
+			WHERE m.id = $1 AND m.name = $2 AND m.deleted_at IS NULL AND m.recovery_source = $3
+			  AND NOT EXISTS (
+				SELECT 1 FROM mailbox_acls a
+				WHERE a.mailbox_id = m.id AND a.account_id IS DISTINCT FROM m.account_id
+			  )
+		)
+	`, target.id, target.name, source).Scan(&safe)
+	if err != nil {
+		return false, fmt.Errorf("failed to check recovery mailbox %q: %w", target.name, err)
+	}
+	return safe, nil
+}
+
+// recoveryMailbox keeps different original names separate even when their
+// repaired spellings match. Later chunks can reuse the same owner-only folder.
+// Namespace roots may be parents but never hold restored messages.
+func recoveryMailbox(ctx context.Context, tx pgx.Tx, accountID int64, shared config.SharedMailboxesConfig, source string) (restoreTarget, error) {
+	base := helpers.MailboxNameRepaired(source)
+	if shared.IsNamespaceRoot(base) {
+		base += string(consts.MailboxDelimiter) + helpers.RecoveredMailboxLevel
+	}
+	for n := 1; ; n++ {
+		name := base
+		if n > 1 {
+			name = fmt.Sprintf("%s (%d)", base, n)
+			if shared.IsNamespaceRoot(name) {
+				continue
+			}
+		}
+		target, err := restoreMailbox(ctx, tx, accountID, name, false, &source)
+		if err != nil {
+			return restoreTarget{}, err
+		}
+		ok, err := target.safeForRecovery(ctx, tx, source)
+		if err != nil || ok {
+			return target, err
+		}
+	}
+}
+
+// restoreMailbox returns the live mailbox called name, recreating it
 // if it was deleted — linked under its parent, which is itself recreated first if it is
 // gone too. A recreated "Parent/Child" used to land at the root: the name
 // still showed the hierarchy in LIST, but the tree is path-based, so the parent lost
@@ -622,44 +729,33 @@ func canonicalizeRestoredCustomFlags(canonical map[string]string, raw []byte, me
 // asParent takes FOR KEY SHARE on an existing mailbox that is about to receive a
 // recreated child — the same lock createMailbox takes — so the parent cannot be
 // soft-deleted underneath the child (see SoftDeleteMailbox).
-func restoreMailbox(ctx context.Context, tx pgx.Tx, accountID int64, name string, asParent bool) (int64, string, error) {
-	lookup := `SELECT id, path FROM mailboxes WHERE account_id = $1 AND LOWER(name) = LOWER($2) AND deleted_at IS NULL`
+func restoreMailbox(ctx context.Context, tx pgx.Tx, accountID int64, name string, asParent bool, recoverySource *string) (restoreTarget, error) {
+	lookup := `SELECT id, path, recovery_source IS NOT NULL FROM mailboxes WHERE account_id = $1 AND LOWER(name) = LOWER($2) AND deleted_at IS NULL`
 	if asParent {
 		lookup += ` FOR KEY SHARE`
 	}
-	var mailboxID int64
-	var path string
-	err := tx.QueryRow(ctx, lookup, accountID, name).Scan(&mailboxID, &path)
+	target := restoreTarget{name: name}
+	err := tx.QueryRow(ctx, lookup, accountID, name).Scan(&target.id, &target.path, &target.recovery)
 	if err == nil {
-		return mailboxID, path, nil
+		return target, nil
 	}
 	if err != pgx.ErrNoRows {
-		return 0, "", fmt.Errorf("failed to check mailbox %s: %w", name, err)
-	}
-
-	// Gone, and the name it had is one no mailbox can have ("", "x/", "x//y"): mailboxes
-	// had such names before CREATE, RENAME and fileinto :create checked them, and their
-	// deleted messages still record it. Recreated as it was, no client could open the
-	// mailbox and delivery would not file into it; the messages go to the valid name
-	// that stands for it instead (helpers.MailboxNameRepaired).
-	if !helpers.MailboxNameValid(name) {
-		repaired := helpers.MailboxNameRepaired(name)
-		logger.Warn("Database: restore does not recreate a mailbox with an invalid name; using a valid one",
-			"account_id", accountID, "name", name, "restored_as", repaired)
-		return restoreMailbox(ctx, tx, accountID, repaired, asParent)
+		return restoreTarget{}, fmt.Errorf("failed to check mailbox %s: %w", name, err)
 	}
 
 	// Gone: recreate its parent first, so this one can be linked under it.
 	var parentPath string
 	if i := strings.LastIndex(name, string(consts.MailboxDelimiter)); i > 0 {
-		if _, parentPath, err = restoreMailbox(ctx, tx, accountID, name[:i], true); err != nil {
-			return 0, "", err
+		parent, err := restoreMailbox(ctx, tx, accountID, name[:i], true, nil)
+		if err != nil {
+			return restoreTarget{}, err
 		}
+		parentPath = parent.path
 	}
 
 	ownerDomain, err := newMailboxOwnerDomain(ctx, tx, accountID, name)
 	if err != nil {
-		return 0, "", err
+		return restoreTarget{}, err
 	}
 	isShared := ownerDomain != nil
 
@@ -670,13 +766,13 @@ func restoreMailbox(ctx context.Context, tx pgx.Tx, accountID int64, name string
 	// ON CONFLICT tolerates a concurrent recreate of the same name; its row is then
 	// re-read below.
 	err = tx.QueryRow(ctx, `
-		INSERT INTO mailboxes (account_id, name, uid_validity, created_at, updated_at, path, special_use, is_shared, owner_domain)
+		INSERT INTO mailboxes (account_id, name, uid_validity, created_at, updated_at, path, special_use, is_shared, owner_domain, recovery_source)
 		SELECT $1, $2, extract(epoch from now())::bigint, now(), now(), '',
 			CASE WHEN canon.su IS NOT NULL
 			          AND NOT EXISTS (SELECT 1 FROM mailboxes m2
 			                          WHERE m2.account_id = $1 AND m2.special_use = canon.su AND m2.deleted_at IS NULL)
 			     THEN canon.su END,
-			$3::boolean, $4::text
+			$3::boolean, $4::text, $5::text
 		FROM (SELECT CASE LOWER($2)
 			WHEN 'sent'    THEN '\Sent'
 			WHEN 'drafts'  THEN '\Drafts'
@@ -686,32 +782,33 @@ func restoreMailbox(ctx context.Context, tx pgx.Tx, accountID int64, name string
 		END AS su) canon
 		ON CONFLICT (account_id, LOWER(name)) WHERE deleted_at IS NULL DO NOTHING
 		RETURNING id
-	`, accountID, name, isShared, ownerDomain).Scan(&mailboxID)
+	`, accountID, name, isShared, ownerDomain, recoverySource).Scan(&target.id)
 	if err == pgx.ErrNoRows {
 		// Concurrent recreate won the race; use its row as it is.
-		err = tx.QueryRow(ctx, lookup, accountID, name).Scan(&mailboxID, &path)
+		err = tx.QueryRow(ctx, lookup, accountID, name).Scan(&target.id, &target.path, &target.recovery)
 		if err != nil {
-			return 0, "", fmt.Errorf("failed to create mailbox %s: %w", name, err)
+			return restoreTarget{}, fmt.Errorf("failed to create mailbox %s: %w", name, err)
 		}
-		return mailboxID, path, nil
+		return target, nil
 	}
 	if err != nil {
-		return 0, "", fmt.Errorf("failed to create mailbox %s: %w", name, err)
+		return restoreTarget{}, fmt.Errorf("failed to create mailbox %s: %w", name, err)
 	}
 
 	// The path needs the id, so it is set once the row exists.
-	path = helpers.GetMailboxPath(parentPath, mailboxID)
-	if _, err := tx.Exec(ctx, `UPDATE mailboxes SET path = $1 WHERE id = $2`, path, mailboxID); err != nil {
-		return 0, "", fmt.Errorf("failed to update path for mailbox %s: %w", name, err)
+	target.recovery = recoverySource != nil
+	target.path = helpers.GetMailboxPath(parentPath, target.id)
+	if _, err := tx.Exec(ctx, `UPDATE mailboxes SET path = $1 WHERE id = $2`, target.path, target.id); err != nil {
+		return restoreTarget{}, fmt.Errorf("failed to update path for mailbox %s: %w", name, err)
 	}
 
 	if isShared {
 		// No sharedParentID, whatever the parent is: the owner's entry only.
-		if err := grantNewSharedMailboxACL(ctx, tx, accountID, name, mailboxID, nil, *ownerDomain); err != nil {
-			return 0, "", err
+		if err := grantNewSharedMailboxACL(ctx, tx, accountID, name, target.id, nil, *ownerDomain); err != nil {
+			return restoreTarget{}, err
 		}
 		logger.Warn("Database: restore recreated a deleted shared mailbox with owner-only rights; grant other users access again",
-			"account_id", accountID, "mailbox", name, "mailbox_id", mailboxID)
+			"account_id", accountID, "mailbox", name, "mailbox_id", target.id)
 	}
-	return mailboxID, path, nil
+	return target, nil
 }
