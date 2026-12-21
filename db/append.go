@@ -711,13 +711,64 @@ func setPreservedUIDValidity(ctx context.Context, tx pgx.Tx, mailboxID int64, va
 	return nil
 }
 
-func assignMessageUID(ctx context.Context, tx pgx.Tx, options *InsertMessageOptions) (int64, error) {
+// takenMailboxUIDs returns those of uids that a message row of the mailbox already
+// has, expunged rows included: a UID is unique in a mailbox across every row
+// (idx_messages_mailbox_id_uid). The caller holds the mailbox row lock
+// (reserveMailboxUIDs), so no other writer takes a UID in between.
+func takenMailboxUIDs(ctx context.Context, tx pgx.Tx, mailboxID int64, uids []int64) (map[int64]bool, error) {
+	rows, err := tx.Query(ctx, `SELECT uid FROM messages WHERE mailbox_id = $1 AND uid = ANY($2)`, mailboxID, uids)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", consts.ErrDBQueryFailed, err)
+	}
+	found, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", consts.ErrDBQueryFailed, err)
+	}
+	taken := make(map[int64]bool, len(found))
+	for _, uid := range found {
+		taken[uid] = true
+	}
+	return taken, nil
+}
+
+// notePreservedUIDsTaken logs, once per mailbox, that preserved UIDs were not kept
+// because the mailbox already has them.
+func (d *Database) notePreservedUIDsTaken(mailboxID int64, firstUID int64, count int) {
+	if _, logged := d.preservedUIDTakenLoggedMap.LoadOrStore(mailboxID, true); !logged {
+		logger.Warn("Database: preserved UID already in use in the mailbox, storing the message under a new UID (logged once per mailbox)",
+			"mailbox_id", mailboxID, "uid", firstUID, "messages", count)
+	}
+}
+
+// assignMessageUID returns the UID the message is stored under: its preserved UID, or
+// the next free one.
+//
+// A preserved UID that a row of the mailbox already has is not kept. The row is a
+// message delivered or imported before, or a deleted one the cleaner has not purged
+// yet, as after "import, delete everything, import again". A UID names one message for
+// as long as the UIDVALIDITY lasts (RFC 3501 section 2.3.1.1), so the message gets the next free UID
+// instead, as a new message does, and options.PreservedUID is cleared to say so. It
+// used to be refused with ErrUIDConflict and was not imported at all.
+func (d *Database) assignMessageUID(ctx context.Context, tx pgx.Tx, options *InsertMessageOptions) (int64, error) {
 	if options.PreservedUID == nil {
 		return reserveMailboxUIDs(ctx, tx, options.MailboxID, 1, 0)
 	}
 	uid := int64(*options.PreservedUID)
-	_, err := reserveMailboxUIDs(ctx, tx, options.MailboxID, 0, uid)
-	return uid, err
+	// Raising highest_uid to cover the UID also locks the mailbox row for the check.
+	if _, err := reserveMailboxUIDs(ctx, tx, options.MailboxID, 0, uid); err != nil {
+		return 0, err
+	}
+	taken, err := takenMailboxUIDs(ctx, tx, options.MailboxID, []int64{uid})
+	if err != nil {
+		return 0, err
+	}
+	if !taken[uid] {
+		return uid, nil
+	}
+	d.notePreservedUIDsTaken(options.MailboxID, uid, 1)
+	options.PreservedUID = nil
+	options.PreservedUIDValidity = nil
+	return reserveMailboxUIDs(ctx, tx, options.MailboxID, 1, 0)
 }
 
 func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *InsertMessageOptions, upload PendingUpload) (messageID int64, uid int64, err error) {
@@ -805,7 +856,7 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 		}
 	}
 
-	uidToUse, err := assignMessageUID(ctx, tx, options)
+	uidToUse, err := d.assignMessageUID(ctx, tx, options)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1142,8 +1193,11 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 	}
 	sentDate, sentDateUnknown := storedSentDate(options)
 
-	// Check UIDVALIDITY before deciding whether to use preserved UID
-	if options.PreservedUID != nil && options.PreservedUIDValidity != nil {
+	// Keep the mailbox locked across the duplicate check. With a UID
+	// from the uidlist the validity check already takes that lock.
+	var uidToUse int64
+	hasUIDPair := options.PreservedUID != nil && options.PreservedUIDValidity != nil
+	if hasUIDPair {
 		currentUIDValidity, hasMessages, err := lockMailboxForPreservedUID(ctx, tx, options.MailboxID)
 		if err != nil {
 			return 0, 0, err
@@ -1174,11 +1228,12 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 					"mailbox_id", options.MailboxID, "from", currentUIDValidity, "to", *options.PreservedUIDValidity)
 			}
 		}
-	}
-
-	uidToUse, err := assignMessageUID(ctx, tx, options)
-	if err != nil {
-		return 0, 0, err
+	} else {
+		// Without a UID pair the reservation itself takes the lock.
+		uidToUse, err = d.assignMessageUID(ctx, tx, options)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 
 	// Deduplication: Check if an EXACT duplicate exists (use sanitized message ID to match what's stored)
@@ -1202,7 +1257,15 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 		logger.Error("Database: failed to check for duplicate message", "err", err)
 		return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBQueryFailed, err)
 	}
-	// err == pgx.ErrNoRows means no exact duplicate found, continue with insert
+
+	// A batch transaction commits even when it skips a duplicate. Only
+	// allocate a replacement UID for a message we actually need to insert.
+	if hasUIDPair {
+		uidToUse, err = d.assignMessageUID(ctx, tx, options)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
 
 	// Sanitize recipients defensively before JSON marshaling.
 	// json.Marshal encodes NULL bytes as \u0000, which PostgreSQL JSONB rejects (SQLSTATE 22P05).
@@ -1657,6 +1720,50 @@ func (d *Database) InsertMessagesBatch(
 				return nil, nil, nil, err
 			}
 			logger.Info("Database: set UIDVALIDITY for first preserved message in batch", "mailbox_id", mailboxID)
+		}
+	}
+
+	// A preserved UID that a row of the mailbox already has is not kept: that message
+	// gets a fresh UID with the others below (see assignMessageUID). highest_uid is
+	// raised to cover the preserved UIDs first, which locks the mailbox row for the
+	// check and puts the fresh UIDs above every preserved one of this batch.
+	var preservedUIDs []int64
+	var maxPreserved int64
+	for _, p := range uniqueProcessed {
+		if p.Opt.PreservedUID != nil {
+			preservedUIDs = append(preservedUIDs, int64(*p.Opt.PreservedUID))
+			maxPreserved = max(maxPreserved, int64(*p.Opt.PreservedUID))
+		}
+	}
+	if len(preservedUIDs) > 0 {
+		if _, err := reserveMailboxUIDs(ctx, tx, mailboxID, 0, maxPreserved); err != nil {
+			return nil, nil, nil, err
+		}
+		taken, err := takenMailboxUIDs(ctx, tx, mailboxID, preservedUIDs)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		// Two messages of the batch with one preserved UID: the first keeps it.
+		var first int64
+		var count int
+		for _, p := range uniqueProcessed {
+			if p.Opt.PreservedUID == nil {
+				continue
+			}
+			uid := int64(*p.Opt.PreservedUID)
+			if !taken[uid] {
+				taken[uid] = true
+				continue
+			}
+			if count == 0 {
+				first = uid
+			}
+			count++
+			p.Opt.PreservedUID = nil
+			p.Opt.PreservedUIDValidity = nil
+		}
+		if count > 0 {
+			d.notePreservedUIDsTaken(mailboxID, first, count)
 		}
 	}
 

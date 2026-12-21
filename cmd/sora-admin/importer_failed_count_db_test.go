@@ -7,19 +7,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/migadu/sora/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // With --batch-transaction a batch is stored or rolled back as a whole. A preserved UID
-// the mailbox already uses aborts the PostgreSQL transaction, so the whole batch is rolled
-// back: the conflicting message is reported once, with its own reason, and every other
-// message of the batch once, as rolled back (#546).
+// the mailbox already uses used to abort the PostgreSQL transaction and with it the
+// whole batch (#546). The message now gets the next free UID, so the batch is stored:
+// each message is counted once, as imported. What an aborted batch counts is covered
+// by TestBatchTxAbortCounts.
 func TestImportBatchTransactionCountsEachMessageOnce(t *testing.T) {
 	if os.Getenv("SKIP_DB_TESTS") == "true" {
 		t.Skip("Skipping database tests")
@@ -36,7 +37,7 @@ func TestImportBatchTransactionCountsEachMessageOnce(t *testing.T) {
 	for _, dir := range []string{"cur", "new", "tmp"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(maildirPath, dir), 0755))
 	}
-	// The uidlist gives both files UID 10, so the second insert collides with the first.
+	// The uidlist gives both files UID 10: the second cannot keep it.
 	require.NoError(t, os.WriteFile(filepath.Join(maildirPath, "dovecot-uidlist"),
 		[]byte("3 V5555555555 N11\n10 :a.eml\n10 :b.eml\n"), 0644))
 	for _, name := range []string{"a", "b"} {
@@ -52,42 +53,21 @@ func TestImportBatchTransactionCountsEachMessageOnce(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { importer.Close() })
 
-	err = importer.Run()
-	require.Error(t, err)
-	assert.Equal(t, "import completed with 2 failed messages", err.Error())
-	assert.Equal(t, int64(2), importer.failedMessages,
-		"the summary's Failed count differs from the messages that failed")
-	assert.Zero(t, importer.importedMessages)
+	require.NoError(t, importer.Run())
+	assert.Equal(t, int64(2), importer.importedMessages)
+	assert.Zero(t, importer.failedMessages)
 	assert.Zero(t, importer.skippedMessages)
-
-	reasons := make(map[string][]string)
-	for _, f := range importer.failedPaths {
-		reasons[filepath.Base(f.path)] = append(reasons[filepath.Base(f.path)], f.reason)
-	}
-	require.Len(t, reasons, 2, "both messages are listed as failed")
-	var conflicts, rolledBack int
-	for name, rs := range reasons {
-		if !assert.Len(t, rs, 1, "%s is listed more than once: %q", name, rs) {
-			continue
-		}
-		switch {
-		case strings.Contains(rs[0], "preserved UID already in use"):
-			conflicts++
-		case strings.HasPrefix(rs[0], "batch transaction aborted"):
-			rolledBack++
-		default:
-			t.Errorf("%s failed for an unexpected reason: %s", name, rs[0])
-		}
-	}
-	assert.Equal(t, 1, conflicts, "the conflicting message is reported with its own reason")
-	assert.Equal(t, 1, rolledBack, "the other message is reported as rolled back")
+	assert.Empty(t, importer.failedPaths)
+	assert.Equal(t, int64(1), importer.newUIDMessages, "one message could not keep its UID")
 
 	address, err := server.NewAddress(email)
 	require.NoError(t, err)
 	accountID, err := rdb.GetAccountIDByAddressWithRetry(ctx, address.FullAddress())
 	require.NoError(t, err)
-	var rows int
-	require.NoError(t, rdb.GetOperationalDatabase().ReadPool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM messages WHERE account_id = $1`, accountID).Scan(&rows))
-	assert.Zero(t, rows, "the batch was rolled back")
+	rows, err := rdb.GetOperationalDatabase().ReadPool.Query(ctx,
+		`SELECT uid FROM messages WHERE account_id = $1 ORDER BY uid`, accountID)
+	require.NoError(t, err)
+	uids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	require.NoError(t, err)
+	assert.Equal(t, []int64{10, 11}, uids, "one message keeps UID 10, the other gets the next free UID")
 }

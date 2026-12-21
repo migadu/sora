@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -121,11 +122,17 @@ type guardLossInsertDB struct {
 	terminateAfterBatchNum  int32
 	terminateAfterSingleNum int32
 	cancelOperator          context.CancelFunc
-	batchCalls              atomic.Int32
-	singleCalls             atomic.Int32
+	// failBatch fails every batch insert without storing anything, which sends the
+	// importer to its message-by-message fallback.
+	failBatch   bool
+	batchCalls  atomic.Int32
+	singleCalls atomic.Int32
 }
 
 func (d *guardLossInsertDB) InsertMessagesFromImporterBatchWithRetry(ctx context.Context, opts []*db.InsertMessageOptions) ([]int64, []int64, []string, error) {
+	if d.failBatch {
+		return nil, nil, nil, errors.New("batch insert failed (test)")
+	}
 	ids, uids, hashes, err := d.ResilientDatabase.InsertMessagesFromImporterBatchWithRetry(ctx, opts)
 	if err == nil && d.terminateAfterBatchNum > 0 && d.batchCalls.Add(1) == d.terminateAfterBatchNum {
 		if d.cancelOperator != nil {
@@ -364,17 +371,11 @@ func TestImporterGuardLossDuringInsert(t *testing.T) {
 		f := newRekeyFixture(t)
 		accountID, domain, localpart := f.account("guard-insert-fallback")
 
-		// Pre-insert a message occupying UID 3 in INBOX with UIDVALIDITY 100 so the
-		// batch insert hits a UID unique violation on message 3 and falls back to
-		// per-message InsertMessageFromImporterWithRetry.
+		// The batch insert fails as a whole (failBatch below), so the chunk is
+		// inserted message by message with InsertMessageFromImporterWithRetry.
 		mb, err := f.rdb.GetMailboxByNameWithRetry(f.ctx, accountID, "INBOX")
 		require.NoError(t, err)
-		f.exec(`UPDATE mailboxes SET uid_validity = 100, highest_uid = 3 WHERE id = $1`, mb.ID)
-		existingBody := f.body("existing-uid3")
-		existingHash := helpers.HashContent(existingBody)
-		f.put(helpers.NewS3Key(domain, localpart, existingHash), existingBody)
-		existingID := f.insert(accountID, "INBOX", domain, localpart, existingHash, existingBody, "existing-uid3@example.com")
-		f.exec(`UPDATE messages SET uid = 3 WHERE id = $1`, existingID)
+		f.exec(`UPDATE mailboxes SET uid_validity = 100 WHERE id = $1`, mb.ID)
 
 		maildir := newCleanupDBMaildir(t, 0)
 		var paths []string
@@ -406,6 +407,7 @@ func TestImporterGuardLossDuringInsert(t *testing.T) {
 			accountID:               accountID,
 			lockHash:                hash1,
 			terminateAfterSingleNum: 1,
+			failBatch:               true,
 		}
 
 		out, runErr := runCapturingStdout(t, importer.Run)

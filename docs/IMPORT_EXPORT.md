@@ -371,14 +371,20 @@ keeps them under these rules:
    IMAP shortly before the import is therefore not empty yet, and this rule applies to it.
 3. A message listed in the uidlist gets its Dovecot UID. A message not listed gets the next free
    UID, above `N - 1`.
-4. If the Dovecot UID is already used in the mailbox, the message is **not imported** and is
-   reported as failed with `preserved UID already in use in the target mailbox`.
+4. If the Dovecot UID is already used in the mailbox, the message is imported under the next
+   free UID, above `N - 1`, as a message not listed is. Sora logs `preserved UID already in use
+   in the mailbox, storing the message under a new UID` once per mailbox, and the summary
+   counts these messages as `Imported with a new UID`. A client that had the message cached
+   under its Dovecot UID downloads it again; nothing else changes for it.
 
 Rule 4 is what you hit when Sora delivers new mail into a folder (taking UIDs from `N`) and a
 later import pass brings Dovecot messages that Dovecot numbered from `N` too. Import before Sora
 receives mail for the account, or finish with a final pass before delivery switches; see the
-migration guide in the wiki. `--dovecot` always keeps UIDs; to import such messages with new UIDs,
-run without `--dovecot` and without `--preserve-uids`.
+migration guide in the wiki. It also applies after "import, delete the messages over IMAP, import
+again": the deleted messages hold their UIDs until the cleaner removes them.
+
+A message that is already in the mailbox (same Message-ID and content) is skipped as before, so
+running the same import twice does not duplicate messages or renumber them.
 
 Very large UIDVALIDITY values in the uidlist are truncated to 32 bits.
 

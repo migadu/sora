@@ -124,6 +124,7 @@ type Database struct {
 	WriteFailover                *FailoverManager // Failover manager for write operations
 	ReadFailover                 *FailoverManager // Failover manager for read operations
 	uidValidityMismatchLoggedMap sync.Map         // Tracks mailbox IDs that have already logged UIDVALIDITY mismatch (mailboxID -> bool)
+	preservedUIDTakenLoggedMap   sync.Map         // Tracks mailbox IDs that have already logged a preserved UID that was taken (mailboxID -> bool)
 	AccountDomainCache           sync.Map         // Cache for account_id -> domain string
 	// Striped locks preventing connection starvation, indexed by mailbox ID (see LockMailbox).
 	mailboxMutexes [mailboxLockStripes]sync.Mutex
