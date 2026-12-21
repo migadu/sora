@@ -707,6 +707,19 @@ restores and imports. A message stored by an early release may have none; it rea
 flags. An IMAP `STORE` or a User API flag change on such a message creates its row first. Reads
 and background work do not create missing rows.
 
+**Mailbox names.** Before v1.1.0 a mailbox could get a name with an empty, `.` or `..`
+hierarchy level (`""`, `x/`, `/lead`, `x//y`), which no mail client can open. Migration
+`000004_mailbox_name_valid` adds a check constraint against such names on live mailboxes. It is
+added `NOT VALID`: PostgreSQL checks every row written from then on and does not read the table.
+
+- Rename such mailboxes **before** the upgrade. The comment at the top of the migration file has
+  the query that lists them. One left with its name can still be read, renamed and deleted
+  afterwards, but every other write to its row fails with SQLSTATE `23514`, so deliveries and
+  APPENDs into it fail until it is renamed.
+- Once none is left, `ALTER TABLE mailboxes VALIDATE CONSTRAINT mailboxes_name_valid;` has
+  PostgreSQL confirm it. This reads the whole table once and does not block reads or writes. It
+  is optional and is never run by a migration.
+
 ### Moving a database to the baseline
 
 This applies once, to a database created by a release that still had migrations 000001 to
