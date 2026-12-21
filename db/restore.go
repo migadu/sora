@@ -511,13 +511,7 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 		}
 
 		// Get next UID for the mailbox
-		var nextUID int64
-		err = tx.QueryRow(ctx, `
-			UPDATE mailboxes
-			SET highest_uid = highest_uid + 1
-			WHERE id = $1
-			RETURNING highest_uid
-		`, targetMailboxID).Scan(&nextUID)
+		nextUID, err := reserveMailboxUIDs(ctx, tx, targetMailboxID, 1, 0)
 		if err != nil {
 			return 0, fmt.Errorf("failed to get next UID for mailbox: %w", err)
 		}

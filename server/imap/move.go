@@ -9,6 +9,7 @@ import (
 
 	"github.com/migadu/go-imap"
 	"github.com/migadu/go-imap/imapserver"
+	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/pkg/resilient"
@@ -223,6 +224,9 @@ func (s *IMAPSession) Move(ctx context.Context, w *imapserver.MoveWriter, numSet
 		var destErr *resilient.DestObjectError
 		if errors.As(err, &destErr) {
 			return s.crossAccountObjectError(destObjects[destErr.ContentHash].sourcePending, destErr.Err)
+		}
+		if errors.Is(err, consts.ErrMailboxNotFound) {
+			return deletedDestination()
 		}
 		if errors.Is(err, db.ErrCrossAccountBodyLimit) {
 			return s.crossAccountBodyLimitError("MOVE")
