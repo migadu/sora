@@ -60,7 +60,7 @@ func TestBackendValidatesJWT(t *testing.T) {
 		TLS:         false,
 	}
 
-	proxy, err := userapiproxy.New(ctx, rdb, proxyOptions)
+	proxy, err := userapiproxy.New(ctx, proxyOptions)
 	if err != nil {
 		t.Fatalf("Failed to create proxy: %v", err)
 	}

@@ -249,7 +249,7 @@ func setupUserAPIProxyWithPROXYIncoming(t *testing.T, rdb *resilient.ResilientDa
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	proxy, err := userapiproxy.New(ctx, rdb, opts)
+	proxy, err := userapiproxy.New(ctx, opts)
 	if err != nil {
 		cancel()
 		t.Fatalf("Failed to create User API proxy with PROXY protocol: %v", err)

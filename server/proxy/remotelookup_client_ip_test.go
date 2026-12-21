@@ -260,7 +260,7 @@ func TestRemoteLookupGetsTheProxiedClientIP(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		addr := freeAddr(t)
-		s, err := userapiproxy.New(ctx, &resilient.ResilientDatabase{}, userapiproxy.ServerOptions{
+		s, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{
 			Name: "ip", Addr: addr, RemoteAddrs: []string{"127.0.0.1:1"}, RemoteLookup: lookup.config(),
 			JWTSecret: strings.Repeat("x", 32), ProxyProtocol: true, TrustedNetworks: trusted, TrustedProxies: trusted,
 		})

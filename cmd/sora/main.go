@@ -2666,7 +2666,7 @@ func startDynamicUserAPIProxyServer(ctx context.Context, deps *serverDependencie
 		authRateLimit = *serverConfig.AuthRateLimit
 	}
 
-	server, err := userapiproxy.New(ctx, deps.resilientDB, userapiproxy.ServerOptions{
+	server, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{
 		Name:                     serverConfig.Name,
 		Addr:                     serverConfig.Addr,
 		RemoteAddrs:              serverConfig.RemoteAddrs,

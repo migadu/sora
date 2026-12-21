@@ -14,7 +14,6 @@ import (
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/pkg/lookupcache"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/testutils"
@@ -184,7 +183,7 @@ func TestUserAPIProxy_LoginWithAnInvalidAddressLooksLikeAWrongPassword(t *testin
 	reference, addr, hits := countingBackend(t)
 
 	for _, isDefault := range []bool{false, true} {
-		s, err := New(t.Context(), &resilient.ResilientDatabase{}, ServerOptions{
+		s, err := New(t.Context(), ServerOptions{
 			Name:      "invalid-address-proxy",
 			Addr:      "127.0.0.1:0",
 			JWTSecret: corsTestSecret,

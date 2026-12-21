@@ -91,7 +91,7 @@ func TestUserAPIProxyPools(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	proxyAddr := common.GetRandomAddress(t)
-	p, err := userapiproxy.New(ctx, rdb, userapiproxy.ServerOptions{
+	p, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{
 		Name: "test-proxy-pools",
 		Addr: proxyAddr,
 		Pools: []proxy.PoolSpec{

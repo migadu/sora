@@ -58,7 +58,7 @@ func TestUserAPIProxyPoolsLoginRateLimitIgnoresWhatTheLookupKnows(t *testing.T) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	proxyAddr := common.GetRandomAddress(t)
-	p, err := userapiproxy.New(ctx, rdb, userapiproxy.ServerOptions{
+	p, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{
 		Name:           "test-proxy-pools-rate-limit",
 		Addr:           proxyAddr,
 		Pools:          []proxy.PoolSpec{{Name: "pool-a", Backends: []string{backend.addr()}}},

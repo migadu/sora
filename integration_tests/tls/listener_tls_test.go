@@ -157,7 +157,7 @@ var tlsListenerTypes = []struct {
 		go func() { errc <- srv.Start() }()
 	}},
 	{"user_api_proxy", func(t *testing.T, name, addr string, l listenerTLS, errc chan error) {
-		srv, err := userapiproxy.New(testContext(t), &resilient.ResilientDatabase{}, userapiproxy.ServerOptions{
+		srv, err := userapiproxy.New(testContext(t), userapiproxy.ServerOptions{
 			Name: name, Addr: addr, RemoteAddrs: []string{unusedPeer}, JWTSecret: testSecret,
 			TLS: true, TLSCertFile: l.certFile, TLSKeyFile: l.keyFile, TLSVerify: l.verify, TLSConfig: l.global,
 		})

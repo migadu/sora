@@ -9,7 +9,6 @@ import (
 
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/pkg/metrics"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -19,7 +18,7 @@ import (
 // were always labelled hostname="" (#299).
 func TestUserAPIProxy_ConnectionMetricsCarryTheNodeHostname(t *testing.T) {
 	name := t.Name()
-	s, err := New(context.Background(), &resilient.ResilientDatabase{}, ServerOptions{
+	s, err := New(context.Background(), ServerOptions{
 		Name:        name,
 		Addr:        "127.0.0.1:0",
 		RemoteAddrs: []string{"127.0.0.1:1"},

@@ -26,7 +26,6 @@ import (
 	"github.com/migadu/sora/logger"
 	"github.com/migadu/sora/pkg/lookupcache"
 	"github.com/migadu/sora/pkg/metrics"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
 )
@@ -60,10 +59,9 @@ type Server struct {
 	hostname               string // labels the metrics, like every other server's hostname
 	addr                   string
 	connManager            *proxy.ConnectionManager
-	remoteUseProxyProtocol bool // the server's own PROXY-header setting; a named pool's setting overrides it per route
-	remoteTLS              bool // the server's own backend TLS setting; a named pool's setting overrides it per route
-	remoteTLSVerify        bool // the server's own backend certificate check; likewise
-	rdb                    *resilient.ResilientDatabase
+	remoteUseProxyProtocol bool                     // the server's own PROXY-header setting; a named pool's setting overrides it per route
+	remoteTLS              bool                     // the server's own backend TLS setting; a named pool's setting overrides it per route
+	remoteTLSVerify        bool                     // the server's own backend certificate check; likewise
 	routingLookup          proxy.UserRoutingLookup  // RemoteLookup client for user routing (optional)
 	affinityManager        *server.AffinityManager  // Affinity manager for sticky routing (optional)
 	lookupCache            *lookupcache.LookupCache // Route lookup cache (optional)
@@ -158,7 +156,7 @@ func checkJWTSecret(secret string) error {
 }
 
 // New creates a new User API proxy server
-func New(appCtx context.Context, rdb *resilient.ResilientDatabase, opts ServerOptions) (*Server, error) {
+func New(appCtx context.Context, opts ServerOptions) (*Server, error) {
 	ctx, cancel := context.WithCancel(appCtx)
 
 	if len(opts.RemoteAddrs) == 0 && len(opts.Pools) == 0 {
@@ -396,7 +394,6 @@ func New(appCtx context.Context, rdb *resilient.ResilientDatabase, opts ServerOp
 		remoteUseProxyProtocol: opts.RemoteUseProxyProtocol,
 		remoteTLS:              opts.RemoteTLS,
 		remoteTLSVerify:        opts.RemoteTLSVerify,
-		rdb:                    rdb,
 		routingLookup:          routingLookup,
 		affinityManager:        opts.AffinityManager,
 		lookupCache:            lookupCache,

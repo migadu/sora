@@ -86,7 +86,7 @@ func setupTestEnvironment(t *testing.T) *TestContext {
 		TLS:         false,
 	}
 
-	proxy, err := userapiproxy.New(ctx, rdb, proxyOptions)
+	proxy, err := userapiproxy.New(ctx, proxyOptions)
 	if err != nil {
 		t.Fatalf("Failed to create proxy server: %v", err)
 	}
@@ -281,7 +281,7 @@ func TestProxyUserRouting(t *testing.T) {
 		JWTSecret:   testJWTSecret,
 	}
 
-	proxy, err := userapiproxy.New(ctx, rdb, proxyOptions)
+	proxy, err := userapiproxy.New(ctx, proxyOptions)
 	if err != nil {
 		t.Fatalf("Failed to create proxy: %v", err)
 	}
@@ -399,7 +399,7 @@ func TestProxyConnectionLimits(t *testing.T) {
 		MaxConnections: 2, // Very low limit for testing
 	}
 
-	proxy, err := userapiproxy.New(ctx, rdb, proxyOptions)
+	proxy, err := userapiproxy.New(ctx, proxyOptions)
 	if err != nil {
 		t.Fatalf("Failed to create proxy: %v", err)
 	}

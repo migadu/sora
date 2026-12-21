@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/migadu/sora/pkg/lookupcache"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 )
 
@@ -207,7 +206,7 @@ func newPoolsHTTPProxy(t *testing.T, opts ServerOptions, lookup proxy.UserRoutin
 	opts.Name = "test-proxy"
 	opts.Addr = "127.0.0.1:0"
 	opts.JWTSecret = "test-secret-key-at-least-32-bytes!!"
-	s, err := New(context.Background(), &resilient.ResilientDatabase{}, opts)
+	s, err := New(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

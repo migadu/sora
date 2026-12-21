@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/server/userapi"
 )
@@ -29,7 +28,7 @@ func preflight(handler http.Handler, path, origin string) *httptest.ResponseReco
 // loaded (nothing in maintenance) and returned for the test to change.
 func newPoolsProxy(t *testing.T, pools []proxy.PoolSpec, lookup proxy.UserRoutingLookup) (*Server, *proxy.Maintenance) {
 	t.Helper()
-	s, err := New(context.Background(), &resilient.ResilientDatabase{}, ServerOptions{
+	s, err := New(context.Background(), ServerOptions{
 		Name: "test-proxy", Addr: "127.0.0.1:0", JWTSecret: "test-secret-key-at-least-32-bytes!!",
 		Pools: pools,
 	})

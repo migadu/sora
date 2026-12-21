@@ -13,7 +13,6 @@ import (
 
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/db"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/testutils"
@@ -80,7 +79,7 @@ func rateLimitedProxyWith(t *testing.T, limit config.AuthRateLimiterConfig, veri
 	}))
 	t.Cleanup(backend.Close)
 
-	s, err := New(t.Context(), &resilient.ResilientDatabase{}, ServerOptions{
+	s, err := New(t.Context(), ServerOptions{
 		Name:           "rate-limited-proxy",
 		Addr:           "127.0.0.1:0",
 		JWTSecret:      corsTestSecret,

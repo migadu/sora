@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/migadu/sora/config"
-	"github.com/migadu/sora/pkg/resilient"
 )
 
 // An enabled remote lookup that cannot be built fails the start: the proxy never runs
@@ -20,7 +19,7 @@ func TestNew_InvalidRemoteLookupFails(t *testing.T) {
 		"unsupported_scheme": {Enabled: true, URL: "ftp://localhost/lookup?email=$email"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s, err := New(context.Background(), &resilient.ResilientDatabase{}, ServerOptions{
+			s, err := New(context.Background(), ServerOptions{
 				Name: "test", Addr: "127.0.0.1:0", JWTSecret: "test-secret-key-at-least-32-bytes!!",
 				RemoteAddrs:  []string{"127.0.0.1:8081"},
 				RemoteLookup: lookup,

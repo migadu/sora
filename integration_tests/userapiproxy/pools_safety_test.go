@@ -56,7 +56,7 @@ func TestPools_RemoteTokenMustNotReadLocalAccount(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			addr := common.GetRandomAddress(t)
-			p, err := userapiproxy.New(ctx, rdb, userapiproxy.ServerOptions{Name: "review", Addr: addr, JWTSecret: testJWTSecret,
+			p, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{Name: "review", Addr: addr, JWTSecret: testJWTSecret,
 				Pools:        []proxy.PoolSpec{{Name: "local", Default: true, Backends: []string{backend.addr()}}, {Name: "remote", Backends: []string{"127.0.0.2:8081"}}},
 				LookupCache:  &config.LookupCacheConfig{Enabled: true, PositiveTTL: "1m", NegativeTTL: "1m"},
 				RemoteLookup: &config.RemoteLookupConfig{Enabled: true, URL: lookup.URL + "?email=$email", Timeout: "2s", RestrictToPool: mode == "refused_pin"}})
@@ -118,7 +118,7 @@ func TestPools_AuthExtraFieldsReachTheUsersPool(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			addr := common.GetRandomAddress(t)
-			p, err := userapiproxy.New(ctx, rdb, userapiproxy.ServerOptions{
+			p, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{
 				Name: "schema", Addr: addr, JWTSecret: testJWTSecret,
 				Pools:        []proxy.PoolSpec{{Name: "a", Default: useDefault, Backends: []string{a.addr()}}, {Name: "b", Backends: []string{b.addr()}}},
 				RemoteLookup: &config.RemoteLookupConfig{Enabled: true, URL: lookup.URL + "?email=$email", Timeout: "2s"},

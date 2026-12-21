@@ -73,7 +73,7 @@ func TestRemoteLookupServerWithoutPortGetsTheProxysPort(t *testing.T) {
 			}
 			cm = s.GetConnectionManager()
 		case "userapi":
-			s, err := userapiproxy.New(ctx, rdb, userapiproxy.ServerOptions{Name: "t", Addr: "127.0.0.1:0", RemoteAddrs: pool, RemotePort: serverPort, RemoteLookup: rl, JWTSecret: strings.Repeat("x", 32)})
+			s, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{Name: "t", Addr: "127.0.0.1:0", RemoteAddrs: pool, RemotePort: serverPort, RemoteLookup: rl, JWTSecret: strings.Repeat("x", 32)})
 			if err != nil {
 				t.Fatalf("userapiproxy.New: %v", err)
 			}

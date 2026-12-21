@@ -13,7 +13,6 @@ import (
 
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/pkg/lookupcache"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/testutils"
 	"golang.org/x/crypto/bcrypt"
@@ -75,7 +74,7 @@ func TestUserAPIProxy_FlatListRefusesWhatTheLookupRefuses(t *testing.T) {
 		{"token request, lookup service down", down(), http.MethodGet, "/user/mailboxes", "", 0, "", 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s, err := New(t.Context(), &resilient.ResilientDatabase{}, ServerOptions{
+			s, err := New(t.Context(), ServerOptions{
 				Name:           "flat-list-proxy",
 				Addr:           "127.0.0.1:0",
 				RemoteAddrs:    []string{strings.TrimPrefix(backend.URL, "http://")},

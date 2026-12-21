@@ -9,7 +9,6 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/migadu/sora/config"
-	"github.com/migadu/sora/pkg/resilient"
 )
 
 // SIGHUP runs ReloadConfig on its own goroutine while requests are served: every
@@ -18,7 +17,7 @@ func TestReloadConfig_DuringTokenValidation(t *testing.T) {
 	secretA, secretB := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s, err := New(ctx, &resilient.ResilientDatabase{}, ServerOptions{
+	s, err := New(ctx, ServerOptions{
 		Name:        "reload",
 		RemoteAddrs: []string{"127.0.0.1:1"},
 		JWTSecret:   secretA,

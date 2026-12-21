@@ -11,7 +11,6 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/migadu/sora/config"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/server/userapi"
 )
@@ -40,7 +39,7 @@ func corsTestToken(t *testing.T, ttl time.Duration) string {
 // backend, with its maintenance list not loaded yet.
 func newCORSTestProxy(t *testing.T, backend string, origins []string) (*Server, *proxy.Maintenance) {
 	t.Helper()
-	s, err := New(t.Context(), &resilient.ResilientDatabase{}, ServerOptions{
+	s, err := New(t.Context(), ServerOptions{
 		Name:           "cors-proxy",
 		Addr:           "127.0.0.1:0",
 		RemoteAddrs:    []string{backend},

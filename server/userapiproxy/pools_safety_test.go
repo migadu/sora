@@ -98,7 +98,7 @@ func TestPools_AuthUsesEndpointJSONSchema(t *testing.T) {
 }
 
 func TestPools_InvalidLookupFailsTheStart(t *testing.T) {
-	s, err := New(context.Background(), nil, ServerOptions{
+	s, err := New(context.Background(), ServerOptions{
 		Name: "test", JWTSecret: "test-secret-key-at-least-32-bytes!!",
 		Pools:        []proxy.PoolSpec{{Name: "default", Default: true, Backends: []string{"127.0.0.1:8081"}}},
 		RemoteLookup: &config.RemoteLookupConfig{Enabled: true, URL: "http://lookup.example.com"},
