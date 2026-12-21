@@ -236,11 +236,10 @@ func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UI
 	}
 
 	// Atomically increment highest_uid for the number of messages being copied.
-	var newHighestUID int64
 	numToCopy := int64(len(messageIDs))
-	err = tx.QueryRow(ctx, `UPDATE mailboxes SET highest_uid = highest_uid + $1 WHERE id = $2 RETURNING highest_uid`, numToCopy, destMailboxID).Scan(&newHighestUID)
+	newHighestUID, err := reserveMailboxUIDs(ctx, tx, destMailboxID, numToCopy, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
+		return nil, nil, err
 	}
 	window := modSeqWindowFor(ctx, destMailboxID)
 	if err := window.begin(ctx, tx); err != nil {
@@ -656,6 +655,49 @@ func storedSentDate(options *InsertMessageOptions) (sentDate time.Time, unknown 
 	return options.SentDate, nil
 }
 
+// reserveMailboxUIDs raises highest_uid to cover any preserved UIDs, then
+// allocates count fresh UIDs above it. The returned UID is the new high mark.
+//
+// The UPDATE locks the destination until commit. If it waits behind a soft
+// delete, PostgreSQL rechecks deleted_at on the updated row. A mailbox created
+// under the same name has a different ID and cannot receive this write.
+func reserveMailboxUIDs(ctx context.Context, tx pgx.Tx, mailboxID, count, maxPreservedUID int64) (int64, error) {
+	var highest int64
+	err := tx.QueryRow(ctx, `
+		UPDATE mailboxes
+		SET highest_uid = GREATEST(highest_uid, $3) + $2
+		WHERE id = $1 AND deleted_at IS NULL
+		RETURNING highest_uid`, mailboxID, count, maxPreservedUID).Scan(&highest)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, consts.ErrMailboxNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%w: reserving mailbox UIDs: %w", consts.ErrDBUpdateFailed, err)
+	}
+	return highest, nil
+}
+
+// An import can set UIDVALIDITY before reserving its first UID.
+func setPreservedUIDValidity(ctx context.Context, tx pgx.Tx, mailboxID int64, validity uint32) error {
+	tag, err := tx.Exec(ctx, `UPDATE mailboxes SET uid_validity = $2 WHERE id = $1 AND deleted_at IS NULL`, mailboxID, validity)
+	if err != nil {
+		return fmt.Errorf("%w: setting UIDVALIDITY: %w", consts.ErrDBUpdateFailed, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return consts.ErrMailboxNotFound
+	}
+	return nil
+}
+
+func assignMessageUID(ctx context.Context, tx pgx.Tx, options *InsertMessageOptions) (int64, error) {
+	if options.PreservedUID == nil {
+		return reserveMailboxUIDs(ctx, tx, options.MailboxID, 1, 0)
+	}
+	uid := int64(*options.PreservedUID)
+	_, err := reserveMailboxUIDs(ctx, tx, options.MailboxID, 0, uid)
+	return uid, err
+}
+
 func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *InsertMessageOptions, upload PendingUpload) (messageID int64, uid int64, err error) {
 	start := time.Now()
 	defer func() {
@@ -707,9 +749,6 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 	}
 	sentDate, sentDateUnknown := storedSentDate(options)
 
-	var highestUID int64
-	var uidToUse int64
-
 	// Check UIDVALIDITY before deciding whether to use preserved UID
 	if options.PreservedUID != nil && options.PreservedUIDValidity != nil {
 		// Check if any messages already exist in this mailbox
@@ -752,14 +791,8 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 		} else {
 			// First preserved message - set UIDVALIDITY (overriding auto-generated value)
 			if currentUIDValidity != *options.PreservedUIDValidity {
-				_, err = tx.Exec(ctx, `
-					UPDATE mailboxes
-					SET uid_validity = $2
-					WHERE id = $1`,
-					options.MailboxID, *options.PreservedUIDValidity)
-				if err != nil {
-					logger.Error("Database: failed to update UIDVALIDITY", "err", err)
-					return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
+				if err := setPreservedUIDValidity(ctx, tx, options.MailboxID, *options.PreservedUIDValidity); err != nil {
+					return 0, 0, err
 				}
 				logger.Info("Database: set UIDVALIDITY for first preserved message",
 					"mailbox_id", options.MailboxID, "from", currentUIDValidity, "to", *options.PreservedUIDValidity)
@@ -767,29 +800,9 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 		}
 	}
 
-	// Now assign UID (either preserved or auto-increment based on above logic)
-	if options.PreservedUID != nil {
-		uidToUse = int64(*options.PreservedUID)
-
-		// Update highest_uid if preserved UID is higher (handles out-of-order)
-		err = tx.QueryRow(ctx, `
-			UPDATE mailboxes
-			SET highest_uid = GREATEST(highest_uid, $2)
-			WHERE id = $1
-			RETURNING highest_uid`,
-			options.MailboxID, uidToUse).Scan(&highestUID)
-		if err != nil {
-			logger.Error("Database: failed to update highest UID with preserved UID", "err", err)
-			return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
-		}
-	} else {
-		// Atomically increment and get the new highest UID for the mailbox
-		err = tx.QueryRow(ctx, `UPDATE mailboxes SET highest_uid = highest_uid + 1 WHERE id = $1 RETURNING highest_uid`, options.MailboxID).Scan(&highestUID)
-		if err != nil {
-			logger.Error("Database: failed to update highest UID", "err", err)
-			return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
-		}
-		uidToUse = highestUID
+	uidToUse, err := assignMessageUID(ctx, tx, options)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	// The highest_uid UPDATE holds the mailbox row lock from here on.
@@ -1124,9 +1137,6 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 	}
 	sentDate, sentDateUnknown := storedSentDate(options)
 
-	var highestUID int64
-	var uidToUse int64
-
 	// Check UIDVALIDITY before deciding whether to use preserved UID
 	if options.PreservedUID != nil && options.PreservedUIDValidity != nil {
 		// Check if any messages already exist in this mailbox
@@ -1169,14 +1179,8 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 		} else {
 			// First preserved message - set UIDVALIDITY (overriding auto-generated value)
 			if currentUIDValidity != *options.PreservedUIDValidity {
-				_, err = tx.Exec(ctx, `
-					UPDATE mailboxes
-					SET uid_validity = $2
-					WHERE id = $1`,
-					options.MailboxID, *options.PreservedUIDValidity)
-				if err != nil {
-					logger.Error("Database: failed to update UIDVALIDITY", "err", err)
-					return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
+				if err := setPreservedUIDValidity(ctx, tx, options.MailboxID, *options.PreservedUIDValidity); err != nil {
+					return 0, 0, err
 				}
 				logger.Info("Database: set UIDVALIDITY for first preserved message",
 					"mailbox_id", options.MailboxID, "from", currentUIDValidity, "to", *options.PreservedUIDValidity)
@@ -1184,30 +1188,9 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 		}
 	}
 
-	// Now assign UID (either preserved or auto-increment based on above logic)
-	if options.PreservedUID != nil {
-		uidToUse = int64(*options.PreservedUID)
-
-		// Update highest_uid if preserved UID is higher (handles out-of-order)
-		err = tx.QueryRow(ctx, `
-			UPDATE mailboxes
-			SET highest_uid = GREATEST(highest_uid, $2)
-			WHERE id = $1
-			RETURNING highest_uid`,
-			options.MailboxID, uidToUse).Scan(&highestUID)
-		if err != nil {
-			logger.Error("Database: failed to update highest UID with preserved UID", "err", err)
-			return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
-		}
-	} else {
-		// Atomically increment and get the new highest UID for the mailbox
-		// The UPDATE statement implicitly locks the row, making a prior SELECT FOR UPDATE redundant
-		err = tx.QueryRow(ctx, `UPDATE mailboxes SET highest_uid = highest_uid + 1 WHERE id = $1 RETURNING highest_uid`, options.MailboxID).Scan(&highestUID)
-		if err != nil {
-			logger.Error("Database: failed to update highest UID", "err", err)
-			return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
-		}
-		uidToUse = highestUID
+	uidToUse, err := assignMessageUID(ctx, tx, options)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	// Deduplication: Check if an EXACT duplicate exists (use sanitized message ID to match what's stored)
@@ -1615,7 +1598,13 @@ func (d *Database) InsertMessagesBatch(
 	}
 
 	if len(uniqueProcessed) == 0 {
-		return nil, nil, nil, nil
+		// No UID allocation will check this destination. Only acknowledge
+		// duplicates if the mailbox holding them survived any pending DELETE.
+		tag, err := tx.Exec(ctx, `SELECT 1 FROM mailboxes WHERE id = $1 AND deleted_at IS NULL FOR KEY SHARE`, mailboxID)
+		if err == nil && tag.RowsAffected() == 0 {
+			return nil, nil, nil, consts.ErrMailboxNotFound
+		}
+		return nil, nil, nil, err
 	}
 
 	// 4. Content Deduplication (Find already uploaded S3 hashes)
@@ -1661,14 +1650,15 @@ func (d *Database) InsertMessagesBatch(
 				p.Opt.PreservedUID = nil
 			}
 		} else if !hasMessages && currentUIDValidity != preservedValidity {
-			_, _ = tx.Exec(ctx, `UPDATE mailboxes SET uid_validity = $2 WHERE id = $1`, mailboxID, preservedValidity)
+			if err := setPreservedUIDValidity(ctx, tx, mailboxID, preservedValidity); err != nil {
+				return nil, nil, nil, err
+			}
 			logger.Info("Database: set UIDVALIDITY for first preserved message in batch", "mailbox_id", mailboxID)
 		}
 	}
 
 	// Allocate UIDs
 	var autoIncrementCount int
-	var highestUID int64
 	var maxPreservedUID int64
 
 	for _, p := range uniqueProcessed {
@@ -1683,12 +1673,11 @@ func (d *Database) InsertMessagesBatch(
 		}
 	}
 
-	if maxPreservedUID > 0 {
-		_ = tx.QueryRow(ctx, `UPDATE mailboxes SET highest_uid = GREATEST(highest_uid, $2) WHERE id = $1 RETURNING highest_uid`, mailboxID, maxPreservedUID).Scan(&highestUID)
+	highestUID, err := reserveMailboxUIDs(ctx, tx, mailboxID, int64(autoIncrementCount), maxPreservedUID)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-
 	if autoIncrementCount > 0 {
-		_ = tx.QueryRow(ctx, `UPDATE mailboxes SET highest_uid = highest_uid + $2 WHERE id = $1 RETURNING highest_uid`, mailboxID, autoIncrementCount).Scan(&highestUID)
 		// Distribute newly allocated UIDs (from lowest to highest)
 		currentAutoUID := highestUID - int64(autoIncrementCount) + 1
 		for _, p := range uniqueProcessed {

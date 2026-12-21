@@ -203,12 +203,10 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 	}
 
 	// Atomically increment highest_uid for the number of messages being moved.
-	var newHighestUID int64
 	numToMove := int64(len(messageIDs))
-	err = tx.QueryRow(ctx, `UPDATE mailboxes SET highest_uid = highest_uid + $1 WHERE id = $2 RETURNING highest_uid`, numToMove, destMailboxID).Scan(&newHighestUID)
+	newHighestUID, err := reserveMailboxUIDs(ctx, tx, destMailboxID, numToMove, 0)
 	if err != nil {
-		logger.Error("Database: failed to update highest UID", "err", err)
-		return nil, fmt.Errorf("%w: %w", consts.ErrDBUpdateFailed, err)
+		return nil, err
 	}
 
 	// Calculate the new UIDs for the moved messages, and split them by whether the

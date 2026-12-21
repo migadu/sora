@@ -16,6 +16,16 @@ import (
 	"github.com/migadu/sora/pkg/resilient"
 )
 
+// APPEND, COPY and MOVE can lose their destination after lookup, while
+// waiting for its row lock. Answer as for a missing destination at lookup.
+func deletedDestination() *imap.Error {
+	return &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeTryCreate,
+		Text: "Destination mailbox was deleted",
+	}
+}
+
 func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName string) (*imap.CopyData, error) {
 	ctx = s.pinnedContext(ctx)
 
@@ -222,6 +232,8 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 			// authoritative, so fall through to the normal success path.
 			s.WarnLog("COPY commit acknowledgement was lost but read-back confirms the copy committed; answering OK",
 				"messages", len(newMessageIDs))
+		case errors.Is(err, consts.ErrMailboxNotFound):
+			return nil, deletedDestination()
 		case errors.Is(err, db.ErrCrossAccountBodyLimit):
 			return nil, s.crossAccountBodyLimitError("COPY")
 		case errors.Is(err, db.ErrCopySourceChanged):

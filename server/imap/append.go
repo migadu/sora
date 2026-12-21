@@ -466,6 +466,12 @@ func (s *IMAPSession) Append(ctx context.Context, mboxName string, r imap.Litera
 		// not create, which still gets its NOTIFY MessageNew FETCH.
 		ownMessagesDone()
 
+		if errors.Is(err, consts.ErrMailboxNotFound) {
+			refusal := deletedDestination()
+			recordMetrics(refusal)
+			return nil, refusal
+		}
+
 		// Handle duplicate messages (either pre-detected or from unique constraint violation)
 		if errors.Is(err, consts.ErrMessageExists) || errors.Is(err, consts.ErrDBUniqueViolation) {
 			// For duplicates, NEVER delete the file. This prevents a race condition where:
