@@ -30,8 +30,8 @@ func TestAdminAPI_DeliverMail_SieveFileintoNeverFilesIntoInvalidNameMailbox(t *t
 		row    string // the mailbox row the account has from before the name check
 		script string
 	}{
-		{name: "fileinto :create of the empty name", row: "", script: `require ["fileinto", "mailbox"]; fileinto :create "";`},
-		{name: "fileinto of the empty name", row: "", script: `require ["fileinto"]; fileinto "";`},
+		{name: "fileinto :create of the empty name", row: "", script: `require ["fileinto", "mailbox", "variables"]; set "box" ""; fileinto :create "${box}";`},
+		{name: "fileinto of the empty name", row: "", script: `require ["fileinto", "variables"]; set "box" ""; fileinto "${box}";`},
 		{name: "fileinto of a name with a trailing delimiter", row: "x/", script: `require ["fileinto"]; fileinto "x/";`},
 		{name: "mailboxexists is false", row: "", script: `require ["fileinto", "mailbox"]; if mailboxexists "" { fileinto "Trash"; }`},
 	} {

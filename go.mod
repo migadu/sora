@@ -22,7 +22,7 @@ require (
 	github.com/migadu/go-imap v1.4.2
 	github.com/migadu/go-managesieve v1.1.0
 	github.com/migadu/go-pop3 v0.1.8
-	github.com/migadu/go-sieve v1.5.5
+	github.com/migadu/go-sieve v1.5.6
 	github.com/migadu/go-smtp v1.0.3
 	github.com/pierrec/lz4/v4 v4.1.33
 	github.com/prometheus/client_golang v1.25.0
