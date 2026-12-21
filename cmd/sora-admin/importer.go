@@ -2373,6 +2373,7 @@ func (i *Importer) scanMaildir() error {
 
 // syncMailboxState ensures mailboxes exist and have correct UIDVALIDITY
 func (i *Importer) syncMailboxState() error {
+	var firstErr error
 	user := i.user
 
 	for path, uidList := range i.dovecotUIDLists {
@@ -2412,71 +2413,71 @@ func (i *Importer) syncMailboxState() error {
 			continue
 		}
 
-		// Update UIDVALIDITY if needed
-		// We only update if the mailbox is empty OR if we're forcing it.
-		// Since we can't easily check if it's empty here without extra queries,
-		// and we want to enforce Dovecot state, we'll try to update it.
-		//
-		// Ideally, we should only update if empty. db.InsertMessageFromImporter handles this check safely.
-		// But to prevent the "first message missing UID" issue, we'll do a check here.
-
-		var currentUIDValidity uint32
-		var hasMessages bool
-
-		// Use the operational database for direct queries
-		db := i.rdb.GetOperationalDatabase()
-
-		// Check current state
-		err = db.WritePool.QueryRow(i.ctx, `
-			SELECT m.uid_validity, EXISTS(SELECT 1 FROM messages msg WHERE msg.mailbox_id = m.id AND msg.expunged_at IS NULL)
-			FROM mailboxes m
-			WHERE m.id = $1
-		`, mailboxID).Scan(&currentUIDValidity, &hasMessages)
-
-		if err != nil {
-			logger.Info("Warning: Failed to check mailbox state", "mailbox", mailboxName, "error", err)
-			continue
-		}
-
-		if currentUIDValidity == uidList.UIDValidity {
-			// Already matches
-			continue
-		}
-
-		if hasMessages {
-			logger.Info("Warning: Mailbox not empty and UIDVALIDITY mismatch - cannot safely update",
-				"mailbox", mailboxName, "current", currentUIDValidity, "dovecot", uidList.UIDValidity)
-			// We do NOT force update here to avoid invalidating existing messages unexpectedly.
-			// Users should use --clean-db or ensure mailboxes are empty if they want full UID preservation.
-			continue
-		}
-
-		// Mailbox is empty, safe to update UIDVALIDITY and highest_uid
-		// Set highest_uid = NextUID - 1 to match Dovecot's sequence exactly
-		// This prevents UID gaps/collisions if some UIDs were not imported
-		highestUID := int64(0)
-		if uidList.NextUID > 0 {
-			highestUID = int64(uidList.NextUID) - 1
-		}
-
-		if i.options.DryRun {
-			logger.Info("DRY RUN: Would update UIDVALIDITY and highest_uid", "mailbox", mailboxName,
-				"old_uidvalidity", currentUIDValidity, "new_uidvalidity", uidList.UIDValidity,
-				"highest_uid", highestUID)
-			continue
-		}
-
-		_, err = db.WritePool.Exec(i.ctx, `UPDATE mailboxes SET uid_validity = $2, highest_uid = $3 WHERE id = $1`,
-			mailboxID, uidList.UIDValidity, highestUID)
-		if err != nil {
-			logger.Info("Warning: Failed to update UIDVALIDITY and highest_uid", "mailbox", mailboxName, "error", err)
-		} else {
-			logger.Info("Updated UIDVALIDITY and highest_uid", "mailbox", mailboxName,
-				"old_uidvalidity", currentUIDValidity, "new_uidvalidity", uidList.UIDValidity,
-				"highest_uid", highestUID)
+		if err := i.syncMailboxUIDs(mailboxID, mailboxName, uidList); err != nil {
+			logger.Warn("Failed to sync mailbox UID state", "mailbox", mailboxName, "error", err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sync mailbox %q: %w", mailboxName, err)
+			}
 		}
 	}
 
+	return firstErr
+}
+
+// syncMailboxUIDs initializes an empty mailbox to the Dovecot sequence before
+// importing its first message, which may have no preserved UID.
+func (i *Importer) syncMailboxUIDs(mailboxID int64, name string, list *DovecotUIDList) error {
+	highest := max(int64(list.NextUID)-1, 0)
+	var current uint32
+	var hasMessages bool
+	pool := i.rdb.GetOperationalDatabase().GetWritePool()
+	err := pgx.BeginTxFunc(i.ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		query := `SELECT uid_validity FROM mailboxes WHERE id = $1 AND deleted_at IS NULL`
+		if !i.options.DryRun {
+			query += " FOR UPDATE"
+		}
+		err := tx.QueryRow(i.ctx, query, mailboxID).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return consts.ErrMailboxNotFound
+		}
+		if err != nil || current == list.UIDValidity {
+			return err
+		}
+
+		// A writer we waited for may have appended the first message. Read
+		// with a fresh snapshot after taking its lock, in a separate statement.
+		err = tx.QueryRow(i.ctx, `
+			SELECT EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1 AND expunged_at IS NULL)
+		`, mailboxID).Scan(&hasMessages)
+		if err != nil || hasMessages || i.options.DryRun {
+			return err
+		}
+		tag, err := tx.Exec(i.ctx, `
+			UPDATE mailboxes SET uid_validity = $2, highest_uid = $3
+			WHERE id = $1 AND deleted_at IS NULL
+		`, mailboxID, list.UIDValidity, highest)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return consts.ErrMailboxNotFound
+		}
+		return nil
+	})
+	if err != nil || current == list.UIDValidity {
+		return err
+	}
+	if hasMessages {
+		logger.Info("Warning: Mailbox not empty and UIDVALIDITY mismatch - cannot safely update",
+			"mailbox", name, "current", current, "dovecot", list.UIDValidity)
+		return nil
+	}
+	message := "Updated UIDVALIDITY and highest_uid"
+	if i.options.DryRun {
+		message = "DRY RUN: Would update UIDVALIDITY and highest_uid"
+	}
+	logger.Info(message, "mailbox", name, "old_uidvalidity", current,
+		"new_uidvalidity", list.UIDValidity, "highest_uid", highest)
 	return nil
 }
 
