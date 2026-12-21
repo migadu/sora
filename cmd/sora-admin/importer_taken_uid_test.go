@@ -170,3 +170,34 @@ func TestImportTakenPreservedUIDGetsNewUID(t *testing.T) {
 		})
 	}
 }
+
+// In batch transaction mode a dedup skip does not roll back the transaction.
+// An exact duplicate must not reserve a fresh UID or report a collision.
+func TestImportPreservedUIDRerunDoesNotAdvanceUIDNext(t *testing.T) {
+	if os.Getenv("SKIP_DB_TESTS") == "true" {
+		t.Skip("Skipping database tests")
+	}
+	rdb := setupTestDatabase(t)
+	defer rdb.Close()
+	ctx := context.Background()
+	email := fmt.Sprintf("uid-rerun-%d@example.com", time.Now().UnixNano())
+	createTestAccount(t, rdb, email, "testpassword123")
+	for pass := 1; pass <= 2; pass++ {
+		maildir := takenUIDMaildir(t, email, "same", 424242, 3, map[string]int{"a": 1, "b": 2})
+		imp, err := NewImporter(ctx, maildir, email, 1, rdb, nil, ImporterOptions{
+			TestMode: true, PreserveUIDs: true, BatchTransactionMode: true,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { imp.Close() })
+		require.NoError(t, imp.Run())
+		if pass == 2 {
+			require.Equal(t, int64(2), imp.skippedMessages)
+			require.Zero(t, imp.importedMessages)
+			require.Zero(t, imp.newUIDMessages)
+		}
+		var highest int64
+		require.NoError(t, rdb.GetOperationalDatabase().GetWritePool().QueryRow(ctx,
+			"SELECT highest_uid FROM mailboxes WHERE account_id = $1 AND name = 'INBOX'", imp.user.AccountID()).Scan(&highest))
+		require.Equal(t, int64(2), highest, "pass %d consumed UIDs for duplicate messages", pass)
+	}
+}

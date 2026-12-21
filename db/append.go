@@ -1193,8 +1193,11 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 	}
 	sentDate, sentDateUnknown := storedSentDate(options)
 
-	// Check UIDVALIDITY before deciding whether to use preserved UID
-	if options.PreservedUID != nil && options.PreservedUIDValidity != nil {
+	// Keep the mailbox locked across the duplicate check. With a UID
+	// from the uidlist the validity check already takes that lock.
+	var uidToUse int64
+	hasUIDPair := options.PreservedUID != nil && options.PreservedUIDValidity != nil
+	if hasUIDPair {
 		currentUIDValidity, hasMessages, err := lockMailboxForPreservedUID(ctx, tx, options.MailboxID)
 		if err != nil {
 			return 0, 0, err
@@ -1225,11 +1228,12 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 					"mailbox_id", options.MailboxID, "from", currentUIDValidity, "to", *options.PreservedUIDValidity)
 			}
 		}
-	}
-
-	uidToUse, err := d.assignMessageUID(ctx, tx, options)
-	if err != nil {
-		return 0, 0, err
+	} else {
+		// Without a UID pair the reservation itself takes the lock.
+		uidToUse, err = d.assignMessageUID(ctx, tx, options)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 
 	// Deduplication: Check if an EXACT duplicate exists (use sanitized message ID to match what's stored)
@@ -1253,7 +1257,15 @@ func (d *Database) InsertMessageFromImporter(ctx context.Context, tx pgx.Tx, opt
 		logger.Error("Database: failed to check for duplicate message", "err", err)
 		return 0, 0, fmt.Errorf("%w: %w", consts.ErrDBQueryFailed, err)
 	}
-	// err == pgx.ErrNoRows means no exact duplicate found, continue with insert
+
+	// A batch transaction commits even when it skips a duplicate. Only
+	// allocate a replacement UID for a message we actually need to insert.
+	if hasUIDPair {
+		uidToUse, err = d.assignMessageUID(ctx, tx, options)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
 
 	// Sanitize recipients defensively before JSON marshaling.
 	// json.Marshal encodes NULL bytes as \u0000, which PostgreSQL JSONB rejects (SQLSTATE 22P05).
