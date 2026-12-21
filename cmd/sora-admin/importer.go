@@ -3123,9 +3123,10 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 		// opt.PreservedUID when it stores the message under a new one.
 		hadUID bool
 	}
-	countNewUID := func(gm groupedMsg) {
-		if gm.hadUID && gm.opt.PreservedUID == nil {
-			atomic.AddInt64(&i.newUIDMessages, 1)
+	insertedMark := func(gm groupedMsg, mailbox string) markedMessage {
+		return markedMessage{
+			hash: gm.hash, mailbox: mailbox, path: gm.path,
+			newUID: gm.hadUID && gm.opt.PreservedUID == nil,
 		}
 	}
 
@@ -3279,8 +3280,7 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 							atomic.AddInt64(&i.failedMessages, 1)
 							continue
 						}
-						inserted = append(inserted, markedMessage{hash: gm.hash, mailbox: mailboxName, path: gm.path})
-						countNewUID(gm)
+						inserted = append(inserted, insertedMark(gm, mailboxName))
 					}
 					continue
 				}
@@ -3293,8 +3293,7 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 			for _, gm := range chunk {
 				if remainingInserted[gm.hash] > 0 {
 					remainingInserted[gm.hash]--
-					inserted = append(inserted, markedMessage{hash: gm.hash, mailbox: mailboxName, path: gm.path})
-					countNewUID(gm)
+					inserted = append(inserted, insertedMark(gm, mailboxName))
 				} else {
 					present = append(present, markedMessage{hash: gm.hash, mailbox: mailboxName, path: gm.path})
 				}
@@ -3509,6 +3508,7 @@ func shortHash(hash string) string {
 // UNIQUE(hash, mailbox), so the mailbox is part of the identity: the same content can be
 // filed in several mailboxes and each copy needs its own PostgreSQL row.
 type markedMessage struct {
+	newUID  bool // the message had a preserved UID but was assigned a new one
 	hash    string
 	mailbox string
 	path    string
@@ -3741,6 +3741,15 @@ func (i *Importer) storeBatch(ctx context.Context, batch []msgInfo, read []uploa
 			atomic.AddInt64(&i.failedMessages, int64(len(toMark)))
 			return fmt.Errorf("failed to update SQLite cache: %w", markErr)
 		}
+		// A failed SQLite mark counts the whole group as failed. Publish
+		// the subset imported with new UIDs only after marking succeeds.
+		var newUIDs int64
+		for _, m := range successHashes {
+			if m.newUID {
+				newUIDs++
+			}
+		}
+		atomic.AddInt64(&i.newUIDMessages, newUIDs)
 		if len(present) > 0 {
 			atomic.AddInt64(&i.skippedMessages, int64(len(present)))
 		}
