@@ -1094,7 +1094,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	// A duplicate is a delivered message too: the copy is already in the mailbox.
 	metrics.MessageThroughput.WithLabelValues("lmtp", "delivered", "success").Inc()
 
-	s.InfoLog("message delivered", "mailboxes", mailboxNames)
+	s.InfoLog("message delivered", "mailboxes", logger.Names(mailboxNames))
 
 	// Track domain and user activity - LMTP delivery is critical!
 	if s.User != nil {
@@ -1111,7 +1111,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 func (s *LMTPSession) logSieveAction(source string, result sieveengine.Result) {
 	switch result.Action {
 	case sieveengine.ActionFileInto:
-		s.InfoLog(source+" sieve fileinto", "mailboxes", result.Mailboxes, "redirect_to", result.RedirectTo, "copy", result.Copy, "create", result.CreateMailboxes)
+		s.InfoLog(source+" sieve fileinto", "mailboxes", logger.Names(result.Mailboxes), "redirect_to", result.RedirectTo, "copy", result.Copy, "create", logger.Names(result.CreateMailboxes))
 	case sieveengine.ActionRedirect:
 		s.InfoLog(source+" sieve redirect", "redirect_to", result.RedirectTo, "copy", result.Copy)
 	case sieveengine.ActionDiscard:

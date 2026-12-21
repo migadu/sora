@@ -153,6 +153,31 @@ func needsQuoting(s string) bool {
 	return false
 }
 
+// Names is a list of names, such as mailbox names, as a log attribute value. The
+// text and syslog formats print a []string with fmt, which shows an empty name as
+// nothing: a list holding one empty mailbox name read "mailboxes=[]", the same as an
+// empty list, and a name with a space read as two. Names prints a name that is not a
+// single logfmt token quoted (strconv.Quote), so that list reads [""], and any other
+// name bare, as before. The JSON format still gets an array of strings.
+type Names []string
+
+func (n Names) String() string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, name := range n {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		if needsQuoting(name) {
+			b.WriteString(strconv.Quote(name))
+		} else {
+			b.WriteString(name)
+		}
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
 // globalLogger is the logger every package-level function logs through. It is atomic
 // because tests re-Initialize or Swap it while servers from earlier tests still log.
 var globalLogger atomic.Pointer[slog.Logger]
