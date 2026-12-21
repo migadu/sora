@@ -4,11 +4,15 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/migadu/go-imap"
+	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/integration_tests/common"
@@ -329,50 +333,67 @@ func TestUIDPreservation(t *testing.T) {
 			t.Fatalf("Failed to insert second message: %v", err)
 		}
 
-		// Try to re-insert the same messages (simulating interrupted migration)
-		// This should succeed due to duplicate handling
-		_, returnedUID, err := rdb.InsertMessageWithRetry(ctx, &db.InsertMessageOptions{
-			AccountID:     accountID,
-			MailboxID:     mailboxID,
-			MailboxName:   mailboxName,
-			S3Domain:      "example.com",
-			S3Localpart:   "uid-test",
-			ContentHash:   "hash-idem-1-reinsert",
-			MessageID:     "<idem-1@test.com>", // Same Message-ID
-			InternalDate:  time.Now(),
-			Size:          100,
-			Subject:       "Idempotent Test 1 Re-insert",
-			SentDate:      time.Now(),
-			Recipients:    []helpers.Recipient{},
-			BodyStructure: createDefaultBodyStructure(),
-			PreservedUID:  &uid1,
-		}, db.PendingUpload{
-			ContentHash: "hash-idem-1-reinsert",
-			InstanceID:  "test",
-			Size:        100,
-			AccountID:   accountID,
-		})
+		// Re-insert the same message (simulating an interrupted migration that is
+		// run again). The message is already there, so nothing is stored.
+		reinsert := func(contentHash string) (int64, error) {
+			_, uid, err := rdb.InsertMessageWithRetry(ctx, &db.InsertMessageOptions{
+				AccountID:     accountID,
+				MailboxID:     mailboxID,
+				MailboxName:   mailboxName,
+				S3Domain:      "example.com",
+				S3Localpart:   "uid-test",
+				ContentHash:   contentHash,
+				MessageID:     "<idem-1@test.com>", // Same Message-ID
+				InternalDate:  time.Now(),
+				Size:          100,
+				Subject:       "Idempotent Test 1 Re-insert",
+				SentDate:      time.Now(),
+				Recipients:    []helpers.Recipient{},
+				BodyStructure: createDefaultBodyStructure(),
+				PreservedUID:  &uid1,
+			}, db.PendingUpload{
+				ContentHash: contentHash,
+				InstanceID:  "test",
+				Size:        100,
+				AccountID:   accountID,
+			})
+			return uid, err
+		}
+		liveUIDs := func() []int64 {
+			rows, err := rdb.GetDatabase().GetWritePool().Query(ctx,
+				"SELECT uid FROM messages WHERE mailbox_id = $1 AND expunged_at IS NULL ORDER BY uid", mailboxID)
+			if err != nil {
+				t.Fatalf("Failed to list messages: %v", err)
+			}
+			uids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+			if err != nil {
+				t.Fatalf("Failed to list messages: %v", err)
+			}
+			return uids
+		}
 
-		// Should return existing UID
+		returnedUID, err := reinsert("hash-idem-1")
+		if !errors.Is(err, consts.ErrMessageExists) {
+			t.Errorf("Re-insert of the same message: expected ErrMessageExists, got %v", err)
+		}
+		if returnedUID != int64(uid1) {
+			t.Errorf("Re-insert returned UID %d, expected the existing %d", returnedUID, uid1)
+		}
+		if got := liveUIDs(); !slices.Equal(got, []int64{100, 200}) {
+			t.Errorf("Expected UIDs [100 200] (no duplicates), got %v", got)
+		}
+
+		// A different message (same Message-ID, other content) that asks for a UID
+		// the mailbox already has is stored under the next free UID, not refused.
+		returnedUID, err = reinsert("hash-idem-1-other-content")
 		if err != nil {
-			t.Logf("Note: Re-insert returned error (this may be expected): %v", err)
+			t.Fatalf("A different message with a taken UID was not stored: %v", err)
 		}
-
-		// Verify only 2 messages exist (no duplicates)
-		uidSet := imap.UIDSet{imap.UIDRange{Start: 1, Stop: 0}}
-		rdb.GetDatabase().GetWritePool().Exec(ctx, "UPDATE messages SET uploaded = true WHERE mailbox_id = $1", mailboxID)
-		messages, err := rdb.GetMessagesByNumSetWithRetry(ctx, mailboxID, uidSet)
-		if err != nil {
-			t.Fatalf("Failed to fetch messages: %v", err)
+		if returnedUID != 201 {
+			t.Errorf("Expected the next free UID 201, got %d", returnedUID)
 		}
-
-		if len(messages) != 2 {
-			t.Errorf("Expected 2 messages (no duplicates), got %d", len(messages))
-		}
-
-		// Verify returned UID matches original
-		if err == nil && uint32(returnedUID) != uid1 {
-			t.Logf("Re-insert returned different UID: expected %d, got %d", uid1, returnedUID)
+		if got := liveUIDs(); !slices.Equal(got, []int64{100, 200, 201}) {
+			t.Errorf("Expected UIDs [100 200 201], got %v", got)
 		}
 
 		t.Logf("✓ Idempotent UID insertion handled correctly")

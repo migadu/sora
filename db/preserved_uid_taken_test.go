@@ -153,3 +153,72 @@ func TestPreservedUIDTakenInBatchKeepsTheFreeOnes(t *testing.T) {
 	require.NoError(t, d.GetWritePool().QueryRow(ctx, "SELECT highest_uid FROM mailboxes WHERE id = $1", mailboxID).Scan(&highest))
 	require.Equal(t, int64(12), highest)
 }
+
+// The message that holds the UID is the message being imported again: a second run
+// of the same import. It is skipped as already there, and is not reported as a
+// message that lost its UID.
+func TestPreservedUIDTakenByTheSameMessageIsADuplicate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping database integration test in short mode")
+	}
+	for _, mode := range []string{"single-import", "batch-import", "append"} {
+		t.Run(mode, func(t *testing.T) {
+			d, accountID, mailboxID := setupMessageTestDatabase(t)
+			defer d.Close()
+			ctx := context.Background()
+
+			var validity uint32
+			require.NoError(t, d.GetWritePool().QueryRow(ctx, "SELECT uid_validity FROM mailboxes WHERE id = $1", mailboxID).Scan(&validity))
+
+			insert := func() (*InsertMessageOptions, int, error) {
+				preservedUID, preservedValidity := uint32(7), validity
+				o := &InsertMessageOptions{
+					AccountID: accountID, MailboxID: mailboxID, MailboxName: "INBOX",
+					S3Domain: "example.com", S3Localpart: "preserved-same",
+					ContentHash: "preserved-same-" + mode, MessageID: "<preserved-same@example.com>",
+					Size: 100, PreservedUID: &preservedUID, PreservedUIDValidity: &preservedValidity,
+				}
+				tx, err := d.GetWritePool().Begin(ctx)
+				require.NoError(t, err)
+				defer tx.Rollback(ctx)
+				stored := 1
+				switch mode {
+				case "single-import":
+					_, _, err = d.InsertMessageFromImporter(ctx, tx, o)
+				case "batch-import":
+					var ids []int64
+					ids, _, _, err = d.InsertMessagesBatch(ctx, tx, []*InsertMessageOptions{o}, nil)
+					stored = len(ids)
+				case "append":
+					_, _, err = d.InsertMessage(ctx, tx, o, PendingUpload{
+						AccountID: accountID, ContentHash: o.ContentHash, InstanceID: "test", Size: o.Size,
+					})
+				}
+				if err != nil {
+					return o, 0, err
+				}
+				return o, stored, tx.Commit(ctx)
+			}
+
+			_, stored, err := insert()
+			require.NoError(t, err)
+			require.Equal(t, 1, stored)
+
+			o, stored, err := insert()
+			if mode == "batch-import" {
+				require.NoError(t, err)
+				require.Zero(t, stored, "the duplicate was stored")
+			} else {
+				require.Error(t, err, "the duplicate was stored")
+			}
+			require.NotNil(t, o.PreservedUID, "a skipped duplicate was reported as stored under a new UID")
+
+			var rows int
+			var highest int64
+			require.NoError(t, d.GetWritePool().QueryRow(ctx, "SELECT count(*) FROM messages WHERE mailbox_id = $1", mailboxID).Scan(&rows))
+			require.NoError(t, d.GetWritePool().QueryRow(ctx, "SELECT highest_uid FROM mailboxes WHERE id = $1", mailboxID).Scan(&highest))
+			require.Equal(t, 1, rows)
+			require.Equal(t, int64(7), highest, "a skipped duplicate used up a UID")
+		})
+	}
+}
