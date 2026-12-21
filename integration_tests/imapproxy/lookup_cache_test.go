@@ -401,7 +401,7 @@ func TestIMAPProxyLookupCache_PositiveCacheRevalidation(t *testing.T) {
 		EnableAffinity:         true,
 		RemoteLookup: &config.RemoteLookupConfig{
 			Enabled:                true,
-			URL:                    remotelookupServer.URL,
+			URL:                    remotelookupServer.URL + "/?email=$email",
 			Timeout:                "5s",
 			LookupLocalUsers:       false,
 			RemoteUseProxyProtocol: true,
@@ -634,7 +634,7 @@ func setupIMAPProxyWithHTTPRemoteLookupAndShortNegativeTTL(t *testing.T, rdb *re
 		EnableAffinity:         true,
 		RemoteLookup: &config.RemoteLookupConfig{
 			Enabled:                true,
-			URL:                    remotelookupURL,
+			URL:                    remotelookupURL + "/?email=$email",
 			Timeout:                "5s",
 			LookupLocalUsers:       false,
 			RemoteUseProxyProtocol: true,
@@ -696,7 +696,7 @@ func setupIMAPProxyWithHTTPRemoteLookupAndShortPositiveTTL(t *testing.T, rdb *re
 		EnableAffinity:         true,
 		RemoteLookup: &config.RemoteLookupConfig{
 			Enabled:                true,
-			URL:                    remotelookupURL,
+			URL:                    remotelookupURL + "/?email=$email",
 			Timeout:                "5s",
 			LookupLocalUsers:       false,
 			RemoteUseProxyProtocol: true,

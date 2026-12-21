@@ -298,7 +298,7 @@ func setupLMTPProxyWithRemoteLookupAndShortCache(t *testing.T, rdb *resilient.Re
 		TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
 		RemoteLookup: &config.RemoteLookupConfig{
 			Enabled:          true,
-			URL:              remotelookupURL,
+			URL:              remotelookupURL + "/?email=$email",
 			Timeout:          "5s",
 			LookupLocalUsers: false, // Don't fallback to DB on remotelookup failure
 		},

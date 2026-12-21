@@ -42,9 +42,13 @@ responses are JSON, except where this document says otherwise.
 
 Things to know before you start:
 
-- **It always needs PostgreSQL.** Sora refuses to start when an `http_admin_api` server is
-  configured and `[database]` is not. It does not need S3: account changes, health and usage
-  are all database reads and writes.
+- **It needs PostgreSQL, unless a remote lookup answers for every user.** Sora refuses to start
+  when an `http_admin_api` server is configured and `[database]` is not. The exception is an
+  Admin API with its own `[server.remote_lookup]` and `lookup_local_users = false`, on a proxy
+  node whose accounts live in the lookup service: it then serves the endpoints that read the
+  node's memory ([section 2.1](#21-without-a-database)), and forwards the account endpoints to
+  the Admin API of the account's pool ([section 2.2](#22-forwarding-account-endpoints)). It does
+  not need S3: account changes, health and usage are all database reads and writes.
 - **Some endpoints act on the node they run on.** The cache, the mail injector, the session
   list and kicks, the blocked-address list and the proxy backend list all read state that lives
   inside the `sora` process answering the request. Section 6 lists which endpoints those are.
@@ -114,6 +118,185 @@ among them `[server.auth_rate_limit]`, `[server.lookup_cache]`, `allowed_origins
 
 The full list of server keys and how the file is read is in
 [CONFIGURATION.md](CONFIGURATION.md).
+
+### 2.1 Without a database
+
+On a proxy node whose users all come from a remote lookup, the node needs no database
+([PROXY.md section 13](PROXY.md#13-proxy-nodes-and-the-database)). An Admin API there can run
+without one too, to show the node's sessions and backend health and to kick accounts. Give it its
+own remote lookup, the same service the proxies ask:
+
+```toml
+[[server]]
+type = "http_admin_api"
+name = "admin-api"
+addr = "127.0.0.1:8080"
+api_key = "a-long-random-value-of-at-least-16-characters"
+
+[server.remote_lookup]
+enabled = true
+url = "https://auth-api.example.com/lookup?email=$email"
+auth_token = "lookup-token"
+```
+
+- **When the node connects to no database.** With `enabled = true` and `lookup_local_users`
+  left `false`, the Admin API needs no database, as a proxy with the same block does. The node
+  then connects to PostgreSQL only if another of its servers needs it. With
+  `lookup_local_users = true`, or without the block, the Admin API needs the database as before.
+  When the node has a database anyway, the Admin API uses it and serves every endpoint.
+- **What it serves.** Without a database, the account endpoints are forwarded to the Admin API
+  on the backends of the account's pool when the file declares `[[pool]]` blocks
+  ([section 2.2](#22-forwarding-account-endpoints)). Every other endpoint that reads or writes
+  the database answers `503 {"error":"Not available on this node: no database"}`, without
+  `Retry-After` ([section 6](#6-what-an-endpoint-needs-on-the-node)), and so do the account
+  endpoints on a node without pools. The method is checked first, so a wrong method is still
+  `405`. At start-up Sora logs `HTTP Admin API: no database on this node; ...`, saying which of
+  the two it does.
+- **Session tracking.** IMAP, POP3 and ManageSieve proxies need [cluster mode](CLUSTER.md) to
+  list and kick sessions. The LMTP proxy tracks connections locally.
+- **Alias resolution.** For one account's sessions (11.3) and kicks (11.4), the Admin API sends
+  the [proxy lookup request](PROXY.md#41-the-request) with `route_only=true`, no password and
+  an empty `$ip`. A `200` supplies the account's `address`. After a `404`, `3xx`, `401` or `403`,
+  Sora checks this node's proxy caches for a previous successful login. A timeout, `5xx`,
+  other `4xx`, broken answer or open circuit breaker counts as a lookup failure.
+- **Which keys apply.** `enabled`, `url`, `auth_token`, `timeout`, `lookup_local_users`,
+  `[server.remote_lookup.circuit_breaker]` and `[server.remote_lookup.transport]`. The keys
+  about routing and the backend leg (`remote_port`, `remote_tls*`, `remote_use_*`,
+  `restrict_to_pool`, `user_not_found_response`) are reported with a startup warning. Like a
+  proxy's, the block requires HTTPS outside loopback. The Admin API also requires a positive
+  `timeout` (default `5s`).
+- **Health.** The lookup gets the health checks a proxy's lookup gets,
+  `remotelookup_http_<name>` and `circuit_breaker_remotelookup_http_<name>`. On a node without
+  a database their results are not stored, so the health endpoints (17) on other nodes do not
+  show them.
+
+`sora-admin config validate` prints the same warning when the Admin API will run without a
+database, even if the file includes database settings. It rejects a file that needs a database
+but has none configured.
+
+### 2.2 Forwarding account endpoints
+
+An account still has to exist in the database of the Sora installation that serves its mail:
+the backends create no accounts by themselves. A proxy node can front several installations,
+each with its own database, as named pools ([PROXY.md section 5](PROXY.md#5-named-backend-pools)).
+The backends of a pool are Sora servers on that pool's database, and run the same Admin API.
+An Admin API without a database provisions and manages accounts by forwarding each account
+request to the Admin API on a backend of the account's pool, as its proxies forward a login.
+The pools need nothing more than their proxies need:
+
+```toml
+[[server]]
+type = "http_admin_api"
+name = "admin-api"
+addr = "10.0.0.5:8080"
+api_key = "the-same-api_key-as-the-backends"
+# remote_port = 8080          # the Admin API port on the backends; default: the port of addr
+
+[server.remote_lookup]
+enabled = true
+url = "https://auth-api.example.com/lookup?email=$email"
+
+[[pool]]
+name = "pool-a"
+backends = ["10.0.1.1", "10.0.1.2"]
+default = true
+remote_tls = true
+# remote_ports = { admin_api = 8443 }    # the Admin API port on this pool's backends
+# admin_api_key = "..."                  # when this pool's Admin APIs take another api_key
+```
+
+**What is forwarded.** The endpoints that name one account: `POST /admin/accounts`, everything
+under `/admin/accounts/{email}`, and `/admin/credentials/{email}`. The domain listing, usage,
+ACLs, health, cache metrics, the upload queue and mail delivery span an installation or more and
+are not forwarded: they answer `503` as in 2.1.
+
+**Which pool.** Creating an account names its pool: `POST /admin/accounts?pool=<name>`.
+Without `?pool=` the request gets
+`400 {"error":"pool is required: name the pool to create the account in with ?pool=<name>"}`,
+also when a pool has `default = true`: a new account is never put in an installation nobody
+chose. On a node with a database `?pool=` is ignored, so one client serves both.
+
+For every other account endpoint the Admin API asks its remote lookup about the account's
+address, as a proxy does at login, and forwards where the proxies route the account's logins:
+
+| Lookup answer | Pool |
+|---|---|
+| `200` with `pool` | That pool. |
+| `200` with `server` | The pool whose `backends` hold that server: the backend written with its host and port, else its host; that backend is asked first. In no pool, or in several: `503`. |
+| `200` with neither | The default pool, where the proxies route the account's logins. |
+| `404`, `3xx`, `401`, `403` (an account the lookup does not know or refuses) | The pool the request names with `?pool=<name>`. Without it: `400`; never the default pool. |
+| No answer (timeout, `5xx`, other `4xx`, open breaker) | None: `503 {"error":"Cannot route the account: remote lookup unavailable"}`. A change is never sent to a guessed installation. |
+
+A creation asks the lookup too: when it already routes one of the new account's addresses,
+`?pool=` must name that pool. `?pool=` on an account the lookup routes must name the pool
+the lookup routes it to, or the request gets `400`. `POST /admin/accounts` with `credentials`
+asks the lookup about every address, and `POST /admin/accounts/{email}/credentials` about the
+account's address and the one it adds; addresses the lookup routes to different pools get
+`400`, so an address is never added to an account in another pool than its logins go to. A
+pool that is not declared gets `400 {"error":"unknown pool \"...\""}`.
+
+**Which backend.** Every backend of the pool serves the account, as they share its database.
+The request goes to the server the lookup pins, else to the backend the account's address
+picks, so one account's requests go to one backend while it answers. A backend that cannot be
+connected to never got the request: the next one is tried, and for 30 seconds the failed one is
+tried after the others. A request a backend got is never sent again, even when its answer is
+lost, as it may have changed the account. Backend maintenance is not read: it is in the
+database ([PROXY.md section 13](PROXY.md#13-proxy-nodes-and-the-database)).
+
+**Where on the backend.** The backend's host, at the Admin API port: the pool's
+`remote_ports.admin_api`, else this Admin API's `remote_port`, else the port this Admin API
+listens on. A port written on a backend (`"10.0.1.1:143"`) is its mail port and is not used:
+two pools whose backends share a host on different mail ports need each their own
+`remote_ports.admin_api`, as one Admin API serves one installation. With the pool's
+`remote_tls = true` the request goes over TLS, its certificate checked as the pool's proxies
+check it: against `remote_tls_ca_file` (the system roots without one), for the name the backend
+is written with, unless `remote_tls_verify = false`. Without TLS the request
+crosses the network in plaintext, with the Admin API key and the passwords it sets: start-up
+warns about such a pool unless its backends are loopback addresses.
+
+**The request.** It keeps the method, the path and the query, less the `pool` parameter, and
+the body and its `Content-Type`. The body may be at most 1 MiB (`413` otherwise). It carries the
+client's own `Authorization`, as the backends take the same keys, or `Bearer <admin_api_key>`
+when the pool sets one. The answer comes back as the backend sent it, status and body, with its
+`Content-Type`, `Allow`, `Retry-After` and `Location`. Two answers are replaced, because they
+concern the configuration and not the client's request: a `401` or `403` there becomes
+`502 {"error":"Admin API of pool \"...\" refused this node's request (401)"}`, and a pool none
+of whose backends can be reached gets `502 {"error":"Admin API of pool \"...\" unreachable"}`.
+The request may take up to 5 minutes.
+
+**Keys and addresses.** The client's key is checked here first: the read-only key still opens
+only `GET`, and goes on as the client sent it. The backends see every request from this node's
+address, so their `allowed_hosts` must admit this node, and their Admin API must listen on an
+address this node can reach, not only on `127.0.0.1`. A pool's `admin_api_key` must be the
+`api_key` of its backends' Admin API: with their `read_only_api_key`, every forwarded write is
+refused there, and answered here with `502`.
+
+**On this node.** After a forwarded `2xx`, the change has the same effect on this node's
+proxies as a local one: a deleted account (`DELETE /admin/accounts/{email}`, also with
+`purge=true`) has its sessions ended, and a password change (`PUT /admin/accounts/{email}`) or
+a removed address (`DELETE /admin/credentials/{email}`) drops its cached logins. The account is
+named by the request's address and by the address the lookup answered for it, the one a proxy
+here keys its logins by, as the lookup wrote it. A deletion also names the account's other
+addresses: before it is forwarded, the pool's Admin API is asked for them
+(`GET /admin/accounts/{email}/credentials`, as the local handler reads them from the database
+first), so deleting the account through any of its addresses ends the sessions of all. Without
+that list (an error, or no answer within 30 seconds) the deletion still goes ahead, and ends the
+sessions of the addresses it knows. An internationalized domain counts in both spellings, its
+A-label and its U-label, as a lookup may answer with either. The backend's Admin API does the
+same on its own node.
+
+**Passwords.** The proxies on this node check passwords against the remote lookup, not against
+the installation's database. A password set through a forwarded request is the one in that
+database: it is what a client logging in to the installation directly, or through its User API,
+uses. Change the lookup service's password for logins through these proxies. In the same way, a
+new account reaches clients through the proxies only once the lookup service knows it.
+
+**Validation.** At start-up, and in `sora-admin config validate`, `remote_ports.admin_api` must
+be a port from 1 to 65535, and an Admin API that forwards needs a port for every pool: one
+without `remote_ports.admin_api`, whose `addr` has no port (`:0`), needs `remote_port`. Two
+pools that would reach one Admin API, a backend host in both at the same Admin API port, are
+refused. A pool's `admin_api_key` or `remote_ports.admin_api` on a node where no Admin API
+forwards is warned about.
 
 ---
 
@@ -291,14 +474,16 @@ Every `GET` endpoint accepts `read_only_api_key`; every other method needs `api_
 
 ## 6. What an endpoint needs on the node
 
-The Admin API process always has a database. Other parts exist only when the node runs the
-servers that create them. An endpoint that needs a missing part answers as listed here.
+The Admin API has a database unless its remote lookup answers for every user
+([section 2.1](#21-without-a-database)). Other parts exist only when the node runs the servers
+that create them. An endpoint that needs a missing part answers as listed here.
 
 | Endpoint | Needs on this node | Without it |
 |---|---|---|
-| Accounts, credentials, deleted messages, usage, ACLs, health, cache metrics, upload queue | Database only | Always available. |
+| `POST /admin/accounts`, `/admin/accounts/{email}*`, `/admin/credentials/{email}` | The database, or on a node without one the Admin API on the backends of the account's pool ([section 2.2](#22-forwarding-account-endpoints)) | `503 {"error":"Not available on this node: no database"}`, no `Retry-After`. |
+| `/admin/domains/*`, usage, ACLs, health, cache metrics, upload queue, `POST /admin/mail/deliver` | The database | `503 {"error":"Not available on this node: no database"}`, no `Retry-After`. |
 | `DELETE /admin/accounts/{email}?purge=true` | Database to record the request; a purge worker on any node with S3 to carry it out | The request is recorded. It waits until a node with S3 runs. |
-| `POST /admin/mail/deliver` | The upload worker: an `imap`, `pop3` or `lmtp` server on this node | `503 {"error":"Mail delivery not available on this node: no upload worker"}` with `Retry-After: 60`. Sora logs a warning at start-up. |
+| `POST /admin/mail/deliver` | Also the upload worker: an `imap`, `pop3` or `lmtp` server on this node | `503 {"error":"Mail delivery not available on this node: no upload worker"}` with `Retry-After: 60`. Sora logs a warning at start-up. |
 | `GET /admin/cache/stats`, `POST /admin/cache/purge` | The local cache: an `imap`, `pop3` or `lmtp` server on this node | `503 {"error":"Cache not available"}` |
 | `/admin/connections*` | Connection trackers | List and stats answer with an empty list and a `note`; kick answers `503`. |
 | `GET /admin/proxy/backends` | Proxy servers on this node | `{"proxies":[]}` |
@@ -984,13 +1169,13 @@ a `note`.
  "count": 1, "source": "in-memory connection tracker"}
 ```
 
-The entries have the same fields as in 11.1. The address is first resolved to its account, so
-any address of the account finds all of the account's entries. Entries created under any of the
-account's addresses are listed too (a proxy keys a session that a remote lookup authenticated
-by the address the lookup answered). An address the database does not know matches the entries
-created under that address, compared case-insensitively. Unlike 11.1, entries with
-`local_count: 0` (sessions on peers only) are included. An address that does not parse gives
-`400`. Without trackers the answer is an empty list with a `note`.
+The entries have the same fields as in 11.1. Sora resolves the account as for a kick (11.4)
+and lists entries under its database ID or any of its known addresses, compared in lower case
+(not case-folded: `σ@` and `ς@` are two addresses, as they are two account IDs). An address that
+belongs to two accounts (11.4) gives `409` and lists nothing. If resolution fails otherwise, Sora
+logs a warning and lists what it can identify.
+Entries with `local_count: 0` (sessions on peers only) are included. An address that does
+not parse gives `400`. Without trackers the answer is an empty list with a `note`.
 
 ### 11.4 Kick an account
 
@@ -1007,10 +1192,34 @@ created under that address, compared case-insensitively. Unlike 11.1, entries wi
 
 `server_addr` and `client_addr` are accepted and ignored.
 
-The address is resolved to every id the account's sessions can be held under: the database's
-account id, and the ids Sora derives from each of the account's addresses, which is how a proxy
-keys a login that a remote lookup authenticated. An address the database does not know (an
-account served only by a remote lookup) gets just the derived id.
+Backends track sessions by database account ID. Proxies track remote logins by an ID derived
+from the address the lookup returned, as the lookup wrote it. Sora kicks both kinds of ID,
+including the IDs derived from every credential of the database account, and for an
+internationalized domain from both its spellings, the A-label (`xn--bcher-kva.example`) and the
+U-label (`bücher.example`). If only the lookup knows the alias, Sora checks its answer against
+the database too.
+
+With the Admin API's own [remote lookup](#21-without-a-database), a refused or removed alias
+can still name a session through an unexpired login on a selected proxy on this node, under
+the alias or any `+detail` spelling of it (the lookup is asked without the detail). An account's
+own address is found the same way after its last session has ended, as long as a proxy still
+caches a login to it. If neither the database, a cache nor a session tracked directly under the
+address identifies the account, the kick fails with `500`. Use the address shown in
+`GET /admin/connections` when the alias mapping has expired. During a lookup outage Sora uses
+the database's IDs if the database knows the submitted address. Otherwise the kick fails.
+
+**An address of two accounts.** When the database has the address as a credential of one
+account and the lookup answers it with another, or two proxies' caches sign it in to different
+accounts, the kick answers `409` and ends nothing: ending both would end another user's
+sessions, ending one would leave the other's open. Kick each account by its own address, and
+correct the database or the lookup service.
+
+**A moved alias.** The kick also drops every login the chosen trackers' proxies cached for the
+submitted address, in every `+detail` spelling and whatever account it names, here and on
+cluster peers. After the lookup service moves an alias to another account, a kick of the alias
+ends the new owner's sessions and leaves no cached login to the previous owner through it. The
+previous owner's sessions opened through the alias cannot be told from its others; kick that
+account by its own address to end them.
 
 For each chosen tracker, the kick closes every session the account has on this node at once
 and drops its cached logins there, so the next login is looked up afresh. In cluster mode it
@@ -1038,7 +1247,8 @@ Errors:
 | 400 | `Invalid JSON body`, `user_email is required for kick operation`, `invalid email address: ...` |
 | 404 | `No connection trackers found for protocol: imap` |
 | 503 | `Connection tracking not available (requires cluster mode)`: this node has no tracker. |
-| 500 | `Failed to resolve account`: the database could not be asked. |
+| 409 | `The address belongs to different accounts; kick each account by its own address`. Nothing is kicked. |
+| 500 | `Failed to resolve account` when a database query fails or the account cannot be resolved as described above. Nothing is kicked. |
 | 500 | `Failed to kick user on any protocol` |
 
 To kick an account everywhere, call the API on a node that has trackers in cluster mode, or on
@@ -1517,7 +1727,11 @@ database query answers `500`.
 }
 ```
 
-`cache_management` is `false` on a node without a cache; the other flags are always `true`.
+`cache_management` is `false` on a node without a cache. `health_monitoring` and
+`uploader_monitoring` are `false` on a node without a database
+([section 2.1](#21-without-a-database)). So are `account_management` and
+`message_restoration`, unless the node forwards the account endpoints to its pools' backends
+([section 2.2](#22-forwarding-account-endpoints)). The other flags are always `true`.
 The flags say what the API can do, not what this node runs: section 6 lists what each endpoint
 needs. `endpoints` lists every endpoint, grouped as `account_management`, `domain_management`,
 `usage`, `credential_management`, `message_restoration`, `connection_management`,

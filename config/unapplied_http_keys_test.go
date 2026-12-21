@@ -151,7 +151,8 @@ func TestWarnUnusedConfigOptions_KeysOnlySomeServerTypesRead(t *testing.T) {
 		{"debug", func(s *ServerConfig) { s.Debug = true }, debugReaders},
 
 		// The proxies' backend legs.
-		{"remote_port", func(s *ServerConfig) { s.RemotePort = int64(143) }, proxies},
+		// The Admin API forwards account requests to the pools' backends at remote_port.
+		{"remote_port", func(s *ServerConfig) { s.RemotePort = int64(143) }, append(slices.Clone(proxies), "http_admin_api")},
 		{"connect_timeout", func(s *ServerConfig) { s.ConnectTimeout = "10s" }, proxies},
 		{"remote_dns_refresh", func(s *ServerConfig) { s.RemoteDNSRefresh = "1m" }, proxies},
 		{"remote_health_checks", func(s *ServerConfig) { s.RemoteHealthChecks = &yes }, proxies},
@@ -169,13 +170,13 @@ func TestWarnUnusedConfigOptions_KeysOnlySomeServerTypesRead(t *testing.T) {
 		{"max_script_size", func(s *ServerConfig) { s.MaxScriptSize = "32kb" }, []string{"managesieve"}},
 		{"supported_extensions", func(s *ServerConfig) { s.SupportedExtensions = []string{"vacation"} }, []string{"managesieve_proxy"}},
 
-		// The nested tables (#1326). A proxy builds a lookup client from its
-		// remote_lookup; the LMTP proxy and the Admin API have no login to rate limit,
-		// and the LMTP backend, the Admin API and the metrics listener look up no
-		// credentials to cache.
+		// The nested tables (#1326). A proxy and the Admin API build a lookup client
+		// from their remote_lookup; the LMTP proxy and the Admin API have no login to
+		// rate limit, and the LMTP backend, the Admin API and the metrics listener look
+		// up no credentials to cache.
 		{"remote_lookup", func(s *ServerConfig) {
 			s.RemoteLookup = &RemoteLookupConfig{Enabled: true, URL: "https://lookup.example.com/$email"}
-		}, proxies},
+		}, append(slices.Clone(proxies), "http_admin_api")},
 		{"auth_rate_limit", func(s *ServerConfig) { s.AuthRateLimit = &AuthRateLimiterConfig{Enabled: true} }, []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "http_user_api", "user_api_proxy"}},
 		{"lookup_cache", func(s *ServerConfig) { s.LookupCache = &LookupCacheConfig{Enabled: true} }, []string{"imap", "pop3", "managesieve", "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "user_api_proxy"}},
 

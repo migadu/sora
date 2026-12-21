@@ -80,6 +80,11 @@ func validateRemoteLookupURL(rawURL string) error {
 			return fmt.Errorf("invalid remote_lookup.url: %s is allowed only in the path and query, not in the host %q", placeholder, u.Host)
 		}
 	}
+	// Nothing else carries the user: a URL without $email in what is sent (the
+	// fragment and the credentials are not) asks every lookup about the same URL.
+	if !strings.Contains(u.EscapedPath(), "$email") && !strings.Contains(u.RawQuery, "$email") {
+		return fmt.Errorf("invalid remote_lookup.url: $email must be in the path or the query, the only parts sent that carry the user")
+	}
 	if u.Scheme == "https" {
 		return nil
 	}

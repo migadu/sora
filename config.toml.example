@@ -1706,6 +1706,12 @@ timeouts.min_bytes_per_minute = 512         # Slowloris guard (bytes/min, 0 = di
 # remote_tls_use_starttls = false       # IMAP/POP3/LMTP/ManageSieve dial plaintext and STARTTLS after the greeting; the User API always uses implicit TLS
 # remote_tls_verify = true
 # remote_tls_ca_file = "/etc/sora/sora0-ca.pem"  # private-CA / self-signed backends; default: system roots
+# On a node without a database, the Admin API forwards account requests (create, change, delete)
+# for this pool's accounts to the Admin API on its backends, with the remote_tls settings above and
+# the client's own key (docs/ADMIN_API.md 2.2). A port written on a backend is its mail port:
+# pools whose backends share a host on different mail ports each need their own admin_api port.
+# remote_ports = { admin_api = 8080 }   # [OPTIONAL] default: the Admin API's remote_port, else its own port
+# admin_api_key = ""                    # [OPTIONAL] when this pool's Admin APIs take another api_key
 #
 # [[pool]]
 # name = "sora1"
@@ -2457,6 +2463,19 @@ proxy_protocol_timeout = "5s"
 # NOTE: /admin/mail/deliver stages bodies through this node's upload worker, which runs only when the
 #       node also has an imap, pop3 or lmtp server; elsewhere it answers 503 (a start-up warning says so)
 # NOTE: When tls=true and the global [tls] section is enabled, its certificate is used (tls_cert_file/tls_key_file are ignored)
+
+# [OPTIONAL] On a proxy node whose users all come from a remote lookup, the Admin API can run
+# without a database: give it the lookup the proxies use. It then lists and kicks sessions (asking
+# the lookup which account an alias belongs to) and shows proxy backend health. Account requests go
+# to the Admin API on the backends of the account's [[pool]], at remote_port (default: the port of
+# addr) unless the pool sets remote_ports.admin_api; on a node without pools they answer 503.
+# With lookup_local_users = true it needs the database as before.
+# remote_port = 8080
+# [server.remote_lookup]
+# enabled = true
+# url = "https://auth-api.example.com/lookup?email=$email"
+# auth_token = ""
+# timeout = "5s"
 
 
 # HTTP USER API SERVER EXAMPLE

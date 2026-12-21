@@ -24,7 +24,7 @@ import (
 //     (SessionMemoryShortfalls);
 //   - a feature without the part of the node that serves it: enable_affinity without
 //     [cluster] and [cluster.affinity], per-user proxy limits without [cluster], a User
-//     API without [s3], an Admin API without an upload worker, and proxies without a
+//     API without [s3], an Admin API without a database or upload worker, and proxies without a
 //     database to read backend maintenance from;
 //   - a [relay] connection in plaintext or without certificate verification
 //     (RelayConfig.TransportWarning);
@@ -62,6 +62,8 @@ func (c *Config) Warnings() []string {
 
 	var proxy, userAPI bool
 	servers := c.GetAllServers()
+	// A configured database is used only when a server on this node needs it.
+	database := c.DatabaseUser() != nil
 	if len(servers) == 0 && c.HasPools() {
 		for _, w := range c.poolWarnings() {
 			warn("%s", strings.TrimPrefix(w, "WARNING: "))
@@ -119,18 +121,24 @@ func (c *Config) Warnings() []string {
 				warn("Server %s (type: %s) has %s configured, but per-user connection limits are not applied without [cluster]: the proxy counts a user's connections only through the cluster connection tracker",
 					s.Name, s.Type, strings.Join(limits, " and "))
 			}
-		case "http_admin_api":
-			// The upload worker runs with a mail backend. Without api_key start-up does
-			// not start the Admin API at all.
-			if s.APIKey != "" && !c.HasMailBackend() {
-				warn("Server %s (type: %s): no upload worker on this node (no imap, pop3 or lmtp server), POST /admin/mail/deliver will answer 503", s.Name, s.Type)
-			}
 		}
 
 		// Start-up leaves out an Admin API without api_key and a User API or its proxy
 		// without jwt_secret, and so parses none of their values.
 		if (s.Type == "http_admin_api" && s.APIKey == "") || ((s.Type == "http_user_api" || s.Type == "user_api_proxy") && s.JWTSecret == "") {
 			continue
+		}
+		if s.Type == "http_admin_api" {
+			if !database {
+				// As start-up logs it (startDynamicHTTPAdminAPIServer).
+				if c.HasPools() {
+					warn("Server %s (type: %s): no database on this node; account endpoints are forwarded to the Admin API on the backends of the account's pool (%s), the other database endpoints answer 503", s.Name, s.Type, strings.Join(c.PoolNames(), ", "))
+				} else {
+					warn("Server %s (type: %s): no database on this node; only the endpoints that read this node's memory are served, the others answer 503", s.Name, s.Type)
+				}
+			} else if !c.HasMailBackend() {
+				warn("Server %s (type: %s): no upload worker on this node (no imap, pop3 or lmtp server), POST /admin/mail/deliver will answer 503", s.Name, s.Type)
+			}
 		}
 		switch s.Type {
 		case "http_admin_api", "http_user_api":
@@ -193,8 +201,6 @@ func (c *Config) Warnings() []string {
 	if userAPI && !c.NeedsS3() {
 		warn("User API: no [s3] configured on this node; message bodies (/user/messages/{id}/body and /raw) cannot be served")
 	}
-	// The database connection is opened for the servers that query it (DatabaseUser).
-	database := c.DatabaseUser() != nil
 	if proxy && !database {
 		warn("Backend maintenance is not honored on this node: proxies read the maintenance list from the database, which no server on this node connects to")
 	}

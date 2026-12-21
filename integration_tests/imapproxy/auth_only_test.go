@@ -72,7 +72,7 @@ func TestIMAPProxyAuthOnlyMode(t *testing.T) {
 	// Set up IMAP proxy with auth-only remotelookup
 	proxyAddress := common.GetRandomAddress(t)
 	proxy := setupIMAPProxyWithAuthOnly(t, backendServer1.ResilientDB, proxyAddress,
-		[]string{backendServer1.Address, backendServer2.Address}, remotelookupServer.URL)
+		[]string{backendServer1.Address, backendServer2.Address}, remotelookupServer.URL+"/?email=$email")
 	defer proxy.Close()
 
 	// Test 1: First login - should authenticate via remotelookup, route via consistent hash/round-robin

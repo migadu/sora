@@ -86,7 +86,7 @@ addr = "127.0.0.1:0"
 
 [server.remote_lookup]
 enabled = true
-url = "https://lookup.example.com/lookup"
+url = "https://lookup.example.com/lookup?email=$email"
 auth_token = "example-lookup-token"
 `)
 	for _, format := range []string{"toml", "json"} {

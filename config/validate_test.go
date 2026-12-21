@@ -170,6 +170,7 @@ func TestConfigValidateDatabaseAndS3(t *testing.T) {
 	const imapProxy = "\n[[server]]\ntype = \"imap_proxy\"\nname = \"imap-proxy\"\naddr = \"127.0.0.1:1143\"\nremote_addrs = [\"192.0.2.10:143\"]\n"
 	const remoteLookup = "\n[server.remote_lookup]\nenabled = true\nurl = \"https://lookup.example.com/lookup?email=$email\"\n"
 	const metrics = "\n[[server]]\ntype = \"metrics\"\nname = \"metrics\"\naddr = \"127.0.0.1:9090\"\n"
+	const adminAPI = "\n[[server]]\ntype = \"http_admin_api\"\nname = \"admin\"\naddr = \"127.0.0.1:8080\"\napi_key = \"0123456789abcdef0123\"\n"
 	type problem struct{ section, err string } // err: a substring of the problem's error
 	tests := []struct {
 		name    string
@@ -212,6 +213,18 @@ func TestConfigValidateDatabaseAndS3(t *testing.T) {
 		{name: "proxy with a remote lookup for every user", content: "[s3]\ntimeout = \"soon\"\n" + imapProxy + remoteLookup},
 		{name: "proxy with a remote lookup and local users", content: imapProxy + remoteLookup + "lookup_local_users = true\n",
 			want: []problem{{"[database]", `server "imap-proxy" (imap_proxy) needs the database`}}},
+		// The Admin API manages the accounts in the database, unless its own remote lookup
+		// answers for every user: then it serves what the node holds in memory and answers
+		// 503 for the rest.
+		{name: "Admin API without a database", content: adminAPI,
+			want: []problem{{"[database]", `server "admin" (http_admin_api) needs the database`}}},
+		{name: "Admin API with a remote lookup for every user", content: adminAPI + remoteLookup},
+		{name: "Admin API with a remote lookup and local users", content: adminAPI + remoteLookup + "lookup_local_users = true\n",
+			want: []problem{{"[database]", `server "admin" (http_admin_api) needs the database`}}},
+		{name: "Admin API with a disabled remote lookup", content: adminAPI + "\n[server.remote_lookup]\nenabled = false\nurl = \"https://lookup.example.com/lookup?email=$email\"\n",
+			want: []problem{{"[database]", `server "admin" (http_admin_api) needs the database`}}},
+		{name: "Admin API with a plain-HTTP remote lookup", content: adminAPI + "\n[server.remote_lookup]\nenabled = true\nurl = \"http://lookup.example.com/lookup?email=$email\"\n",
+			want: []problem{{"server 'admin'", "remote_lookup.url must use https://"}}},
 		{name: "metrics only", content: metrics},
 		{name: "disabled mail backend", content: metrics + "\n[[server]]\nenabled = false\ntype = \"imap\"\nname = \"imap\"\naddr = \"127.0.0.1:143\"\n"},
 	}

@@ -74,6 +74,51 @@ components:
               summary: Client address not in allowed_hosts
               value:
                 error: "Host not allowed"
+    AccountNotServed:
+      description: >-
+        This node has no database and cannot forward the account to the Admin API on
+        the backends of its pool: the node has no [[pool]] blocks ("Not available on
+        this node: no database"), or the remote lookup gives no answer or routes the
+        account to no pool of this node ("Cannot route the account: ...").
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "Not available on this node: no database"
+    PoolAdminAPIFailed:
+      description: >-
+        Only on an Admin API without a database: the Admin API on no backend of the
+        account's pool could be reached, or it refused the key (the client's, or the
+        pool's admin_api_key) or this node's address (401 or 403 there).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "Admin API of pool \"pool-a\" unreachable"
+    ForwardedBodyTooLarge:
+      description: >-
+        Only on an Admin API without a database: the request body is larger than the
+        1 MiB it forwards.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "Request body too large"
+    NoDatabase:
+      description: >-
+        This node has no database: its Admin API has its own remote_lookup with
+        lookup_local_users = false, and no other server on the node needs one. Only the
+        endpoints that read the node's memory are served. No Retry-After: waiting does not
+        give the node a database.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "Not available on this node: no database"
 
   # Reusable schemas
   schemas:
@@ -1064,6 +1109,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /usage/accounts:
     get:
@@ -1159,6 +1206,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
   /accounts:
     post:
       tags:
@@ -1174,6 +1223,17 @@ paths:
         Provide a `credentials` array. Each object in the array defines a credential with its own email, password/hash, and primary status. Use this for advanced scenarios where an account needs multiple login credentials.
         - Exactly one credential in the array must have `is_primary: true`.
         - When using the `credentials` array, the top-level `email`, `password`, and `password_hash` fields must be omitted.
+      parameters:
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Required on an Admin API without a database (ignored on one with a
+            database): the [[pool]] whose Admin API creates the account. It is never
+            the default pool unnamed. When the remote lookup already routes one of the
+            account's addresses, it must name that pool. See ADMIN_API.md section 2.2.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -1272,12 +1332,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /accounts/{email}:
     get:
@@ -1292,6 +1358,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: Account details.
@@ -1315,12 +1392,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
     put:
       tags:
         - Account Management
@@ -1343,6 +1426,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -1399,12 +1493,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
     delete:
       tags:
         - Account Management
@@ -1427,6 +1527,17 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: Account soft-deleted successfully.
@@ -1477,12 +1588,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /accounts/{email}/restore:
     post:
@@ -1497,6 +1614,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: Account restored successfully.
@@ -1528,12 +1656,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /accounts/{email}/exists:
     get:
@@ -1548,6 +1682,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: Existence status.
@@ -1565,12 +1710,18 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /accounts/{email}/quota:
     get:
@@ -1585,6 +1736,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: The account's limit and usage.
@@ -1608,12 +1770,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
     put:
       tags:
         - Account Management
@@ -1626,6 +1794,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -1675,12 +1854,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /accounts/{email}/messages/deleted:
     get:
@@ -1728,6 +1913,17 @@ paths:
             minimum: 1
             maximum: 1000
             default: 100
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: List of deleted messages.
@@ -1783,12 +1979,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /accounts/{email}/messages/restore:
     post:
@@ -1818,6 +2020,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -1878,12 +2091,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /accounts/{email}/credentials:
     get:
@@ -1899,6 +2118,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: The account's credentials.
@@ -1935,12 +2165,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
     post:
       tags:
         - Account Management
@@ -1961,6 +2197,17 @@ paths:
           schema:
             type: string
             format: email
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -2035,12 +2282,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /credentials/{email}:
     get:
@@ -2056,6 +2309,17 @@ paths:
             type: string
             format: email
           description: The email address (credential) to get details for
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: Detailed credential information.
@@ -2079,12 +2343,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
     delete:
       tags:
         - Credential Management
@@ -2101,6 +2371,17 @@ paths:
             type: string
             format: email
           description: The email address of the credential to delete.
+        - name: pool
+          in: query
+          required: false
+          description: >-
+            Only on an Admin API without a database: the [[pool]] whose Admin API
+            receives the request for an account the remote lookup does not route (one it
+            does not know or refuses), and then required. For an account it routes it may
+            be left out, and must name the pool the lookup routes to. See ADMIN_API.md
+            section 2.2.
+          schema:
+            type: string
       responses:
         '200':
           description: Credential deleted successfully.
@@ -2130,12 +2411,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/ForwardedBodyTooLarge'
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '502':
+          $ref: '#/components/responses/PoolAdminAPIFailed'
+        '503':
+          $ref: '#/components/responses/AccountNotServed'
 
   /connections:
     get:
@@ -2207,16 +2494,15 @@ paths:
         Kicks the account on this node's connection trackers (or on those of one protocol)
         and broadcasts the kick to the cluster, where each node ends the account's sessions
         and drops its cached logins.
-        The account is kicked by its database account ID and by the ID derived from each
-        of its database addresses: a proxy keys a session that remote lookup authenticated
-        by the ID derived from the address the lookup answered, also when the database holds the
-        account. An address the database does not know (a lookup service's own account) is
-        kicked by the ID derived from it. If the lookup service answered with an address
-        the database does not hold for the account, kicking another address of the account
-        does not reach that session. Kick the lookup service's answered address explicitly
-        to reach it. When the database cannot be asked, nothing is kicked and the
-        answer is 500. The response does not count sessions: they end within seconds, as
-        each node applies the kick.
+        The kick targets the database account ID and the IDs derived from the submitted
+        address, the remote lookup answer and the account's database credentials.
+        When the database does not know an alias, Sora checks the answered address too.
+        If the lookup refuses or no longer knows an alias, Sora checks the selected
+        proxies' local login caches for a previous mapping. Conflicting mappings or
+        an address unknown to the database, caches and trackers give 500 in this case.
+        During a lookup outage the database must know the submitted address.
+        A failed database query or unresolved account gives 500 before any kick.
+        The response does not count sessions. Peers apply the kick asynchronously.
       requestBody:
         required: true
         content:
@@ -2264,8 +2550,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            The address belongs to different accounts: the database has it as a credential of
+            one account and the remote lookup answers another, or two proxies' cached logins
+            name different accounts. Nothing is kicked; kick each account by its own address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
-          description: The database cannot resolve the address (nothing was kicked), or the kick could not be issued on any tracker.
+          description: Account resolution failed before any kick, or the kick could not be issued on any tracker.
           content:
             application/json:
               schema:
@@ -2282,7 +2577,12 @@ paths:
       tags:
         - Connection Management
       summary: Get connections for a specific user
-      description: Entries from this node's connection trackers, one per tracked account ID and tracker. A remote lookup service that answers different addresses of the account can produce multiple tracked IDs and entries for it. The address is resolved to its account in the database, as /connections/kick resolves it, so the account is found under any of its addresses. An entry whose email is any address of the account (case-insensitively) is listed too, which is how a session a proxy authenticated through remote lookup (keyed by an ID derived from the address the lookup answered) is found; an address unknown to the database lists the entries whose email is that address. Unlike /connections, a tracker that knows the account only through gossip is listed too, with local_count 0.
+      description: |
+        One entry per tracked account ID and tracker, including sessions known only
+        through gossip (local_count 0). Sora resolves the account as for /connections/kick,
+        including remote aliases and previous cached mappings after a refusal or miss.
+        Entries match by database account ID or by any known address, ignoring case.
+        If resolution fails, the response includes only the entries Sora can identify.
       parameters:
         - name: email
           in: path
@@ -2324,6 +2624,15 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: >-
+            The address belongs to different accounts: the database has it as a credential of
+            one account and the remote lookup answers another, or two proxies' cached logins
+            name different accounts. Nothing is listed; list each account by its own address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '500':
           description: Internal server error.
           content:
@@ -2815,6 +3124,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /cache/purge:
     post:
@@ -2906,6 +3217,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /uploader/failed:
     get:
@@ -2960,6 +3273,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /auth/stats:
     get:
@@ -3125,6 +3440,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /health/servers/{hostname}:
     get:
@@ -3163,6 +3480,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /health/servers/{hostname}/components/{component}:
     get:
@@ -3210,6 +3529,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /proxy/backends:
     get:
@@ -3380,6 +3701,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /mailboxes/acl/revoke:
     post:
@@ -3457,6 +3780,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /mailboxes/acl:
     get:
@@ -3533,6 +3858,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/NoDatabase'
 
   /mail/deliver:
     post:
@@ -3665,7 +3992,9 @@ paths:
             Not deliverable now; retry after the Retry-After header. Sent when this backend is in
             maintenance or this node has no upload worker (no imap, pop3 or lmtp server
             configured), both with an Error body, and when the only recipient failed for a
-            server-side reason (DeliverMailResponse with transient set on the recipient).
+            server-side reason (DeliverMailResponse with transient set on the recipient). On a
+            node without a database it is the NoDatabase answer instead, without Retry-After:
+            `{"error": "Not available on this node: no database"}`.
           headers:
             Retry-After:
               schema:
