@@ -239,6 +239,20 @@ timeout = "5s"
 		}
 	})
 
+	t.Run("deletion by a secondary credential ends the primary session", func(t *testing.T) {
+		primary := "primary-" + anna
+		secondary := "other-" + anna
+		admin.expect(http.MethodPost, "/admin/accounts?pool=pool-a", map[string]string{"email": primary, "password": password}, http.StatusCreated, nil)
+		lookup.set(primary, map[string]any{"address": primary, "password_hash": string(hash), "pool": "pool-a"})
+		admin.expect(http.MethodPost, "/admin/accounts/"+primary+"/credentials", map[string]string{"email": secondary, "password": password}, http.StatusCreated, nil)
+
+		c := imapSession(t, imapAddr, primary, password)
+		defer c.Close()
+		// The lookup knows only the primary. The database accepts either credential.
+		admin.expect(http.MethodDelete, "/admin/accounts/"+secondary+"?pool=pool-a", nil, http.StatusOK, nil)
+		waitClosed(t, c, "the primary session after deletion by secondary credential")
+	})
+
 	t.Run("a pool whose backend's Admin API cannot be reached is a 502", func(t *testing.T) {
 		adminB.stop()
 		admin.expect(http.MethodGet, "/admin/accounts/"+bob, nil, http.StatusBadGateway, nil)

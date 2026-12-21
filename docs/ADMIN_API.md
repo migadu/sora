@@ -222,7 +222,7 @@ address, as a proxy does at login, and forwards where the proxies route the acco
 | Lookup answer | Pool |
 |---|---|
 | `200` with `pool` | That pool. |
-| `200` with `server` | The pool whose `backends` hold that host; that backend is asked first. In no pool, or in several: `503`. |
+| `200` with `server` | The pool whose `backends` hold that server: the backend written with its host and port, else its host; that backend is asked first. In no pool, or in several: `503`. |
 | `200` with neither | The default pool, where the proxies route the account's logins. |
 | `404`, `3xx`, `401`, `403` (an account the lookup does not know or refuses) | The pool the request names with `?pool=<name>`. Without it: `400`; never the default pool. |
 | No answer (timeout, `5xx`, other `4xx`, open breaker) | None: `503 {"error":"Cannot route the account: remote lookup unavailable"}`. A change is never sent to a guessed installation. |
@@ -230,8 +230,10 @@ address, as a proxy does at login, and forwards where the proxies route the acco
 A creation asks the lookup too: when it already routes one of the new account's addresses,
 `?pool=` must name that pool. `?pool=` on an account the lookup routes must name the pool
 the lookup routes it to, or the request gets `400`. `POST /admin/accounts` with `credentials`
-asks the lookup about every address; addresses the lookup routes to different pools get
-`400`. A pool that is not declared gets `400 {"error":"unknown pool \"...\""}`.
+asks the lookup about every address, and `POST /admin/accounts/{email}/credentials` about the
+account's address and the one it adds; addresses the lookup routes to different pools get
+`400`, so an address is never added to an account in another pool than its logins go to. A
+pool that is not declared gets `400 {"error":"unknown pool \"...\""}`.
 
 **Which backend.** Every backend of the pool serves the account, as they share its database.
 The request goes to the server the lookup pins, else to the backend the account's address
@@ -243,10 +245,12 @@ database ([PROXY.md section 13](PROXY.md#13-proxy-nodes-and-the-database)).
 
 **Where on the backend.** The backend's host, at the Admin API port: the pool's
 `remote_ports.admin_api`, else this Admin API's `remote_port`, else the port this Admin API
-listens on. A port written on a backend (`"10.0.1.1:143"`) is its mail port and is not used.
-With the pool's `remote_tls = true` the request goes over TLS, its certificate checked as the
-pool's proxies check it: against `remote_tls_ca_file` (the system roots without one), for the
-name the backend is written with, unless `remote_tls_verify = false`. Without TLS the request
+listens on. A port written on a backend (`"10.0.1.1:143"`) is its mail port and is not used:
+two pools whose backends share a host on different mail ports need each their own
+`remote_ports.admin_api`, as one Admin API serves one installation. With the pool's
+`remote_tls = true` the request goes over TLS, its certificate checked as the pool's proxies
+check it: against `remote_tls_ca_file` (the system roots without one), for the name the backend
+is written with, unless `remote_tls_verify = false`. Without TLS the request
 crosses the network in plaintext, with the Admin API key and the passwords it sets: start-up
 warns about such a pool unless its backends are loopback addresses.
 
@@ -272,7 +276,14 @@ proxies as a local one: a deleted account (`DELETE /admin/accounts/{email}`, als
 `purge=true`) has its sessions ended, and a password change (`PUT /admin/accounts/{email}`) or
 a removed address (`DELETE /admin/credentials/{email}`) drops its cached logins. The account is
 named by the request's address and by the address the lookup answered for it, the one a proxy
-here keys its logins by. The backend's Admin API does the same on its own node.
+here keys its logins by, as the lookup wrote it. A deletion also names the account's other
+addresses: before it is forwarded, the pool's Admin API is asked for them
+(`GET /admin/accounts/{email}/credentials`, as the local handler reads them from the database
+first), so deleting the account through any of its addresses ends the sessions of all. Without
+that list (an error, or no answer within 30 seconds) the deletion still goes ahead, and ends the
+sessions of the addresses it knows. An internationalized domain counts in both spellings, its
+A-label and its U-label, as a lookup may answer with either. The backend's Admin API does the
+same on its own node.
 
 **Passwords.** The proxies on this node check passwords against the remote lookup, not against
 the installation's database. A password set through a forwarded request is the one in that
@@ -282,9 +293,10 @@ new account reaches clients through the proxies only once the lookup service kno
 
 **Validation.** At start-up, and in `sora-admin config validate`, `remote_ports.admin_api` must
 be a port from 1 to 65535, and an Admin API that forwards needs a port for every pool: one
-without `remote_ports.admin_api`, whose `addr` has no port (`:0`), needs `remote_port`. A pool's
-`admin_api_key` or `remote_ports.admin_api` on a node where no Admin API forwards is warned
-about.
+without `remote_ports.admin_api`, whose `addr` has no port (`:0`), needs `remote_port`. Two
+pools that would reach one Admin API, a backend host in both at the same Admin API port, are
+refused. A pool's `admin_api_key` or `remote_ports.admin_api` on a node where no Admin API
+forwards is warned about.
 
 ---
 
@@ -1181,9 +1193,11 @@ not parse gives `400`. Without trackers the answer is an empty list with a `note
 `server_addr` and `client_addr` are accepted and ignored.
 
 Backends track sessions by database account ID. Proxies track remote logins by an ID derived
-from the address the lookup returned. Sora kicks both kinds of ID, including the IDs derived
-from every credential of the database account. If only the lookup knows the alias, Sora checks
-its answer against the database too.
+from the address the lookup returned, as the lookup wrote it. Sora kicks both kinds of ID,
+including the IDs derived from every credential of the database account, and for an
+internationalized domain from both its spellings, the A-label (`xn--bcher-kva.example`) and the
+U-label (`bücher.example`). If only the lookup knows the alias, Sora checks its answer against
+the database too.
 
 With the Admin API's own [remote lookup](#21-without-a-database), a refused or removed alias
 can still name a session through an unexpired login on a selected proxy on this node, under

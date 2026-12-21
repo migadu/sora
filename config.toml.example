@@ -1708,7 +1708,8 @@ timeouts.min_bytes_per_minute = 512         # Slowloris guard (bytes/min, 0 = di
 # remote_tls_ca_file = "/etc/sora/sora0-ca.pem"  # private-CA / self-signed backends; default: system roots
 # On a node without a database, the Admin API forwards account requests (create, change, delete)
 # for this pool's accounts to the Admin API on its backends, with the remote_tls settings above and
-# the client's own key (docs/ADMIN_API.md 2.2). A port written on a backend is its mail port.
+# the client's own key (docs/ADMIN_API.md 2.2). A port written on a backend is its mail port:
+# pools whose backends share a host on different mail ports each need their own admin_api port.
 # remote_ports = { admin_api = 8080 }   # [OPTIONAL] default: the Admin API's remote_port, else its own port
 # admin_api_key = ""                    # [OPTIONAL] when this pool's Admin APIs take another api_key
 #

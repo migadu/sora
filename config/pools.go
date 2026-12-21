@@ -76,6 +76,12 @@ func BackendHost(addr string) string {
 	return host
 }
 
+// BackendHostPort is BackendHost with the port the address is written with, in decimal
+// without leading zeros; "" when it has none.
+func BackendHostPort(addr string) (host, port string) {
+	return poolBackendHost(addr)
+}
+
 // PoolProtocols are the keys of a pool's remote_ports for its proxies: the protocol of each
 // proxy server type, its type without the "_proxy" suffix (see PoolProtocol).
 var PoolProtocols = []string{"imap", "pop3", "managesieve", "lmtp", "user_api"}
@@ -238,6 +244,8 @@ func (c *Config) DefaultPool() *PoolConfig {
 //   - remote_ports names only PoolProtocols and admin_api, with ports from 1 to 65535;
 //   - remote_tls_use_starttls only comes with remote_tls;
 //   - at most one pool is the default;
+//   - an Admin API that forwards (AdminAPIForwards) has a port for every pool's Admin API,
+//     and no two pools reach one Admin API (checkAdminAPIEndpoints);
 //   - a proxy server lists remote_addrs OR the file declares pools, never both;
 //   - a proxy server has a remote_port when a pool backend is written without a port and
 //     its pool's remote_ports does not name the server's protocol;
@@ -331,12 +339,16 @@ func (c *Config) ValidatePools() error {
 	forwards := c.AdminAPIForwards()
 	for _, s := range c.GetAllServers() {
 		if s.Type == "http_admin_api" && forwards {
-			if _, err := s.AdminAPIBackendPort(); err != nil {
+			port, err := s.AdminAPIBackendPort()
+			if err != nil {
 				for i := range c.Pools {
 					if c.Pools[i].RemotePorts[AdminAPIPortKey] == 0 {
 						return fmt.Errorf("server %q: %w, and pool %q has no remote_ports.admin_api: set remote_port to the port of the Admin API on the pools' backends", s.Name, err, c.Pools[i].Name)
 					}
 				}
+			}
+			if err := c.checkAdminAPIEndpoints(port); err != nil {
+				return fmt.Errorf("server %q: %w", s.Name, err)
 			}
 		}
 		if !strings.HasSuffix(s.Type, "_proxy") {
@@ -360,6 +372,30 @@ func (c *Config) ValidatePools() error {
 			if s.RemoteLookup.ShouldLookupLocalUsers() {
 				return fmt.Errorf("server %q: lookup_local_users = true needs a pool with default = true to route local users into", s.Name)
 			}
+		}
+	}
+	return nil
+}
+
+// checkAdminAPIEndpoints refuses two pools whose account requests an Admin API on this
+// node would forward to one Admin API: a backend host in both pools (with different mail
+// ports) at the same Admin API port, the pools' remote_ports.admin_api, else port. That
+// Admin API serves one installation, so the other pool's requests would change accounts
+// in it.
+func (c *Config) checkAdminAPIEndpoints(port int) error {
+	endpoints := make(map[string]string) // host:port -> pool
+	for i := range c.Pools {
+		p := &c.Pools[i]
+		adminPort := p.RemotePorts[AdminAPIPortKey]
+		if adminPort == 0 {
+			adminPort = port
+		}
+		for _, b := range p.Backends {
+			endpoint := net.JoinHostPort(BackendHost(b), strconv.Itoa(adminPort))
+			if other, clash := endpoints[endpoint]; clash && other != p.Name {
+				return fmt.Errorf("pools %q and %q would both forward Admin API requests to %s: give each pool remote_ports.admin_api, the port of its own backends' Admin API", other, p.Name, endpoint)
+			}
+			endpoints[endpoint] = p.Name
 		}
 	}
 	return nil

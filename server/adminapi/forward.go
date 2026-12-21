@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -43,6 +44,9 @@ const (
 	// backendDownFor is how long a backend that could not be reached is tried after the
 	// pool's others.
 	backendDownFor = 30 * time.Second
+	// forwardCredentialsTimeout bounds the listing of an account's addresses before it is
+	// deleted: past it, the deletion goes ahead without them.
+	forwardCredentialsTimeout = 30 * time.Second
 )
 
 // poolBackends is one [[pool]] as the account requests are forwarded to it: the Admin
@@ -51,6 +55,7 @@ type poolBackends struct {
 	name      string
 	isDefault bool
 	hosts     []string // config.BackendHost of every backend, each once: the Admin API runs on each
+	ported    []string // host:port of each backend written with a port (config.BackendHostPort)
 	port      int      // the backends' Admin API port: remote_ports.admin_api, else the server's
 	scheme    string   // "https" with the pool's remote_tls, else "http"
 	apiKey    string   // the pool's admin_api_key; "" sends the client's own key
@@ -59,9 +64,12 @@ type poolBackends struct {
 
 // newPoolBackends builds the forwarding targets from the [[pool]] blocks. A port written
 // on a backend is its mail port: the Admin API is reached at the pool's
-// remote_ports.admin_api, else at port (ServerOptions.BackendPort).
+// remote_ports.admin_api, else at port (ServerOptions.BackendPort). Two pools never
+// reach one Admin API (config.ValidatePools refuses it as well): it serves one
+// installation, and the other pool's requests would change accounts there.
 func (s *Server) newPoolBackends(pools []config.PoolConfig, port int) ([]poolBackends, error) {
 	out := make([]poolBackends, 0, len(pools))
+	endpoints := make(map[string]string) // host:port -> pool
 	for _, p := range pools {
 		target := poolBackends{name: p.Name, isDefault: p.Default, port: p.RemotePorts[config.AdminAPIPortKey], scheme: "http", apiKey: p.AdminAPIKey}
 		if target.port == 0 {
@@ -71,9 +79,22 @@ func (s *Server) newPoolBackends(pools []config.PoolConfig, port int) ([]poolBac
 			return nil, fmt.Errorf("[[pool]] %q: no port for the Admin API on its backends: set remote_ports.admin_api, or remote_port on the Admin API", p.Name)
 		}
 		for _, b := range p.Backends {
-			if host := config.BackendHost(b); host != "" && !slices.Contains(target.hosts, host) {
-				target.hosts = append(target.hosts, host)
+			host, mailPort := config.BackendHostPort(b)
+			if host == "" {
+				continue
 			}
+			if mailPort != "" {
+				target.ported = append(target.ported, net.JoinHostPort(host, mailPort))
+			}
+			if slices.Contains(target.hosts, host) {
+				continue
+			}
+			endpoint := net.JoinHostPort(host, strconv.Itoa(target.port))
+			if other, clash := endpoints[endpoint]; clash {
+				return nil, fmt.Errorf("[[pool]] %q: its backends' Admin API at %s is pool %q's too: give each pool remote_ports.admin_api, the port of its own backends' Admin API", p.Name, endpoint, other)
+			}
+			endpoints[endpoint] = p.Name
+			target.hosts = append(target.hosts, host)
 		}
 		if p.RemoteTLS {
 			target.scheme = "https"
@@ -218,7 +239,17 @@ func (s *Server) forwardAccount(w http.ResponseWriter, r *http.Request, effect f
 		authorization = "Bearer " + pool.apiKey
 	}
 
-	resp, backend, err := s.sendToPool(r, pool, s.backendOrder(pool, pinned, addresses[0]), target, authorization, body)
+	// The account's sessions are held under every address it signs in with, and the
+	// account is deleted through any one of them: learn the others first, as the
+	// local handler reads them from the database before it deletes.
+	var credentials []string
+	if effect == effectEndSessions {
+		credentials = s.forwardedCredentials(r.Context(), pool, s.backendOrder(pool, pinned, addresses[0]), addresses[0], authorization)
+	}
+
+	// Ordered after the listing, which may have found a backend down.
+	hosts := s.backendOrder(pool, pinned, addresses[0])
+	resp, backend, err := s.sendToPool(r.Context(), pool, hosts, r.Method, target, r.Header.Get("Content-Type"), authorization, body)
 	if err != nil {
 		logger.Warn("HTTP API: No Admin API of the pool answered", "name", s.name, "pool", pool.name, "error", err)
 		s.writeError(w, http.StatusBadGateway, fmt.Sprintf("Admin API of pool %q unreachable", pool.name))
@@ -246,24 +277,63 @@ func (s *Server) forwardAccount(w http.ResponseWriter, r *http.Request, effect f
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		s.applyForwardedChange(effect, addresses[0], answered)
+		s.applyForwardedChange(effect, addresses[0], append([]string{answered}, credentials...))
 	}
 }
 
-// sendToPool sends the request to the Admin API on the first of hosts that can be
+// forwardedCredentials asks the pool's Admin API for the addresses of the account
+// address names (GET /admin/accounts/{email}/credentials). It returns nil when it gets
+// no list: the change is forwarded all the same, and only the sessions of the addresses
+// already known end, as when the local handler cannot resolve the account.
+func (s *Server) forwardedCredentials(ctx context.Context, pool *poolBackends, hosts []string, address, authorization string) []string {
+	ctx, cancel := context.WithTimeout(ctx, forwardCredentialsTimeout)
+	defer cancel()
+	resp, backend, err := s.sendToPool(ctx, pool, hosts, http.MethodGet, "/admin/accounts/"+url.PathEscape(address)+"/credentials", "", authorization, nil)
+	if err != nil {
+		logger.Warn("HTTP API: Cannot list the account's addresses; only the sessions of those already known end", "name", s.name, "pool", pool.name, "email", address, "error", err)
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil // the change gets the same answer
+	}
+	var list struct {
+		Credentials []struct {
+			Address string `json:"Address"` // db.Credential, without JSON tags
+		} `json:"credentials"`
+	}
+	if resp.StatusCode != http.StatusOK {
+		err = fmt.Errorf("status %d", resp.StatusCode)
+	} else {
+		err = json.NewDecoder(io.LimitReader(resp.Body, maxForwardedBody)).Decode(&list)
+	}
+	if err != nil {
+		logger.Warn("HTTP API: Cannot list the account's addresses; only the sessions of those already known end", "name", s.name, "pool", pool.name, "backend", backend, "email", address, "error", err)
+		return nil
+	}
+	credentials := make([]string, 0, len(list.Credentials))
+	for _, c := range list.Credentials {
+		if c.Address != "" {
+			credentials = append(credentials, c.Address)
+		}
+	}
+	return credentials
+}
+
+// sendToPool sends a request to the Admin API on the first of hosts that can be
 // connected to, and returns its answer and the backend that gave it. A backend that
 // cannot be connected to never got the request, and the next one is tried; once a
 // request is sent it is never sent again, as it may have changed the account.
-func (s *Server) sendToPool(r *http.Request, pool *poolBackends, hosts []string, target, authorization string, body []byte) (*http.Response, string, error) {
+func (s *Server) sendToPool(ctx context.Context, pool *poolBackends, hosts []string, method, target, contentType, authorization string, body []byte) (*http.Response, string, error) {
 	var errs []error
 	for _, host := range hosts {
 		backend := net.JoinHostPort(host, strconv.Itoa(pool.port))
-		upstream, err := http.NewRequestWithContext(r.Context(), r.Method, pool.scheme+"://"+backend+target, bytes.NewReader(body))
+		upstream, err := http.NewRequestWithContext(ctx, method, pool.scheme+"://"+backend+target, bytes.NewReader(body))
 		if err != nil {
 			return nil, backend, err
 		}
-		if ct := r.Header.Get("Content-Type"); ct != "" {
-			upstream.Header.Set("Content-Type", ct)
+		if contentType != "" {
+			upstream.Header.Set("Content-Type", contentType)
 		}
 		if authorization != "" {
 			upstream.Header.Set("Authorization", authorization)
@@ -275,7 +345,7 @@ func (s *Server) sendToPool(r *http.Request, pool *poolBackends, hosts []string,
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", backend, err))
 		var dial *net.OpError
-		if !errors.As(err, &dial) || dial.Op != "dial" || r.Context().Err() != nil {
+		if !errors.As(err, &dial) || dial.Op != "dial" || ctx.Err() != nil {
 			return nil, backend, errors.Join(errs...)
 		}
 		s.markBackendDown(backend)
@@ -335,12 +405,23 @@ func (s *Server) markBackendUp(backend string) {
 }
 
 // forwardedAccountAddresses returns the addresses that name the account of a request:
-// the {email} of its path, or for POST /admin/accounts the email of the body, or the
-// email of each of its credentials.
+// the {email} of its path, and for POST /admin/accounts/{email}/credentials the email of
+// the body, the address it adds; or for POST /admin/accounts the email of the body, or the
+// email of each of its credentials. The account is routed by all of them, so that an
+// address the lookup routes to another pool is never added to this one.
 func forwardedAccountAddresses(r *http.Request, body []byte) ([]string, error) {
 	var addresses []string
 	if email := r.PathValue("email"); email != "" {
 		addresses = []string{email}
+		if r.Method == http.MethodPost && r.Pattern == "/admin/accounts/{email}/credentials" {
+			var req AddCredentialRequest
+			if err := json.Unmarshal(body, &req); err != nil {
+				return nil, errors.New("Invalid JSON body")
+			}
+			if req.Email != "" {
+				addresses = append(addresses, req.Email)
+			}
+		}
 	} else {
 		var req CreateAccountRequest
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -437,11 +518,22 @@ func (s *Server) lookupAccountPool(ctx context.Context, address string) (pool, p
 	}
 	switch {
 	case info.ServerAddress != "":
-		host := config.BackendHost(info.ServerAddress)
+		// A host may be in several pools, on different mail ports: the backend written
+		// with the pinned port is the one, as for the proxies (PoolOfBackend).
+		host, port := config.BackendHostPort(info.ServerAddress)
 		var owners []string
-		for _, p := range s.pools {
-			if slices.Contains(p.hosts, host) {
-				owners = append(owners, p.name)
+		if port != "" {
+			for _, p := range s.pools {
+				if slices.Contains(p.ported, net.JoinHostPort(host, port)) {
+					owners = append(owners, p.name)
+				}
+			}
+		}
+		if len(owners) == 0 {
+			for _, p := range s.pools {
+				if slices.Contains(p.hosts, host) {
+					owners = append(owners, p.name)
+				}
 			}
 		}
 		if len(owners) != 1 {
@@ -485,15 +577,19 @@ func (s *Server) defaultPool() *poolBackends {
 
 // applyForwardedChange does on this node what the local handler does after a
 // successful change: a deleted account's sessions end, and a changed password or
-// a removed address drops the account's cached logins. The proxies here key a login
-// by the ID derived from the address the lookup answered, so that address counts.
-func (s *Server) applyForwardedChange(effect forwardedEffect, address, answered string) {
+// a removed address drops the account's cached logins. The account is named by the
+// request's address and by others: the address the lookup answered for it, which the
+// proxies here key its logins by in the spelling the lookup wrote it in, and for a
+// deletion the account's other addresses.
+func (s *Server) applyForwardedChange(effect forwardedEffect, address string, others []string) {
 	if effect == effectNone {
 		return
 	}
 	a := sessionAccount{addresses: []string{address}}
-	if answered != "" && !sameAddress(answered, address) {
-		a.addresses = append(a.addresses, answered)
+	for _, other := range others {
+		if other != "" {
+			a.addresses = append(a.addresses, other)
+		}
 	}
 	if effect == effectEndSessions {
 		s.endAccountSessions(a.ids(), address)

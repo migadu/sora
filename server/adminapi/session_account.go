@@ -12,6 +12,7 @@ import (
 	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
+	"golang.org/x/net/idna"
 )
 
 // A backend tracks the database ID. A proxy tracks an ID derived from the
@@ -59,12 +60,34 @@ func (a sessionAccount) ids() []int64 {
 		ids = append(ids, a.databaseID)
 	}
 	for _, address := range a.addresses {
-		id := proxy.DeriveAccountIDFromEmail(address)
-		if !slices.Contains(ids, id) {
-			ids = append(ids, id)
+		for _, spelling := range idSpellings(address) {
+			id := proxy.DeriveAccountIDFromEmail(spelling)
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
 		}
 	}
 	return ids
+}
+
+// idSpellings are the spellings of address a proxy may derive an account ID from:
+// DeriveAccountIDFromEmail hashes the address the lookup answered as the lookup wrote
+// it, only lower-cased, and a lookup may write an internationalized domain as its
+// A-label ("xn--bcher-kva.example") or its U-label ("bücher.example"). The address
+// itself comes first, then its normalized form, then that with the domain's U-label.
+func idSpellings(address string) []string {
+	spellings := []string{address}
+	parsed, err := server.NewAddress(address)
+	if err != nil || parsed.HasSuffix() {
+		return spellings
+	}
+	spellings = append(spellings, parsed.FullAddress())
+	if domain := parsed.Domain(); strings.Contains(domain, "xn--") {
+		if unicode, err := idna.Lookup.ToUnicode(domain); err == nil && unicode != domain {
+			spellings = append(spellings, parsed.LocalPart()+"@"+unicode)
+		}
+	}
+	return spellings
 }
 
 func (a sessionAccount) matches(conn server.UserConnectionInfo) bool {

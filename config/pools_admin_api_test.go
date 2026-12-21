@@ -148,3 +148,49 @@ func TestAdminAPIRemotePortIsRead(t *testing.T) {
 		t.Errorf("Validate = %v, want an invalid remote_port refused", err)
 	}
 }
+
+func TestForwardingPoolsWithSameAdminEndpoint(t *testing.T) {
+	const pools = `
+[[pool]]
+name = "a"
+backends = ["10.0.0.1:1143"]
+[[pool]]
+name = "b"
+backends = ["10.0.0.1:2143"]
+`
+	cfg, err := loadPoolsConfig(t, pools+adminAPIServer+adminAPILookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidatePools(); err == nil {
+		t.Error("both pools forward to 10.0.0.1:8080 without a distinct Admin API port")
+	} else if !strings.Contains(err.Error(), `pools "a" and "b" would both forward Admin API requests to 10.0.0.1:8080`) {
+		t.Errorf("ValidatePools = %v, want an error naming both pools and the endpoint", err)
+	}
+
+	// Each pool's own Admin API port tells them apart; one port of the Admin API's may
+	// stay for one of them.
+	for _, ports := range [][2]string{{"8081", "8082"}, {"", "8082"}} {
+		pools := "[[pool]]\nname = \"a\"\nbackends = [\"10.0.0.1:1143\"]\n"
+		if ports[0] != "" {
+			pools += "remote_ports = { admin_api = " + ports[0] + " }\n"
+		}
+		pools += "[[pool]]\nname = \"b\"\nbackends = [\"10.0.0.1:2143\"]\nremote_ports = { admin_api = " + ports[1] + " }\n"
+		cfg, err := loadPoolsConfig(t, pools+adminAPIServer+adminAPILookup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.ValidatePools(); err != nil {
+			t.Errorf("admin_api ports %v: ValidatePools = %v, want the distinct Admin APIs accepted", ports, err)
+		}
+	}
+
+	// Without an Admin API that forwards, the pools' backends may share a host.
+	cfg, err = loadPoolsConfig(t, pools+imapProxyNode+adminAPILookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidatePools(); err != nil {
+		t.Errorf("proxies only: ValidatePools = %v, want one pool per mail port on one host accepted", err)
+	}
+}
