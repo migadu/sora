@@ -882,10 +882,10 @@ func TestInsertMessageFromImporter_DuplicateExpungedUID(t *testing.T) {
 	err = tx2.Commit(ctx)
 	require.NoError(t, err)
 
-	// 3. Try to import the SAME preserved UID (97) but from a different message
-	// The deduplication logic will NOT see the first message because it checks expunged_at IS NULL.
-	// We expect the unique constraint idx_messages_mailbox_id_uid to catch it
-	// and cleanly return consts.ErrDBUniqueViolation, instead of failing the import.
+	// 3. Import a different message with the SAME preserved UID (97).
+	// The deduplication does not see the first message (it checks expunged_at IS NULL),
+	// but its row still holds UID 97 until the cleaner purges it. The new message is
+	// stored under the next free UID instead of being refused.
 	tx3, err := db.WritePool.Begin(ctx)
 	require.NoError(t, err)
 	defer tx3.Rollback(ctx)
@@ -905,18 +905,11 @@ func TestInsertMessageFromImporter_DuplicateExpungedUID(t *testing.T) {
 		PreservedUIDValidity: &uidVal,
 	}
 
-	_, _, err = db.InsertMessageFromImporter(ctx, tx3, options2)
-
-	require.Error(t, err, "Second insert using an already-used UID must fail constraint")
-	// A taken UID is reported as ErrUIDConflict — distinct from ErrDBUniqueViolation,
-	// which callers treat as "this message is already there" and skip. Here the message
-	// was NOT stored, so the importer must record it as failed, not as a duplicate.
-	require.ErrorIs(t, err, consts.ErrUIDConflict,
-		"Expected ErrUIDConflict (reported as a failed import), but got a hard error")
-	require.NotErrorIs(t, err, consts.ErrDBUniqueViolation,
-		"a UID conflict must not look like a duplicate message the importer may skip")
-
-	// The defer tx3.Rollback(ctx) will handle cleaning up the aborted transaction.
+	_, uid2, err := db.InsertMessageFromImporter(ctx, tx3, options2)
+	require.NoError(t, err, "a message whose preserved UID is taken must still be imported")
+	require.NoError(t, tx3.Commit(ctx))
+	assert.Equal(t, int64(98), uid2, "the message gets the next free UID")
+	assert.Nil(t, options2.PreservedUID, "PreservedUID is cleared to tell the caller the UID was not kept")
 }
 
 func TestInsertMessagesBatch_LargeVolume(t *testing.T) {

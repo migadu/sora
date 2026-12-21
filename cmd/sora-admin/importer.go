@@ -162,7 +162,11 @@ type Importer struct {
 	importedMessages int64
 	skippedMessages  int64
 	failedMessages   int64
-	startTime        time.Time
+	// newUIDMessages counts imported messages that had a UID to preserve and were
+	// stored under a new one: the mailbox has another UIDVALIDITY, or already has
+	// that UID.
+	newUIDMessages int64
+	startTime      time.Time
 
 	failedPathsMutex sync.Mutex
 	failedPaths      []failedImport
@@ -1033,6 +1037,9 @@ func (i *Importer) printSummary() error {
 	fmt.Printf("  Imported:          %d\n", i.importedMessages)
 	fmt.Printf("  Skipped:           %d\n", i.skippedMessages)
 	fmt.Printf("  Failed:            %d\n", i.failedMessages)
+	if n := atomic.LoadInt64(&i.newUIDMessages); n > 0 {
+		fmt.Printf("  Imported with a new UID: %d (UID not preserved; clients download these again)\n", n)
+	}
 	i.printSieveOutcome()
 	fmt.Printf("  Duration:          %s\n", duration.Round(time.Second))
 	if i.importedMessages > 0 {
@@ -2440,7 +2447,22 @@ func (i *Importer) syncMailboxUIDs(mailboxID int64, name string, list *DovecotUI
 		if errors.Is(err, pgx.ErrNoRows) {
 			return consts.ErrMailboxNotFound
 		}
-		if err != nil || current == list.UIDValidity {
+		if err != nil {
+			return err
+		}
+		if current == list.UIDValidity {
+			// The mailbox already has Dovecot's UIDVALIDITY, from an earlier import.
+			// Keep its highest UID at or above Dovecot's: a message that cannot keep
+			// its UID (not in the uidlist, or its UID is taken) then gets one above
+			// every UID the uidlist may still bring, instead of taking the UID of a
+			// message imported later.
+			if i.options.DryRun {
+				return nil
+			}
+			_, err := tx.Exec(i.ctx, `
+				UPDATE mailboxes SET highest_uid = GREATEST(highest_uid, $2)
+				WHERE id = $1 AND deleted_at IS NULL AND highest_uid < $2
+			`, mailboxID, highest)
 			return err
 		}
 
@@ -3097,6 +3119,14 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 		opt  *db.InsertMessageOptions
 		hash string
 		path string
+		// hadUID: the message had a UID to preserve. The insert clears
+		// opt.PreservedUID when it stores the message under a new one.
+		hadUID bool
+	}
+	countNewUID := func(gm groupedMsg) {
+		if gm.hadUID && gm.opt.PreservedUID == nil {
+			atomic.AddInt64(&i.newUIDMessages, 1)
+		}
 	}
 
 	mailboxGroups := make(map[string][]groupedMsg)
@@ -3160,9 +3190,10 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 			mailboxOrder = append(mailboxOrder, up.msg.mailbox)
 		}
 		mailboxGroups[up.msg.mailbox] = append(mailboxGroups[up.msg.mailbox], groupedMsg{
-			opt:  opt,
-			hash: up.msg.hash,
-			path: up.msg.path,
+			opt:    opt,
+			hash:   up.msg.hash,
+			path:   up.msg.path,
+			hadUID: opt.PreservedUID != nil,
 		})
 	}
 
@@ -3249,6 +3280,7 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 							continue
 						}
 						inserted = append(inserted, markedMessage{hash: gm.hash, mailbox: mailboxName, path: gm.path})
+						countNewUID(gm)
 					}
 					continue
 				}
@@ -3262,6 +3294,7 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 				if remainingInserted[gm.hash] > 0 {
 					remainingInserted[gm.hash]--
 					inserted = append(inserted, markedMessage{hash: gm.hash, mailbox: mailboxName, path: gm.path})
+					countNewUID(gm)
 				} else {
 					present = append(present, markedMessage{hash: gm.hash, mailbox: mailboxName, path: gm.path})
 				}
@@ -3272,8 +3305,9 @@ func (i *Importer) insertBatchToDB(ctx context.Context, uploaded []uploadedMsg) 
 	return inserted, present, nil
 }
 
-// uidConflictReason is the failure reason of a message whose preserved UID the
-// target mailbox already uses.
+// uidConflictReason is the failure reason of a message whose insert hit the unique
+// index on (mailbox_id, uid). A preserved UID the mailbox already has is not such a
+// failure: the insert gives that message the next free UID (db.assignMessageUID).
 const uidConflictReason = "preserved UID already in use in the target mailbox (re-run without --preserve-uids to import it)"
 
 // batchUIDConflictError ends a batch transaction at the message whose preserved UID
@@ -3309,6 +3343,8 @@ func (i *Importer) insertBatchToDBWithTransaction(ctx context.Context, uploaded 
 	// Stage dedup skips until tx.Commit and markBatchInSQLite succeed: if the batch
 	// aborts, processBatch records and counts the entire uploaded slice as failed.
 	var skipped int64
+	// Likewise the messages stored under a new UID.
+	var newUIDs int64
 
 	// Track mailbox IDs for rollback compensation
 	var successList []struct {
@@ -3325,7 +3361,7 @@ func (i *Importer) insertBatchToDBWithTransaction(ctx context.Context, uploaded 
 		}
 
 		// Insert using the transaction handle (no retry wrapper - transaction handles atomicity)
-		_, _, err = database.InsertMessageFromImporter(ctx, tx, &db.InsertMessageOptions{
+		opt := &db.InsertMessageOptions{
 			AccountID:            user.AccountID(),
 			MailboxID:            mailbox.ID,
 			S3Domain:             user.Domain(),
@@ -3349,7 +3385,8 @@ func (i *Importer) insertBatchToDBWithTransaction(ctx context.Context, uploaded 
 			PreservedUID:         up.metadata.preservedUID,
 			PreservedUIDValidity: up.metadata.preservedUIDValidity,
 			FTSRetention:         i.options.FTSRetention,
-		})
+		}
+		_, _, err = database.InsertMessageFromImporter(ctx, tx, opt)
 
 		if err != nil {
 			if errors.Is(err, consts.ErrUIDConflict) {
@@ -3379,6 +3416,9 @@ func (i *Importer) insertBatchToDBWithTransaction(ctx context.Context, uploaded 
 			mailboxID: mailbox.ID,
 		})
 		successHashes = append(successHashes, markedMessage{hash: up.msg.hash, mailbox: up.msg.mailbox})
+		if up.metadata.preservedUID != nil && opt.PreservedUID == nil {
+			newUIDs++
+		}
 	}
 
 	// Commit the PostgreSQL transaction first
@@ -3413,6 +3453,7 @@ func (i *Importer) insertBatchToDBWithTransaction(ctx context.Context, uploaded 
 	if skipped > 0 {
 		atomic.AddInt64(&i.skippedMessages, skipped)
 	}
+	atomic.AddInt64(&i.newUIDMessages, newUIDs)
 
 	return successHashes, nil
 }
