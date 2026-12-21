@@ -47,20 +47,29 @@ func TestLMTP_SieveFileintoNeverFilesIntoInvalidNameMailbox(t *testing.T) {
 		{
 			name:       "create and redirect as in the script that stranded mail",
 			rows:       []string{""},
-			script:     `require ["fileinto", "mailbox"]; fileinto :create ""; redirect "` + target + `";`,
+			script:     `require ["fileinto", "mailbox", "variables"]; set "box" ""; fileinto :create "${box}"; redirect "` + target + `";`,
 			wantStored: []string{"INBOX"},
 			wantRelay:  []string{target},
 		},
 		{
 			name:       "fileinto without create",
 			rows:       []string{""},
-			script:     `require ["fileinto"]; fileinto "";`,
+			script:     `require ["fileinto", "variables"]; set "box" ""; fileinto "${box}";`,
 			wantStored: []string{"INBOX"},
 		},
 		{
 			name:       "copy is one copy in INBOX",
 			rows:       []string{""},
-			script:     `require ["fileinto", "copy"]; fileinto :copy "";`,
+			script:     `require ["fileinto", "copy", "variables"]; set "box" ""; fileinto :copy "${box}";`,
+			wantStored: []string{"INBOX"},
+		},
+		{
+			// go-sieve v1.5.6 refuses the literal when the script loads. A script
+			// stored before that is skipped whole, its redirect included, and the
+			// default script alone decides.
+			name:       "a stored script with the literal empty name does not load",
+			rows:       []string{""},
+			script:     `require ["fileinto", "mailbox"]; fileinto :create ""; redirect "` + target + `";`,
 			wantStored: []string{"INBOX"},
 		},
 		{

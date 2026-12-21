@@ -292,6 +292,10 @@ implicit keep (`fileinto` without `:copy`, `redirect` without `:copy`, `discard`
   same warning. This holds even when the account has a folder of that name: before v1.1.0 such
   folders could be created, and no mail client can open them. With `:create` a trailing `/` is
   dropped first, so `fileinto :create "Foo/"` files into `Foo`.
+- A script with a literal empty name, `fileinto "";`, does not compile: uploading it is refused
+  with `fileinto: mailbox name is empty`, and one stored by an earlier release is skipped whole
+  (see [section 6](#6-errors-limits-and-timeouts)). A name that only becomes empty when the
+  script runs, through a variable, is handled as above: the message goes to INBOX.
 - With `:create` (extension `mailbox`), Sora creates a missing folder, and any missing parent
   folders, and delivers into it. When the folder already exists, own or shared, `:create` is
   ignored and the message is filed exactly as without it. `:create` never creates a folder in the
