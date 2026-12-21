@@ -37,8 +37,8 @@ func (l unclassifiedErrorLookup) LookupUserRouteWithClientIP(context.Context, st
 
 func (unclassifiedErrorLookup) Close() error { return nil }
 
-// TestIMAPProxyUnclassifiedLookupErrorIsATemporaryFailure (#518): with
-// lookup_local_users = false the remote lookup is the only authority, so a lookup error
+// TestIMAPProxyUnclassifiedLookupErrorIsATemporaryFailure (#518): the
+// remote lookup is the only authority, so a lookup error
 // of any kind is a temporary failure (NO [UNAVAILABLE]), like an outage. An error the
 // proxy could not classify used to fall through to the database: on a node without one
 // the session panicked, on a node with one the user was logged in from it.
@@ -76,7 +76,7 @@ func TestIMAPProxyUnclassifiedLookupErrorIsATemporaryFailure(t *testing.T) {
 				authLimiter:                limiter,
 				positiveRevalidationWindow: 30 * time.Second,
 				rdb:                        c.rdb,
-				remotelookupConfig:         &config.RemoteLookupConfig{Enabled: true, LookupLocalUsers: false},
+				remotelookupConfig:         &config.RemoteLookupConfig{Enabled: true},
 			}
 
 			client, remote := net.Pipe()
@@ -99,4 +99,31 @@ func TestIMAPProxyUnclassifiedLookupErrorIsATemporaryFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stubAuthCache is the persistent auth cache of a proxy that has already seen
+// this user, so AuthenticateWithRetry verifies the password locally and the
+// test needs no PostgreSQL.
+type stubAuthCache struct {
+	accountID int64
+	hash      string
+}
+
+func (s *stubAuthCache) Get(ctx context.Context, address string) (int64, string, error) {
+	return s.accountID, s.hash, nil
+}
+
+func (s *stubAuthCache) Put(ctx context.Context, address string, accountID int64, hashedPassword string) error {
+	return nil
+}
+
+func (s *stubAuthCache) Invalidate(ctx context.Context, address string) error { return nil }
+
+func (s *stubAuthCache) InvalidateAccount(ctx context.Context, accountID int64) error { return nil }
+
+// This immutable replay fixture never mutates cache state; guarded fills retain
+// the existing no-op Put behavior while satisfying the mandatory fence contract.
+func (c *stubAuthCache) Generation() uint64 { return 0 }
+func (c *stubAuthCache) PutIfGeneration(ctx context.Context, address string, accountID int64, hash string, _ uint64) error {
+	return c.Put(ctx, address, accountID, hash)
 }

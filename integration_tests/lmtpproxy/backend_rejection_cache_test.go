@@ -87,10 +87,9 @@ func TestLMTPProxyBackendRejectionCacheInvalidation(t *testing.T) {
 		ConnectTimeout: 5 * time.Second,
 		TrustedProxies: []string{"127.0.0.0/8", "::1/128"}, // Trust localhost
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              remotelookupServer.URL + "/?email=$email",
-			Timeout:          "5s",
-			LookupLocalUsers: false,
+			Enabled: true,
+			URL:     remotelookupServer.URL + "/?email=$email",
+			Timeout: "5s",
 		},
 		LookupCache: &config.LookupCacheConfig{
 			Enabled:         true,
@@ -307,10 +306,9 @@ func TestLMTPProxyRemoteLookupNoFallbackOnCacheHit(t *testing.T) {
 		ConnectTimeout: 2 * time.Second,
 		TrustedProxies: []string{"127.0.0.0/8", "::1/128"}, // Trust localhost
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              remotelookupServer.URL + "/?email=$email",
-			Timeout:          "3s",
-			LookupLocalUsers: false,
+			Enabled: true,
+			URL:     remotelookupServer.URL + "/?email=$email",
+			Timeout: "3s",
 		},
 		LookupCache: &config.LookupCacheConfig{
 			Enabled:         true,

@@ -119,7 +119,7 @@ func startTransactionProxy(t *testing.T, backendAddr string, lookups *atomic.Int
 	server, err := lmtpproxy.New(context.Background(), rdb, "localhost", lmtpproxy.ServerOptions{
 		Name: "txn-state-proxy", Addr: proxyAddr, RemoteAddrs: []string{backendAddr}, RemotePort: 25,
 		TrustedProxies:  []string{"127.0.0.0/8", "::1/128"},
-		RemoteLookup:    &config.RemoteLookupConfig{Enabled: true, URL: lookup.URL + "/lookup?q=$email", Timeout: "5s", LookupLocalUsers: false},
+		RemoteLookup:    &config.RemoteLookupConfig{Enabled: true, URL: lookup.URL + "/lookup?q=$email", Timeout: "5s"},
 		AuthIdleTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -297,8 +297,7 @@ func TestLMTPProxy_TempfailHonouredOnNegativeCacheHit(t *testing.T) {
 		Name: "tempfail-cache-proxy", Addr: proxyAddr, RemoteAddrs: []string{"backend.example.com:25"},
 		TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled: true, URL: fmt.Sprintf("http://%s/lookup?email=$email", lookupAddr), Timeout: "5s",
-			LookupLocalUsers: false, UserNotFoundResponse: "tempfail",
+			Enabled: true, URL: fmt.Sprintf("http://%s/lookup?email=$email", lookupAddr), Timeout: "5s", UserNotFoundResponse: "tempfail",
 		},
 		AuthIdleTimeout: 5 * time.Second,
 	})

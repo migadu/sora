@@ -87,10 +87,9 @@ func setupManageSieveProxyWithPools(t *testing.T, rdb *resilient.ResilientDataba
 		AuthRateLimit:      server.AuthRateLimiterConfig{Enabled: false},
 		TrustedProxies:     []string{"127.0.0.0/8", "::1/128"},
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              lookupURL,
-			Timeout:          "5s",
-			LookupLocalUsers: false,
+			Enabled: true,
+			URL:     lookupURL,
+			Timeout: "5s",
 		},
 	}
 	p, err := managesieveproxy.New(context.Background(), rdb, "test-proxy-pools", opts)

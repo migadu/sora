@@ -351,14 +351,15 @@ ManageSieve proxies follow the same plan):
    `master_password` here (section 8).
 6. With remote lookup configured, the lookup service authenticates and routes the user
    ([PROXY.md](PROXY.md#4-remote-lookup)). As on a backend, only a real verdict is a failed
-   login: a `401` or `403` refuses the account, and a wrong password against the hash the service
-   returned is a wrong password. An answer that says nothing about the password (the service
-   down, a `5xx`, `408`, `429` or other `4xx`, a `200` that is not a valid answer, or a returned
-   hash Sora cannot check) gives the client a temporary failure and is not counted. The status
-   codes are listed in [PROXY.md](PROXY.md#43-status-codes).
-7. Otherwise, or when the lookup says the user is not found and `lookup_local_users = true`, the
-   proxy checks PostgreSQL. With `[auth_cache]` on, it tries the local SQLite cache first
-   ([PROXY.md](PROXY.md#11-auth-cache)). On success it may rehash (section 5).
+   login: a `401` or `403` refuses the account, a `404` or `3xx` refuses a user the service does
+   not know, and a wrong password against the hash the service returned is a wrong password. An
+   answer that says nothing about the password (the service down, a `5xx`, `408`, `429` or other
+   `4xx`, a `200` that is not a valid answer, or a returned hash Sora cannot check) gives the
+   client a temporary failure and is not counted. The status codes are listed in
+   [PROXY.md](PROXY.md#43-status-codes).
+7. Otherwise (no remote lookup), the proxy checks PostgreSQL. With `[auth_cache]` on, it tries the
+   local SQLite cache first ([PROXY.md](PROXY.md#11-auth-cache)). On success it may rehash
+   (section 5).
 8. The proxy picks a backend and logs in there with `AUTHENTICATE PLAIN`, using the user's base
    address (or the address the lookup returned) as authorization identity, and its own
    `master_sasl_username` and `master_sasl_password` as the credentials.
@@ -569,8 +570,8 @@ It applies to `imap`, `pop3`, `managesieve`, `imap_proxy`, `pop3_proxy`, `manage
 you run proxies, on the backends otherwise.
 
 A `user_api_proxy` limits every login that passes it, with one count per client: those its backends
-answer, and those it answers itself (with named pools, a login for an address the remote lookup does
-not know or refuses; [USER_API.md](USER_API.md#121-how-a-request-is-routed)). Leave the limiter off
+answer, and those it answers itself (a login for an address the remote lookup does not know or
+refuses; [USER_API.md](USER_API.md#121-how-a-request-is-routed)). Leave the limiter off
 on the `http_user_api` backends behind it: they see only the logins for addresses the lookup knows,
 so their delays and blocks would show which addresses those are.
 

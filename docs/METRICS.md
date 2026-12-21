@@ -228,7 +228,7 @@ See [RELAY.md](RELAY.md) and [SIEVE.md](SIEVE.md).
 | `sora_proxy_backend_connections_total` | counter | `protocol`, `result` | Connections a proxy opened to a backend. `protocol`: `imap`, `pop3`, `lmtp`, `managesieve`. `result`: `success`, `failure`. |
 | `sora_proxy_routing_method_total` | counter | `protocol`, `method` | How the backend was chosen: `remotelookup`, `affinity`, `affinity_cross_protocol`, `consistent_hash`, `roundrobin`. |
 | `sora_proxy_pool_route_total` | counter | `protocol`, `pool`, `result` | Routing into named pools. `protocol` adds `userapi`. `pool` is the pool name, or `unknown` for a name the proxy does not have. `result`: `routed`, `unknown_pool`, `no_default`, `ambiguous_pool`. |
-| `sora_remote_lookup_result_total` | counter | `protocol`, `result` | Remote lookup outcomes: `success`, `user_not_found_fallback` (tried the local database), `user_not_found_rejected`, on LMTP `user_not_found_reject` or `user_not_found_tempfail`, `transient_error_rejected`, `shutdown`. |
+| `sora_remote_lookup_result_total` | counter | `protocol`, `result` | Remote lookup outcomes: `success`, `user_not_found_rejected`, on LMTP `user_not_found_reject` or `user_not_found_tempfail`, `transient_error_rejected`, `shutdown`. |
 | `sora_remote_lookup_duration_seconds` | histogram | `protocol`, `result` | Time of a remote lookup call. Recorded by the LMTP proxy only. `result`: `success`, `user_not_found`, `transient_error`, `shutdown`. Buckets from 1 ms to 5 s. |
 
 See [PROXY.md](PROXY.md).

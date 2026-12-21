@@ -86,8 +86,8 @@ func TestRoutingLookupRefusalIsNotUserNotFound(t *testing.T) {
 
 // 401/403 are the lookup contract's way to refuse an account (config.toml.example), a
 // verdict unlike 404's "not known here". A routing lookup must not read them as an unknown
-// user: LMTP would deliver through the local database (lookup_local_users), and with named
-// pools the user would be routed into the default pool. A 404 keeps meaning "not found".
+// user: the proxies tell the two apart in their logs, metrics and lookup caches. A 404
+// keeps meaning "not found".
 func TestRoutingLookupAccountRefusalIsNotUserNotFound(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

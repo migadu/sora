@@ -27,7 +27,7 @@ addr = "127.0.0.1:0"
 node_id = "affinity-switch"
 secret_key = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="
 `
-	// A remote_lookup proxy without lookup_local_users needs no database.
+	// A remote_lookup proxy needs no database.
 	const affinityProxy = `
 [[server]]
 type = "imap_proxy"

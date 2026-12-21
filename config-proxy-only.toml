@@ -25,5 +25,4 @@ master_sasl_password = "proxypass"
 [server.remote_lookup]
 enabled = true
 url = "https://auth-api.example.com/lookup?email=$email"  # https:// is required for any host but localhost/loopback
-lookup_local_users = false  # Critical: must be false to skip database
 timeout = "5s"

@@ -200,41 +200,7 @@ remote_addrs = ["stray:143"]
 			want: "",
 		},
 		{
-			name: "lookup_local_users without a default pool",
-			toml: `
-[[pool]]
-name = "sora0"
-backends = ["10.0.0.1"]
-
-[[server]]
-type = "imap_proxy"
-name = "imap-proxy"
-addr = ":1143"
-remote_port = 143
-[server.remote_lookup]
-enabled = true
-url = "https://lookup.example.com/?email=$email"
-lookup_local_users = true
-`,
-			want: "lookup_local_users = true needs a pool with default = true",
-		},
-		{
-			name: "lookup_local_users with a default pool",
-			toml: poolsBase + `
-[[server]]
-type = "imap_proxy"
-name = "imap-proxy"
-addr = ":1143"
-remote_port = 143
-[server.remote_lookup]
-enabled = true
-url = "https://lookup.example.com/?email=$email"
-lookup_local_users = true
-`,
-			want: "",
-		},
-		{
-			name: "no default pool and no local users is fine",
+			name: "no default pool with a remote lookup is fine",
 			toml: twoPoolsNoDefault + `
 [[server]]
 type = "lmtp_proxy"

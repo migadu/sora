@@ -398,8 +398,7 @@ func setupIMAPProxyWithAuthOnly(t *testing.T, rdb *resilient.ResilientDatabase, 
 			Enabled:                true,
 			URL:                    remotelookupURL,
 			Timeout:                "5s",
-			LookupLocalUsers:       false, // Not needed for auth-only mode
-			RemoteUseProxyProtocol: true,  // Backend servers expect PROXY protocol
+			RemoteUseProxyProtocol: true, // Backend servers expect PROXY protocol
 		},
 	}
 

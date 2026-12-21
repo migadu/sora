@@ -59,7 +59,7 @@ func TestPools_RemoteTokenMustNotReadLocalAccount(t *testing.T) {
 			p, err := userapiproxy.New(ctx, rdb, userapiproxy.ServerOptions{Name: "review", Addr: addr, JWTSecret: testJWTSecret,
 				Pools:        []proxy.PoolSpec{{Name: "local", Default: true, Backends: []string{backend.addr()}}, {Name: "remote", Backends: []string{"127.0.0.2:8081"}}},
 				LookupCache:  &config.LookupCacheConfig{Enabled: true, PositiveTTL: "1m", NegativeTTL: "1m"},
-				RemoteLookup: &config.RemoteLookupConfig{Enabled: true, URL: lookup.URL + "?email=$email", Timeout: "2s", LookupLocalUsers: true, RestrictToPool: mode == "refused_pin"}})
+				RemoteLookup: &config.RemoteLookupConfig{Enabled: true, URL: lookup.URL + "?email=$email", Timeout: "2s", RestrictToPool: mode == "refused_pin"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,32 +90,6 @@ func TestPools_RemoteTokenMustNotReadLocalAccount(t *testing.T) {
 				defer resp.Body.Close()
 				body, _ := io.ReadAll(resp.Body)
 				return resp.StatusCode, string(body)
-			}
-			if mode == "lookup_404" {
-				// Local fallback still works, but neither a cached miss nor a real
-				// local email authorizes a different account ID from a JWT.
-				localClaims := claims
-				localClaims.Email = victim.Email
-				for _, id := range []int64{accountID, accountID + 1, accountID} {
-					localClaims.AccountID = id
-					localToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, localClaims).SignedString([]byte(testJWTSecret))
-					if err != nil {
-						t.Fatal(err)
-					}
-					status, body := request(localToken, false)
-					want := http.StatusOK
-					if id != accountID {
-						want = http.StatusServiceUnavailable
-					}
-					if status != want || (status == http.StatusOK && !strings.Contains(body, marker)) {
-						t.Fatalf("local fallback ID %d: status=%d, want %d", id, status, want)
-					}
-					before := backend.count.Load()
-					status, _ = request(localToken, true)
-					if status != want || (id != accountID && backend.count.Load() != before) {
-						t.Fatalf("local refresh ID %d: status=%d, want %d, backend hits=%d", id, status, want, backend.count.Load()-before)
-					}
-				}
 			}
 			for i := 0; i < 2; i++ {
 				for _, refresh := range []bool{false, true} {

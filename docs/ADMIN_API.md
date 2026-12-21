@@ -44,11 +44,11 @@ Things to know before you start:
 
 - **It needs PostgreSQL, unless a remote lookup answers for every user.** Sora refuses to start
   when an `http_admin_api` server is configured and `[database]` is not. The exception is an
-  Admin API with its own `[server.remote_lookup]` and `lookup_local_users = false`, on a proxy
-  node whose accounts live in the lookup service: it then serves the endpoints that read the
-  node's memory ([section 2.1](#21-without-a-database)), and forwards the account endpoints to
-  the Admin API of the account's pool ([section 2.2](#22-forwarding-account-endpoints)). It does
-  not need S3: account changes, health and usage are all database reads and writes.
+  Admin API with its own enabled `[server.remote_lookup]`, on a proxy node whose accounts live
+  in the lookup service: it then serves the endpoints that read the node's memory
+  ([section 2.1](#21-without-a-database)), and forwards the account endpoints to the Admin API
+  of the account's pool ([section 2.2](#22-forwarding-account-endpoints)). It does not need S3:
+  account changes, health and usage are all database reads and writes.
 - **Some endpoints act on the node they run on.** The cache, the mail injector, the session
   list and kicks, the blocked-address list and the proxy backend list all read state that lives
   inside the `sora` process answering the request. Section 6 lists which endpoints those are.
@@ -139,10 +139,9 @@ url = "https://auth-api.example.com/lookup?email=$email"
 auth_token = "lookup-token"
 ```
 
-- **When the node connects to no database.** With `enabled = true` and `lookup_local_users`
-  left `false`, the Admin API needs no database, as a proxy with the same block does. The node
-  then connects to PostgreSQL only if another of its servers needs it. With
-  `lookup_local_users = true`, or without the block, the Admin API needs the database as before.
+- **When the node connects to no database.** With `enabled = true`, the Admin API needs no
+  database, as a proxy with the same block does. The node then connects to PostgreSQL only if
+  another of its servers needs it. Without the block, the Admin API needs the database as before.
   When the node has a database anyway, the Admin API uses it and serves every endpoint.
 - **What it serves.** Without a database, the account endpoints are forwarded to the Admin API
   on the backends of the account's pool when the file declares `[[pool]]` blocks
@@ -159,7 +158,7 @@ auth_token = "lookup-token"
   an empty `$ip`. A `200` supplies the account's `address`. After a `404`, `3xx`, `401` or `403`,
   Sora checks this node's proxy caches for a previous successful login. A timeout, `5xx`,
   other `4xx`, broken answer or open circuit breaker counts as a lookup failure.
-- **Which keys apply.** `enabled`, `url`, `auth_token`, `timeout`, `lookup_local_users`,
+- **Which keys apply.** `enabled`, `url`, `auth_token`, `timeout`,
   `[server.remote_lookup.circuit_breaker]` and `[server.remote_lookup.transport]`. The keys
   about routing and the backend leg (`remote_port`, `remote_tls*`, `remote_use_*`,
   `restrict_to_pool`, `user_not_found_response`) are reported with a startup warning. Like a

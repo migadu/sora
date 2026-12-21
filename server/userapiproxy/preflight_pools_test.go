@@ -44,8 +44,8 @@ func newPoolsProxy(t *testing.T, pools []proxy.PoolSpec, lookup proxy.UserRoutin
 	return s, m
 }
 
-// With named pools and no default pool (remote_lookup without lookup_local_users, the
-// last step of the pool rollout), a CORS preflight names no user, so it has no pool to
+// With named pools and no default pool (a remote lookup that names every user's pool,
+// the last step of the pool rollout), a CORS preflight names no user, so it has no pool to
 // be confined to. It reaches no account (the backend answers every OPTIONS in its CORS
 // middleware), so it is answered by a backend, as with a default pool: a browser
 // client must be able to log in and call authenticated endpoints through the proxy.

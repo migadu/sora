@@ -45,7 +45,6 @@ remote_addrs = ["backend1.example.com:143"]
 [server.remote_lookup]
 enabled = true
 url = "https://lookup.example.com/lookup?email=$email"
-lookup_local_users = false
 `
 
 // TestStartupKeepsDatabaseTablesTheFileDefines pins that a [database.write] or

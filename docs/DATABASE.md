@@ -71,7 +71,7 @@ authoritative description of every table, index, trigger and function.
 ### PostgreSQL
 
 Use PostgreSQL 14 or later. Every node that serves the same users (backends, API servers, proxies
-that look up local users) connects to the same database, directly or through replicas and
+without a remote lookup) connects to the same database, directly or through replicas and
 poolers. A proxy that only routes needs no database.
 
 Create the database with UTF-8 encoding. Sora stores folder names, subjects and addresses as

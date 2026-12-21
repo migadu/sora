@@ -21,8 +21,8 @@ import (
 	"github.com/migadu/sora/testutils"
 )
 
-// TestUserAPIProxyPoolsLoginRefusalLooksLikeWrongPassword: with named pools and
-// lookup_local_users off, a login for an address the lookup does not know (404) or
+// TestUserAPIProxyPoolsLoginRefusalLooksLikeWrongPassword: with named pools, a
+// login for an address the lookup does not know (404) or
 // refuses (403) reaches no backend, and is answered exactly as a wrong password for an
 // address the lookup knows, which a backend of the user's pool answers: the same status,
 // body and headers, after one password verification. Both addresses have an account in

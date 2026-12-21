@@ -15,7 +15,7 @@ import (
 // A node connects to its configured database whenever one of its servers queries it. The
 // ManageSieve backend authenticates and keeps its scripts there, and a mail proxy
 // authenticates there unless a remote lookup answers for every user: without
-// remote_lookup, with it disabled, or with lookup_local_users = true. Left unconnected,
+// remote_lookup, or with it disabled. Left unconnected,
 // each login dereferenced a nil database and the session dropped the client.
 func TestInitializeServices_ConnectsDatabaseForServersThatQueryIt(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
@@ -23,8 +23,8 @@ func TestInitializeServices_ConnectsDatabaseForServersThatQueryIt(t *testing.T) 
 	if dbName == "" {
 		dbName = "sora_test_db"
 	}
-	remoteLookup := func(enabled, localUsers bool) *config.RemoteLookupConfig {
-		return &config.RemoteLookupConfig{Enabled: enabled, URL: "http://127.0.0.1:9/lookup?email=$email", LookupLocalUsers: localUsers}
+	remoteLookup := func(enabled bool) *config.RemoteLookupConfig {
+		return &config.RemoteLookupConfig{Enabled: enabled, URL: "http://127.0.0.1:9/lookup?email=$email"}
 	}
 	proxy := func(typ string, rl *config.RemoteLookupConfig) config.ServerConfig {
 		return config.ServerConfig{
@@ -43,12 +43,12 @@ func TestInitializeServices_ConnectsDatabaseForServersThatQueryIt(t *testing.T) 
 		{"pop3_proxy without remote_lookup", proxy("pop3_proxy", nil), true},
 		{"managesieve_proxy without remote_lookup", proxy("managesieve_proxy", nil), true},
 		{"lmtp_proxy without remote_lookup", proxy("lmtp_proxy", nil), true},
-		{"imap_proxy with remote_lookup disabled", proxy("imap_proxy", remoteLookup(false, false)), true},
-		{"imap_proxy with lookup_local_users", proxy("imap_proxy", remoteLookup(true, true)), true},
+		{"imap_proxy with remote_lookup disabled", proxy("imap_proxy", remoteLookup(false)), true},
 		// The remote lookup authenticates every user; the database stays unused.
-		{"imap_proxy with remote_lookup only", proxy("imap_proxy", remoteLookup(true, false)), false},
+		{"imap_proxy with remote_lookup", proxy("imap_proxy", remoteLookup(true)), false},
 		// The backend authenticates User API logins and checks the JWT.
 		{"user_api_proxy without remote_lookup", proxy("user_api_proxy", nil), false},
+		{"user_api_proxy with remote_lookup", proxy("user_api_proxy", remoteLookup(true)), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

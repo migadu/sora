@@ -859,10 +859,10 @@ remote_use_proxy_protocol = true
    the default pool, or the first pool in configuration order with an available backend,
    which answers it without looking up an account. A refused refresh token gets `401`
    from the proxy. Normally the backend checks the password. A login the lookup refuses
-   (`401`/`403`) or does not know (`404`/`3xx`, with `lookup_local_users` off) instead
-   gets `401 {"error":"Invalid credentials"}` after one dummy password verification, and
-   reaches no backend, with named pools or `remote_addrs`. A request carrying a token for
-   such a user, and its refresh, get `503 Service unavailable`.
+   (`401`/`403`) or does not know (`404`/`3xx`) instead gets `401 {"error":"Invalid credentials"}`
+   after one dummy password verification, and reaches no backend, with named pools or
+   `remote_addrs`. A request carrying a token for such a user, and its refresh, get
+   `503 Service unavailable`.
 
    With `[server.auth_rate_limit]` on the proxy, the proxy rate limits every login with an
    email and a password before routing it: the progressive delay, then the blocks, a blocked
@@ -883,12 +883,6 @@ remote_use_proxy_protocol = true
 4. With named pools, routing fails closed. A lookup that fails or names no usable route gets
    `503 Service unavailable`, never a backend of another pool: account IDs are local to a
    pool's database, and another pool's backend would only refuse the token (3.2).
-5. With named pools and `lookup_local_users = true`, a request carrying a token for a user the
-   lookup does not know enters the default pool only when the token names a local account: the
-   proxy asks its own database (the primary) for the active account of the token's `email`,
-   and its id must equal the token's `account_id`. Otherwise the answer is
-   `503 Service unavailable`. This is why a User API proxy with `lookup_local_users = true`
-   needs `[database]`. Logins do not need this check: the backend verifies the password.
 
 Logins and refreshes read affinity but never write it.
 

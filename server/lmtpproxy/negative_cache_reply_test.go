@@ -30,8 +30,7 @@ func newNotFoundProxy(t *testing.T, opts ServerOptions, response string) (*Serve
 	opts.RemotePort = 24
 	opts.ConnectTimeout = time.Second
 	opts.RemoteLookup = &config.RemoteLookupConfig{
-		Enabled: true, URL: lookup.URL + "?email=$email", Timeout: "1s",
-		LookupLocalUsers: false, UserNotFoundResponse: response,
+		Enabled: true, URL: lookup.URL + "?email=$email", Timeout: "1s", UserNotFoundResponse: response,
 	}
 	srv, err := New(context.Background(), nil, "test-host", opts)
 	if err != nil {

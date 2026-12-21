@@ -1341,70 +1341,42 @@ func handleMockLMTPBackendFailDuringDATA(conn net.Conn) {
 	}
 }
 
-// TestLMTPProxyRemoteLookupFallbackToDefault tests the lookup_local_users setting
-// when remotelookup fails or returns empty results
-func TestLMTPProxyRemoteLookupFallbackToDefault(t *testing.T) {
+// TestLMTPProxyRemoteLookupRefusesUnknownRecipients: a recipient the remote lookup does
+// not know (404), refuses (401/403) or cannot answer for (5xx) is refused, and never
+// looked up in the database: the lookup answers for every user. The recipient is an
+// active local account.
+func TestLMTPProxyRemoteLookupRefusesUnknownRecipients(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
-	// Test cases for different fallback scenarios
-	// Note: lookup_local_users controls ALL fallback behavior including user not found (404)
 	testCases := []struct {
 		name                   string
-		fallbackToDefault      bool
 		remotelookupStatusCode int    // HTTP status code for remotelookup response
 		remotelookupBody       string // HTTP response body
-		expectAccept           bool   // Should RCPT TO succeed?
 		expectLog              string // Expected log message
 	}{
 		{
-			name:                   "fallback_enabled_transient_error_rejects_recipient",
-			fallbackToDefault:      true,
+			name:                   "transient_error_rejects_recipient",
 			remotelookupStatusCode: 500,
 			remotelookupBody:       `{"error": "internal server error"}`,
-			expectAccept:           false,
 			expectLog:              "remotelookup transient error - service unavailable, rejecting recipient",
 		},
 		{
-			name:                   "fallback_disabled_transient_error_rejects_recipient",
-			fallbackToDefault:      false,
-			remotelookupStatusCode: 500,
-			remotelookupBody:       `{"error": "internal server error"}`,
-			expectAccept:           false,
-			expectLog:              "remotelookup transient error - service unavailable, rejecting recipient",
-		},
-		{
-			name:                   "user_not_found_fallback_enabled",
-			fallbackToDefault:      true,
+			name:                   "user_not_found_rejects_recipient",
 			remotelookupStatusCode: 404,
 			remotelookupBody:       `{"error": "user not found"}`,
-			expectAccept:           true,
-			expectLog:              "user not found in remote lookup, local lookup enabled - attempting main DB",
+			expectLog:              "user not found in remote lookup",
 		},
 		{
-			name:                   "user_not_found_fallback_disabled",
-			fallbackToDefault:      false,
-			remotelookupStatusCode: 404,
-			remotelookupBody:       `{"error": "user not found"}`,
-			expectAccept:           false,
-			expectLog:              "user not found in remote lookup, fallback disabled",
-		},
-		{
-			// 401/403 refuse the account; lookup_local_users applies to 404/3xx only. The
-			// recipient is an active local account: the database must not be asked.
-			name:                   "account_refused_403_fallback_enabled",
-			fallbackToDefault:      true,
+			name:                   "account_refused_403",
 			remotelookupStatusCode: 403,
 			remotelookupBody:       `{"error": "account refused"}`,
-			expectAccept:           false,
-			expectLog:              "account refused by remote lookup (401/403), no fallback",
+			expectLog:              "account refused by remote lookup (401/403)",
 		},
 		{
-			name:                   "account_refused_401_fallback_enabled",
-			fallbackToDefault:      true,
+			name:                   "account_refused_401",
 			remotelookupStatusCode: 401,
 			remotelookupBody:       `{"error": "account refused"}`,
-			expectAccept:           false,
-			expectLog:              "account refused by remote lookup (401/403), no fallback",
+			expectLog:              "account refused by remote lookup (401/403)",
 		},
 	}
 
@@ -1427,7 +1399,7 @@ func TestLMTPProxyRemoteLookupFallbackToDefault(t *testing.T) {
 			remotelookupURL := fmt.Sprintf("http://%s/lookup?email=$email", remotelookupAddr)
 
 			// Set up LMTP proxy with remotelookup
-			proxyAddress, proxyWrapper := setupLMTPProxyWithRemoteLookup(t, backendServer.Address, remotelookupURL, tc.fallbackToDefault)
+			proxyAddress, proxyWrapper := setupLMTPProxyWithRemoteLookup(t, backendServer.Address, remotelookupURL)
 			defer proxyWrapper.Close()
 
 			// Connect to proxy
@@ -1473,15 +1445,8 @@ func TestLMTPProxyRemoteLookupFallbackToDefault(t *testing.T) {
 			// Wait a bit for logs to be written
 			time.Sleep(100 * time.Millisecond)
 
-			// Verify response matches expectation
-			if tc.expectAccept {
-				if !strings.HasPrefix(response, "250") {
-					t.Errorf("Expected RCPT TO to succeed (fallback enabled), got: %s", response)
-				}
-			} else {
-				if strings.HasPrefix(response, "250") {
-					t.Errorf("Expected RCPT TO to fail (fallback disabled), got: %s", response)
-				}
+			if strings.HasPrefix(response, "250") {
+				t.Errorf("Expected RCPT TO to be refused, got: %s", response)
 			}
 
 			// Verify log message
@@ -1496,7 +1461,7 @@ func TestLMTPProxyRemoteLookupFallbackToDefault(t *testing.T) {
 }
 
 // setupLMTPProxyWithRemoteLookup creates an LMTP proxy with remotelookup configuration
-func setupLMTPProxyWithRemoteLookup(t *testing.T, backendAddress string, remotelookupURL string, fallbackToDefault bool) (string, *LMTPProxyWrapper) {
+func setupLMTPProxyWithRemoteLookup(t *testing.T, backendAddress string, remotelookupURL string) (string, *LMTPProxyWrapper) {
 	t.Helper()
 
 	rdb := common.SetupTestDatabase(t)
@@ -1518,10 +1483,9 @@ func setupLMTPProxyWithRemoteLookup(t *testing.T, backendAddress string, remotel
 			ConnectTimeout:         5 * time.Second,
 			AuthIdleTimeout:        30 * time.Second,
 			RemoteLookup: &config.RemoteLookupConfig{
-				Enabled:          true,
-				URL:              remotelookupURL,
-				Timeout:          "5s",
-				LookupLocalUsers: fallbackToDefault,
+				Enabled: true,
+				URL:     remotelookupURL,
+				Timeout: "5s",
 			},
 		},
 	)

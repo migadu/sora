@@ -226,8 +226,6 @@ func New(appCtx context.Context, hostname, addr string, rdb *resilient.Resilient
 	if options.RemoteLookup != nil && options.RemoteLookup.Enabled {
 		remotelookupClient, err := proxy.InitializeRemoteLookup("pop3", options.RemoteLookup, options.RemotePort)
 		if err != nil {
-			// Also with lookup_local_users, which adds the database for the users the
-			// lookup does not know and does not make the lookup optional.
 			serverCancel()
 			return nil, fmt.Errorf("failed to initialize remotelookup client: %w", err)
 		}

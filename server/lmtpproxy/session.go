@@ -1417,54 +1417,45 @@ func (s *Session) handleRecipient(to string, lookupStart time.Time) error {
 			return nil
 		} else {
 			// No route: the user is not found in remotelookup (404/3xx or empty response),
-			// or the account is refused (401/403). lookup_local_users applies to the first
-			// only: a refused recipient is never looked up, and delivered, in the local
-			// database.
+			// or the account is refused (401/403). The lookup answers for every user, so
+			// either way the recipient gets user_not_found_response: it is never looked
+			// up, and delivered, in the local database.
 			duration := time.Since(lookupStart)
 			outcome := "user_not_found"
 			if refused {
 				outcome = "refused"
 			}
 			metrics.RemoteLookupDuration.WithLabelValues("lmtp", outcome).Observe(remoteLookupDuration)
-			if !refused && s.server.remotelookupConfig != nil && s.server.remotelookupConfig.ShouldLookupLocalUsers() {
-				s.InfoLog("user not found in remote lookup, local lookup enabled - attempting main DB",
-					"username", s.username,
-					"duration", fmt.Sprintf("%.3fs", duration.Seconds()))
-				metrics.RemoteLookupResult.WithLabelValues("lmtp", "user_not_found_fallback").Inc()
-				// Fallthrough to main DB
-			} else {
-				// No database fallback - use configured response
-				response := "reject" // default
-				if s.server.remotelookupConfig != nil {
-					response = s.server.remotelookupConfig.GetUserNotFoundResponse()
-				}
-
-				msg := "user not found in remote lookup, fallback disabled"
-				if refused {
-					msg = "account refused by remote lookup (401/403), no fallback"
-				}
-				s.InfoLog(msg,
-					"username", s.username,
-					"duration", fmt.Sprintf("%.3fs", duration.Seconds()),
-					"response", response)
-				metrics.RemoteLookupResult.WithLabelValues("lmtp", outcome+"_"+response).Inc()
-
-				// Cache negative result to protect remotelookup. FromRemoteLookup lets a
-				// cache hit give the reply given here (userNotFoundError).
-				s.server.lookupCache.SetIfGeneration(cacheGeneration, s.server.name, originalAddress, &lookupcache.CacheEntry{
-					Result:           lookupcache.AuthUserNotFound,
-					IsNegative:       true,
-					FromRemoteLookup: true,
-				})
-
-				return s.userNotFoundError(true)
+			response := "reject" // default
+			if s.server.remotelookupConfig != nil {
+				response = s.server.remotelookupConfig.GetUserNotFoundResponse()
 			}
+
+			msg := "user not found in remote lookup"
+			if refused {
+				msg = "account refused by remote lookup (401/403)"
+			}
+			s.InfoLog(msg,
+				"username", s.username,
+				"duration", fmt.Sprintf("%.3fs", duration.Seconds()),
+				"response", response)
+			metrics.RemoteLookupResult.WithLabelValues("lmtp", outcome+"_"+response).Inc()
+
+			// Cache negative result to protect remotelookup. FromRemoteLookup lets a
+			// cache hit give the reply given here (userNotFoundError).
+			s.server.lookupCache.SetIfGeneration(cacheGeneration, s.server.name, originalAddress, &lookupcache.CacheEntry{
+				Result:           lookupcache.AuthUserNotFound,
+				IsNegative:       true,
+				FromRemoteLookup: true,
+			})
+
+			return s.userNotFoundError(true)
 		}
 	} else {
 		s.InfoLog("remotelookup not available - HasRouting returned false", "username", s.username)
 	}
 
-	// 2. Fallback to main DB to get account ID for affinity
+	// 2. Without a remote lookup: the database gives the account ID for affinity
 	s.isRemoteLookupAccount = false
 
 	// Skip database lookup if database is not available (proxy-only mode)
@@ -1507,7 +1498,7 @@ func (s *Session) handleRecipient(to string, lookupStart time.Time) error {
 			}
 
 			// Cache negative result (user not found)
-			// We reached here so user is not in remotelookup (if enabled) AND not in DB.
+			// Without a remote lookup the database is the only source: the user is not in it.
 			s.server.lookupCache.SetIfGeneration(cacheGeneration, s.server.name, originalAddress, &lookupcache.CacheEntry{
 				Result:     lookupcache.AuthUserNotFound,
 				IsNegative: true,

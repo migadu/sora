@@ -17,7 +17,7 @@ import (
 )
 
 // TestLMTPProxy_UserNotFoundResponse_Reject tests the default "reject" behavior
-// When user is not found in remote_lookup and lookup_local_users=false,
+// When user is not found in remote_lookup,
 // the proxy should return 550 (permanent failure)
 func TestLMTPProxy_UserNotFoundResponse_Reject(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
@@ -59,7 +59,6 @@ func TestLMTPProxy_UserNotFoundResponse_Reject(t *testing.T) {
 				Enabled:              true,
 				URL:                  lookupURL,
 				Timeout:              "5s",
-				LookupLocalUsers:     false,
 				UserNotFoundResponse: "reject", // Explicit reject (default)
 			},
 			AuthIdleTimeout: 5 * time.Second,
@@ -147,7 +146,6 @@ func TestLMTPProxy_UserNotFoundResponse_TempFail(t *testing.T) {
 				Enabled:              true,
 				URL:                  lookupURL,
 				Timeout:              "5s",
-				LookupLocalUsers:     false,
 				UserNotFoundResponse: "tempfail", // Temporary failure
 			},
 			AuthIdleTimeout: 5 * time.Second,
@@ -232,10 +230,9 @@ func TestLMTPProxy_UserNotFoundResponse_Default(t *testing.T) {
 			RemoteAddrs:    []string{"backend.example.com:25"},
 			TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
 			RemoteLookup: &config.RemoteLookupConfig{
-				Enabled:          true,
-				URL:              lookupURL,
-				Timeout:          "5s",
-				LookupLocalUsers: false,
+				Enabled: true,
+				URL:     lookupURL,
+				Timeout: "5s",
 				// UserNotFoundResponse not set - should default to "reject"
 			},
 			AuthIdleTimeout: 5 * time.Second,

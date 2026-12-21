@@ -20,7 +20,7 @@ import (
 )
 
 // TestUserAPIProxyFlatListRefusesWhatTheLookupRefuses (#911): a proxy with a flat
-// remote_addrs list and lookup_local_users off, in front of a backend where every user
+// remote_addrs list, in front of a backend where every user
 // has an account. While the lookup knows them, all of them log in and use their tokens.
 // Once it refuses one (403, "the way to refuse an account") and no longer knows another
 // (404), neither logs in with the right password, and their tokens are refused, without

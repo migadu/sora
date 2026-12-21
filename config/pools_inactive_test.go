@@ -47,7 +47,6 @@ remote_port = 143
 [server.remote_lookup]
 enabled = true
 url = "https://lookup.example.com/?email=$email"
-lookup_local_users = false
 [[server]]
 enabled = false
 type = "pop3_proxy"

@@ -2215,8 +2215,7 @@ func (cm *ConnectionManager) HasRouting() bool {
 // Note: This is routing-only lookup, so password is empty. clientIP is the real
 // client's IP, the remotelookup URL's $ip placeholder.
 //
-// A user the lookup does not know (404/3xx), the only answer lookup_local_users applies
-// to, is (nil, nil). An account it refused (401/403) is ErrRemoteLookupRefused.
+// A user the lookup does not know (404/3xx) is (nil, nil). An account it refused (401/403) is ErrRemoteLookupRefused.
 func (cm *ConnectionManager) LookupUserRoute(ctx context.Context, email, clientIP string) (*UserRoutingInfo, error) {
 	if !cm.HasRouting() || email == "" {
 		return nil, nil

@@ -47,8 +47,7 @@ func (knownAddressLookup) Close() error { return nil }
 // sora0 of one backend that answers a login 200 for rateLimitRightPassword and 401
 // "Invalid credentials" for any other, as a User API backend without a limiter of its
 // own does. hits counts the logins that reach it. The routing lookup is
-// knownAddressLookup, without lookup_local_users: a login for any other address is
-// refused by the proxy itself.
+// knownAddressLookup: a login for any other address is refused by the proxy itself.
 func rateLimitedProxy(t *testing.T, limit config.AuthRateLimiterConfig) (handler http.Handler, hits *atomic.Int32) {
 	t.Helper()
 	return rateLimitedProxyWith(t, limit, nil)
@@ -180,8 +179,7 @@ func checkBlocked(t *testing.T, res loginResult, what string) {
 
 // Every login through the proxy is rate limited by the proxy, per client IP and address
 // (Tier 1), whoever answers it: a backend of the user's pool for an address the lookup
-// knows, the proxy itself for one it does not know (named pools, lookup_local_users
-// off). Logins the proxy refused itself were never counted, so after a few attempts the
+// knows, the proxy itself for one it does not know (named pools). Logins the proxy refused itself were never counted, so after a few attempts the
 // answers for a known address became fast refusals while those for an unknown one kept
 // costing a password verification each (#895): the response time showed which addresses
 // the lookup knows.

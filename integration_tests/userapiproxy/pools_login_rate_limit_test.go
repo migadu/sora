@@ -21,8 +21,8 @@ import (
 	"github.com/migadu/sora/testutils"
 )
 
-// TestUserAPIProxyPoolsLoginRateLimitIgnoresWhatTheLookupKnows (#895): with named pools
-// and lookup_local_users off, wrong passwords for an address the lookup knows are
+// TestUserAPIProxyPoolsLoginRateLimitIgnoresWhatTheLookupKnows (#895): with named pools,
+// wrong passwords for an address the lookup knows are
 // answered by a backend of the user's pool, and those for an address it does not know by
 // the proxy itself. With auth_rate_limit on the proxy both are counted and blocked
 // alike: after max_attempts_per_ip_username failures, the next login for either address

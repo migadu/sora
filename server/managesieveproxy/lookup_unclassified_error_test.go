@@ -48,8 +48,8 @@ func (knownUserAuthCache) Put(context.Context, string, int64, string) error { re
 func (knownUserAuthCache) Invalidate(context.Context, string) error         { return nil }
 func (knownUserAuthCache) InvalidateAccount(context.Context, int64) error   { return nil }
 
-// TestManageSieveProxyUnclassifiedLookupErrorIsATemporaryFailure (#518): with
-// lookup_local_users = false the remote lookup is the only authority, so a lookup error
+// TestManageSieveProxyUnclassifiedLookupErrorIsATemporaryFailure (#518): the
+// remote lookup is the only authority, so a lookup error
 // of any kind is a temporary failure (NO (TRYLATER)), like an outage. An error the
 // proxy could not classify used to fall through to the database: on a node without one
 // the session panicked, on a node with one the user was logged in from it.
@@ -87,7 +87,7 @@ func TestManageSieveProxyUnclassifiedLookupErrorIsATemporaryFailure(t *testing.T
 				positiveRevalidationWindow: 30 * time.Second,
 				activeSessions:             make(map[*Session]struct{}),
 				rdb:                        c.rdb,
-				remotelookupConfig:         &config.RemoteLookupConfig{Enabled: true, LookupLocalUsers: false},
+				remotelookupConfig:         &config.RemoteLookupConfig{Enabled: true},
 			}
 
 			client, remote := net.Pipe()

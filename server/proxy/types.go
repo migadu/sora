@@ -18,7 +18,7 @@ import (
 type AuthResult int
 
 const (
-	AuthUserNotFound           AuthResult = iota // User doesn't exist in remotelookup - fallback controlled by lookup_local_users
+	AuthUserNotFound           AuthResult = iota // User doesn't exist in remotelookup - refused
 	AuthSuccess                                  // User found and authenticated - proceed with routing
 	AuthFailed                                   // User found but auth failed - reject, no fallback
 	AuthTemporarilyUnavailable                   // Auth service gave no verdict - temporary failure, never a fallback to the local database
@@ -56,8 +56,8 @@ var (
 
 	// ErrRemoteLookupRefused is returned by a routing lookup (ConnectionManager.LookupUserRoute)
 	// that the lookup service answered 401/403: it refused the account. Unlike a 404 the
-	// account is not "unknown here", so there is no fallback to the local database
-	// (lookup_local_users), and named-pool routing refuses to use the default pool.
+	// account is not "unknown here", and named-pool routing refuses to use the default
+	// pool.
 	// Unlike an outage it is a verdict. Not wrapped in ErrRemoteLookupTransient.
 	ErrRemoteLookupRefused = errors.New("remotelookup refused the account")
 

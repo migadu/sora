@@ -211,16 +211,19 @@ func TestConfigValidateDatabaseAndS3(t *testing.T) {
 		{name: "proxy that authenticates against the database", content: imapProxy,
 			want: []problem{{"[database]", `server "imap-proxy" (imap_proxy) needs the database`}}},
 		{name: "proxy with a remote lookup for every user", content: "[s3]\ntimeout = \"soon\"\n" + imapProxy + remoteLookup},
-		{name: "proxy with a remote lookup and local users", content: imapProxy + remoteLookup + "lookup_local_users = true\n",
-			want: []problem{{"[database]", `server "imap-proxy" (imap_proxy) needs the database`}}},
+		{name: "proxy with the removed lookup_local_users", content: imapProxy + remoteLookup + "lookup_local_users = true\n",
+			want: []problem{{"server 'imap-proxy'", "remote_lookup.lookup_local_users was removed"}}},
 		// The Admin API manages the accounts in the database, unless its own remote lookup
 		// answers for every user: then it serves what the node holds in memory and answers
 		// 503 for the rest.
 		{name: "Admin API without a database", content: adminAPI,
 			want: []problem{{"[database]", `server "admin" (http_admin_api) needs the database`}}},
 		{name: "Admin API with a remote lookup for every user", content: adminAPI + remoteLookup},
-		{name: "Admin API with a remote lookup and local users", content: adminAPI + remoteLookup + "lookup_local_users = true\n",
-			want: []problem{{"[database]", `server "admin" (http_admin_api) needs the database`}}},
+		{name: "Admin API with the removed lookup_local_users", content: adminAPI + remoteLookup + "lookup_local_users = true\n",
+			want: []problem{{"server 'admin'", "remote_lookup.lookup_local_users was removed"}}},
+		// On a disabled lookup it never took effect: a warning, not a refusal.
+		{name: "proxy with the removed lookup_local_users on a disabled lookup", content: imapProxy + "\n[server.remote_lookup]\nenabled = false\nlookup_local_users = true\n",
+			want: []problem{{"[database]", `server "imap-proxy" (imap_proxy) needs the database`}}},
 		{name: "Admin API with a disabled remote lookup", content: adminAPI + "\n[server.remote_lookup]\nenabled = false\nurl = \"https://lookup.example.com/lookup?email=$email\"\n",
 			want: []problem{{"[database]", `server "admin" (http_admin_api) needs the database`}}},
 		{name: "Admin API with a plain-HTTP remote lookup", content: adminAPI + "\n[server.remote_lookup]\nenabled = true\nurl = \"http://lookup.example.com/lookup?email=$email\"\n",

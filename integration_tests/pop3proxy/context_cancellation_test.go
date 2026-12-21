@@ -373,7 +373,7 @@ func TestPOP3ProxyRemoteLookupContextCancellation(t *testing.T) {
 	defer remotelookupServer.Close()
 	defer close(remotelookupBlockChan)
 
-	// Set up POP3 proxy with remotelookup enabled and fallback disabled
+	// Set up POP3 proxy with remotelookup enabled
 	// This ensures we're testing the remotelookup code path
 	proxyAddress := common.GetRandomAddress(t)
 
@@ -400,10 +400,9 @@ func TestPOP3ProxyRemoteLookupContextCancellation(t *testing.T) {
 		},
 		TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              remotelookupServer.URL + "/$email",
-			Timeout:          "30s", // Long timeout - we'll cancel before this
-			LookupLocalUsers: false, // Disable fallback to ensure remotelookup path is tested
+			Enabled: true,
+			URL:     remotelookupServer.URL + "/$email",
+			Timeout: "30s", // Long timeout - we'll cancel before this
 		},
 	}
 
