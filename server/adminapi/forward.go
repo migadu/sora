@@ -476,6 +476,11 @@ func (s *Server) routeAccount(ctx context.Context, addresses []string, requested
 			pinned, answered = host, account
 		}
 		if !known {
+			// An address being added can contradict the account's pool, but
+			// cannot choose it when the account itself has no route.
+			if i == 0 && requested == "" {
+				break
+			}
 			continue
 		}
 		if routed != "" && pool != routed {

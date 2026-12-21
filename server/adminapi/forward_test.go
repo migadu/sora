@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,7 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/migadu/sora/config"
+	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
 )
@@ -207,6 +211,7 @@ func TestForwardAccountRoutesToThePoolsBackends(t *testing.T) {
 		{"account pinned to a pool's server", "PUT", "/admin/accounts/pinned@example.com", map[string]string{"password": "pw-123456"}, "b", "/admin/accounts/pinned@example.com", ""},
 		{"account the lookup routes without a pool", "GET", "/admin/accounts/plain@example.com/quota", nil, "a", "/admin/accounts/plain@example.com/quota", ""},
 		{"account the lookup does not know, in the pool named", "POST", "/admin/accounts/gone@example.com/restore?pool=pool-b", nil, "b", "/admin/accounts/gone@example.com/restore", ""},
+		{"add routed credential to unrouted account in explicit pool", "POST", "/admin/accounts/unknown@example.com/credentials?pool=pool-b", map[string]string{"email": "anna@example.com", "password": "pw-123456"}, "b", "/admin/accounts/unknown@example.com/credentials", ""},
 		{"alias", "GET", "/admin/credentials/alias@example.com", nil, "b", "/admin/credentials/alias@example.com", ""},
 		{"other query parameters stay", "DELETE", "/admin/accounts/anna@example.com?purge=true&pool=pool-b", nil, "b", "/admin/accounts/anna@example.com", "purge=true"},
 		{"escaped slash stays escaped", "GET", "/admin/accounts/a%2Fb@example.com/credentials?pool=pool-a", nil, "a", "/admin/accounts/a%2Fb@example.com/credentials", ""},
@@ -284,6 +289,8 @@ func TestForwardAccountRefusals(t *testing.T) {
 		{"account the lookup does not know, without a pool", "GET", "/admin/accounts/stranger@example.com", nil, http.StatusBadRequest, "name its pool with ?pool=<name>"},
 		{"credentials in two pools", "POST", "/admin/accounts?pool=pool-a", map[string]any{"credentials": []map[string]string{{"email": "anna@example.com", "password": "pw-123456"}, {"email": "bob@example.com", "password": "pw-123456"}}}, http.StatusBadRequest, "different pools"},
 		{"add credential routed to another pool", "POST", "/admin/accounts/bob@example.com/credentials", map[string]string{"email": "anna@example.com", "password": "pw-123456"}, http.StatusBadRequest, "different pools"},
+		{"add routed credential to unrouted account without pool", "POST", "/admin/accounts/unknown@example.com/credentials", map[string]string{"email": "anna@example.com", "password": "pw-123456"}, http.StatusBadRequest, "pool"},
+		{"add routed credential to unrouted account in conflicting explicit pool", "POST", "/admin/accounts/unknown@example.com/credentials?pool=pool-a", map[string]string{"email": "anna@example.com", "password": "pw-123456"}, http.StatusBadRequest, "differs from the pool"},
 		{"no address", "POST", "/admin/accounts", map[string]string{"password": "pw-123456"}, http.StatusBadRequest, "email is required"},
 		{"bad JSON", "POST", "/admin/accounts", "{", http.StatusBadRequest, "Invalid JSON body"},
 		{"bad address", "GET", "/admin/accounts/not-an-address", nil, http.StatusBadRequest, "invalid email address"},
@@ -762,5 +769,79 @@ func TestForwardedDeletionEndsSessionsUnderEverySpelling(t *testing.T) {
 				t.Errorf("the session under %q stayed open", tt.sessionAddress)
 			}
 		})
+	}
+}
+
+// Like TestAdminAPI_Kick_ResolvesRemoteIDsOnPrimary, simulate a replica that
+// has not yet received a new alias. The proxy has already accepted a login.
+func TestForwardedDeletionResolvesCredentialsOnPrimary(t *testing.T) {
+	ctx := context.Background()
+	rdb := setupAdminAPITestDatabase(t)
+	primary := fmt.Sprintf("forward-primary-%d@example.com", time.Now().UnixNano())
+	alias := "alias-" + primary
+	id, err := rdb.CreateAccountWithRetry(ctx, db.CreateAccountRequest{Email: primary, Password: "primary-password-1", HashType: "bcrypt", IsPrimary: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.AddCredentialWithRetry(ctx, db.AddCredentialRequest{AccountID: id, NewEmail: alias, NewPassword: "alias-password-2", NewHashType: "bcrypt"}); err != nil {
+		t.Fatal(err)
+	}
+
+	database := rdb.GetDatabase()
+	schema := pgx.Identifier{fmt.Sprintf("forward_replica_%d", time.Now().UnixNano())}.Sanitize()
+	if _, err := database.WritePool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = database.WritePool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE") })
+	if _, err := database.WritePool.Exec(ctx, "CREATE TABLE "+schema+".credentials AS SELECT * FROM public.credentials WHERE address <> $1", alias); err != nil {
+		t.Fatal(err)
+	}
+	replicaConfig := database.WritePool.Config().Copy()
+	replicaConfig.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "SET search_path TO "+schema+", public")
+		return err
+	}
+	replica, err := pgxpool.NewWithConfig(ctx, replicaConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalRead := database.ReadPool
+	t.Cleanup(originalRead.Close)
+	database.ReadPool = replica // set before the HTTP server starts; health polling is off
+	_, stale, err := rdb.GetAccountAddressesWithRetry(ctx, primary)
+	if err != nil || slices.Contains(stale, alias) {
+		t.Fatalf("lag fixture: addresses %v, err %v; want the alias absent", stale, err)
+	}
+
+	backend, err := New(rdb, ServerOptions{Name: "backend", APIKey: rwKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(backend.setupRoutes())
+	t.Cleanup(api.Close)
+	network := &backendNetwork{routes: map[string]string{
+		"10.0.1.1:8080": api.Listener.Addr().String(),
+		"10.0.1.2:8080": api.Listener.Addr().String(),
+	}}
+	tracker, _ := cachingProxy(t, "IMAP")
+	aliasID := proxy.DeriveAccountIDFromEmail(alias)
+	if err := tracker.RegisterConnection(ctx, aliasID, alias, "IMAP", "192.0.2.1:50000"); err != nil {
+		t.Fatal(err)
+	}
+	session := tracker.RegisterSession(aliasID)
+	h := newForwardingServer(t, ServerOptions{
+		Pools: testPools(),
+		AccountLookup: &routedLookup{routes: map[string]proxy.UserRoutingInfo{
+			primary: {PoolName: "pool-a"}, alias: {PoolName: "pool-a"},
+		}},
+		ConnectionTrackers: func() map[string]*server.ConnectionTracker {
+			return map[string]*server.ConnectionTracker{"IMAP-proxy": tracker}
+		},
+	}, network)
+	if rec := serveAdminRequest(t, h, http.MethodDelete, "/admin/accounts/"+primary, nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	if !isClosed(session) {
+		t.Error("successful forwarded deletion left the newly added alias session open")
 	}
 }

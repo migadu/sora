@@ -1416,8 +1416,9 @@ func (s *Server) handleAddCredential(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 	email := r.PathValue("email")
 
-	ctx := r.Context()
-
+	// Forwarding nodes use this list to end sessions on deletion. A replica
+	// can still be missing a credential that already has a session.
+	ctx := context.WithValue(r.Context(), consts.UseMasterDBKey, true)
 	credentials, err := s.rdb.ListCredentialsWithRetry(ctx, email)
 	if err != nil {
 		if errors.Is(err, server.ErrInvalidAddress) {
