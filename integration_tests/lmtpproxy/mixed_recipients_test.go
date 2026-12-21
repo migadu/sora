@@ -81,10 +81,9 @@ func TestLMTPProxy_MixedRecipients_DifferentBackends(t *testing.T) {
 			TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
 			// Important: Use RemoteLookup
 			RemoteLookup: &config.RemoteLookupConfig{
-				Enabled:          true,
-				URL:              lookupURL,
-				Timeout:          "5s",
-				LookupLocalUsers: false,
+				Enabled: true,
+				URL:     lookupURL,
+				Timeout: "5s",
 			},
 			AuthIdleTimeout: 5 * time.Second,
 		},

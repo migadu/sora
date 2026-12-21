@@ -37,7 +37,7 @@ func refuseTwiceAgainstLookup(t *testing.T, answer http.HandlerFunc) lookupRefus
 	}))
 	defer lookup.Close()
 
-	// lookup_local_users is off: the lookup service is authoritative.
+	// The lookup service is authoritative.
 	srv, err := New(context.Background(), &resilient.ResilientDatabase{}, "localhost", ServerOptions{
 		Name: "refusal", Addr: "127.0.0.1:0", RemoteAddrs: []string{"127.0.0.1:1"}, ConnectTimeout: time.Second,
 		InsecureAuth: true,
@@ -72,9 +72,8 @@ func refuseTwiceAgainstLookup(t *testing.T, answer http.HandlerFunc) lookupRefus
 // for an address it knows the proxy verifies the password against the returned hash
 // before refusing a wrong one. Every other refusal must cost the same verification and
 // be cached the same way, or the response time to a login (and to its repeat) shows
-// whether the lookup service knows the address. Before the fix a 404 or 3xx (with
-// lookup_local_users off) and a 401 or 403 were refused without a verification, and a
-// 404 or 3xx was not cached, so a repeat of the same password asked the service again.
+// whether the lookup service knows the address. Before the fix a 404 or 3xx and a 401 or
+// 403 were refused without a verification, and a 404 or 3xx was not cached, so a repeat of the same password asked the service again.
 //
 // The verifications are counted, not timed (#782): a wall-clock floor calibrated
 // under CPU contention fails a correct login that runs after the contention eases.

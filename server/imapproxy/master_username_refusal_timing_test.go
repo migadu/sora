@@ -130,7 +130,7 @@ func TestIMAPProxyWrongMasterPasswordLooksLikeAnotherSuffix(t *testing.T) {
 				}))
 				defer lookupSrv.Close()
 
-				// lookup_local_users is off: the lookup service is authoritative.
+				// The lookup service is authoritative.
 				srv, err := New(context.Background(), &resilient.ResilientDatabase{}, "localhost", ServerOptions{
 					Name: "master-refusal", Addr: "127.0.0.1:0", RemoteAddrs: []string{"127.0.0.1:1"}, ConnectTimeout: time.Second,
 					InsecureAuth:   true,

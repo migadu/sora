@@ -131,7 +131,7 @@ func TestUserAPITLSReuseStaysWithPoolAfterDNSOwnershipChange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s, err := New(context.Background(), nil, ServerOptions{Name: "pool-transfer", JWTSecret: strings.Repeat("x", 32), Pools: []proxy.PoolSpec{
+			s, err := New(context.Background(), ServerOptions{Name: "pool-transfer", JWTSecret: strings.Repeat("x", 32), Pools: []proxy.PoolSpec{
 				{Name: "a", Backends: []string{net.JoinHostPort("a.transfer.test", port)}, Settings: proxy.BackendSettings{TLS: true, TLSVerify: true, TLSCAFile: caA}},
 				{Name: "b", Backends: []string{net.JoinHostPort("b.transfer.test", port)}, Settings: proxy.BackendSettings{TLS: true, TLSVerify: true, TLSCAFile: caB}},
 			}})

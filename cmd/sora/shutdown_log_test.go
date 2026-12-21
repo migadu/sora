@@ -45,7 +45,6 @@ remote_addrs = ["192.0.2.10:143"]
 [server.remote_lookup]
 enabled = true
 url = "http://127.0.0.1:1/lookup/$email"
-lookup_local_users = false
 `, logPath)
 	cfgPath := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(cfgPath, []byte(toml), 0o600); err != nil {

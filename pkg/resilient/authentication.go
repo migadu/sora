@@ -169,9 +169,8 @@ func (rd *ResilientDatabase) GetCredentialForTokenWithRetry(ctx context.Context,
 //
 // SCOPE: This method is ONLY for PostgreSQL database lookups. It is NOT used
 // for remote lookup authentication (which is handled by the proxy's connection
-// manager). Proxy servers call this method only in the "fallback to main DB"
-// code path — either when remote lookup is not configured, or when remote
-// lookup returns "user not found" and lookup_local_users is enabled.
+// manager). Proxy servers call this method only when remote lookup is not
+// configured.
 //
 // AUTH RATE LIMITING: This method does not perform any rate limiting. Rate
 // limiting is handled by the proxy server layer (authLimiter) which records

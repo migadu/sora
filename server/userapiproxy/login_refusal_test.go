@@ -14,14 +14,13 @@ import (
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/pkg/lookupcache"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/testutils"
 	"golang.org/x/crypto/bcrypt"
 )
 
-// With named pools and lookup_local_users off, a login for an address the remote lookup
+// With named pools, a login for an address the remote lookup
 // does not know (404/3xx) or refuses (401/403) reaches no backend: a backend of another
 // pool may hold another account under that address. A login with a wrong password for an
 // address the lookup knows is answered by a backend of the user's pool: 401
@@ -59,7 +58,7 @@ func TestUserAPIProxy_LoginTheLookupRefusesLooksLikeAWrongPassword(t *testing.T)
 		{"refresh, lookup answers 404 or 3xx", &scriptedLookup{result: proxy.AuthUserNotFound}, "/user/auth/refresh", refresh, http.StatusServiceUnavailable, "Service unavailable", 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s, _ := newPoolsMaintenanceServer(t) // lookup_local_users off
+			s, _ := newPoolsMaintenanceServer(t)
 			s.settings.Store(&reloadableSettings{jwtSecret: corsTestSecret, allowedOrigins: []string{corsTestOrigin}})
 			s.lookupCache = lookupcache.New("test", "test", 5*time.Minute, time.Minute, 100, time.Hour, 0)
 			t.Cleanup(func() { _ = s.lookupCache.Stop(context.Background()) })
@@ -184,7 +183,7 @@ func TestUserAPIProxy_LoginWithAnInvalidAddressLooksLikeAWrongPassword(t *testin
 	reference, addr, hits := countingBackend(t)
 
 	for _, isDefault := range []bool{false, true} {
-		s, err := New(t.Context(), &resilient.ResilientDatabase{}, ServerOptions{
+		s, err := New(t.Context(), ServerOptions{
 			Name:      "invalid-address-proxy",
 			Addr:      "127.0.0.1:0",
 			JWTSecret: corsTestSecret,

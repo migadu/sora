@@ -186,7 +186,6 @@ func setupIMAPProxyWithRemoteLookup(t *testing.T, rdb *resilient.ResilientDataba
 			Enabled:                true,
 			URL:                    remotelookupURL + "/$email",
 			Timeout:                "10s",
-			LookupLocalUsers:       false,
 			RemoteUseProxyProtocol: true,
 		},
 		LookupCache: &config.LookupCacheConfig{

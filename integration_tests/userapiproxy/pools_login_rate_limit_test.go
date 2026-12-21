@@ -21,8 +21,8 @@ import (
 	"github.com/migadu/sora/testutils"
 )
 
-// TestUserAPIProxyPoolsLoginRateLimitIgnoresWhatTheLookupKnows (#895): with named pools
-// and lookup_local_users off, wrong passwords for an address the lookup knows are
+// TestUserAPIProxyPoolsLoginRateLimitIgnoresWhatTheLookupKnows (#895): with named pools,
+// wrong passwords for an address the lookup knows are
 // answered by a backend of the user's pool, and those for an address it does not know by
 // the proxy itself. With auth_rate_limit on the proxy both are counted and blocked
 // alike: after max_attempts_per_ip_username failures, the next login for either address
@@ -58,7 +58,7 @@ func TestUserAPIProxyPoolsLoginRateLimitIgnoresWhatTheLookupKnows(t *testing.T) 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	proxyAddr := common.GetRandomAddress(t)
-	p, err := userapiproxy.New(ctx, rdb, userapiproxy.ServerOptions{
+	p, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{
 		Name:           "test-proxy-pools-rate-limit",
 		Addr:           proxyAddr,
 		Pools:          []proxy.PoolSpec{{Name: "pool-a", Backends: []string{backend.addr()}}},

@@ -113,7 +113,7 @@ func startIPCacheProxy(t *testing.T, protocol string, lookup *config.RemoteLooku
 		go func() { _ = s.Start() }()
 		t.Cleanup(func() { _ = s.Stop() })
 	case "userapi":
-		s, err := userapiproxy.New(ctx, nil, userapiproxy.ServerOptions{Name: "ip-cache", Addr: addr, RemoteAddrs: []string{backend}, RemoteLookup: lookup, LookupCache: &cache, JWTSecret: strings.Repeat("x", 32), ProxyProtocol: true, TrustedNetworks: trusted, TrustedProxies: trusted})
+		s, err := userapiproxy.New(ctx, userapiproxy.ServerOptions{Name: "ip-cache", Addr: addr, RemoteAddrs: []string{backend}, RemoteLookup: lookup, LookupCache: &cache, JWTSecret: strings.Repeat("x", 32), ProxyProtocol: true, TrustedNetworks: trusted, TrustedProxies: trusted})
 		if err != nil {
 			t.Fatal(err)
 		}

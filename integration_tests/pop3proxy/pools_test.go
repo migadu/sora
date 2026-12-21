@@ -85,10 +85,9 @@ func setupPOP3ProxyWithPools(t *testing.T, rdb *resilient.ResilientDatabase, pro
 		AuthRateLimit:      server.AuthRateLimiterConfig{Enabled: false},
 		TrustedProxies:     []string{"127.0.0.0/8", "::1/128"},
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              lookupURL,
-			Timeout:          "5s",
-			LookupLocalUsers: false,
+			Enabled: true,
+			URL:     lookupURL,
+			Timeout: "5s",
 		},
 	}
 	p, err := pop3proxy.New(context.Background(), "test-proxy-pools", proxyAddr, rdb, opts)

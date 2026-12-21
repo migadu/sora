@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -16,9 +14,8 @@ import (
 	"github.com/migadu/sora/integration_tests/common"
 )
 
-// TestManageSieveProxyFailedDBLoginLogsUser covers #477 in the setup it was reported
-// from: the remote lookup does not know the user, lookup_local_users sends the login on
-// to PostgreSQL, and the password is wrong. The refusal must be logged with the user who
+// TestManageSieveProxyFailedDBLoginLogsUser covers #477: a proxy without a remote lookup
+// sends the login to PostgreSQL, and the password is wrong. The refusal must be logged with the user who
 // tried it; it used to read user="" because the session's username was set only once a
 // login had succeeded.
 func TestManageSieveProxyFailedDBLoginLogsUser(t *testing.T) {
@@ -32,15 +29,10 @@ func TestManageSieveProxyFailedDBLoginLogsUser(t *testing.T) {
 		t.Fatalf("Failed to create account: %v", err)
 	}
 
-	lookup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	defer lookup.Close()
-
 	logs := common.CaptureLogs(t)
 	proxyAddress := common.GetRandomAddress(t)
 	// No login gets past authentication, so the backend is never dialed.
-	proxy := setupManageSieveProxyWithFallback(t, rdb, proxyAddress, []string{"127.0.0.1:1"}, lookup.URL, true)
+	proxy := setupManageSieveProxyWithLookup(t, rdb, proxyAddress, []string{"127.0.0.1:1"}, "")
 	defer proxy.Close()
 
 	client, err := NewManageSieveClient(proxyAddress)

@@ -135,7 +135,7 @@ func TestPOP3ProxyWrongMasterPasswordLooksLikeAnotherSuffix(t *testing.T) {
 				}))
 				defer lookupSrv.Close()
 
-				// lookup_local_users is off: the lookup service is authoritative.
+				// The lookup service is authoritative.
 				srv, err := New(context.Background(), "localhost", "127.0.0.1:0", &resilient.ResilientDatabase{}, POP3ProxyServerOptions{
 					Name: "master-refusal", RemoteAddrs: []string{"127.0.0.1:1"}, ConnectTimeout: time.Second,
 					InsecureAuth:   true,

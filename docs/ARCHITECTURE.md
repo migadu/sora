@@ -146,9 +146,9 @@ At startup `sora` looks at the server types in the config and decides what it ne
 |---|---|---|
 | `imap`, `pop3` or `lmtp` | Connects (required) | Starts the S3 client, the local cache, the upload worker, the cleanup worker, the purge worker and the search indexing worker |
 | `managesieve` | Connects (required) | No |
-| `http_admin_api` | Connects (required), unless it has its own `[server.remote_lookup]` with `lookup_local_users = false`: then it serves only what the node holds in memory ([ADMIN_API.md](ADMIN_API.md#21-without-a-database)) | Only if the node also runs `imap`, `pop3` or `lmtp` |
+| `http_admin_api` | Connects (required), unless it has its own enabled `[server.remote_lookup]`: then it serves only what the node holds in memory ([ADMIN_API.md](ADMIN_API.md#21-without-a-database)) | Only if the node also runs `imap`, `pop3` or `lmtp` |
 | `http_user_api` | Connects (required) | Starts the S3 client, to serve message bodies |
-| A proxy that checks passwords in the database (no remote lookup, or `[server.remote_lookup]` with `lookup_local_users = true`) | Connects (required) | No |
+| A proxy that checks passwords in the database (no remote lookup) | Connects (required) | No |
 | Only proxies that use remote lookup, an `http_admin_api` with such a lookup, or `metrics` | Not needed | No |
 
 If a server type needs PostgreSQL and the config has no database endpoint, `sora` stops with

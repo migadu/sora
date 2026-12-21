@@ -19,10 +19,9 @@ import (
 	"github.com/migadu/sora/server/imapproxy"
 )
 
-// TestIMAPProxyFallbackToDefaultEnabled tests that when lookup_local_users=true,
-// proxy rejects auth when remotelookup has service failures (5xx errors)
-// This is NOT a failover mechanism - transient errors always reject
-func TestIMAPProxyFallbackToDefaultEnabled(t *testing.T) {
+// TestIMAPProxyLookupFailureRejects: a remote lookup that fails (5xx) is no verdict on
+// the user, and never a reason to ask the database: the login is refused.
+func TestIMAPProxyLookupFailureRejects(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
 	// Create backend IMAP server
@@ -36,46 +35,9 @@ func TestIMAPProxyFallbackToDefaultEnabled(t *testing.T) {
 	}))
 	defer remotelookupServer.Close()
 
-	// Set up IMAP proxy with remotelookup enabled and lookup_local_users=true
+	// Set up IMAP proxy with remotelookup enabled
 	proxyAddress := common.GetRandomAddress(t)
-	proxy := setupIMAPProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, true)
-	defer proxy.Close()
-
-	// Test that authentication FAILS (service unavailable, no fallback for 5xx)
-	c, err := imapclient.DialInsecure(proxyAddress, nil)
-	if err != nil {
-		t.Fatalf("Failed to dial IMAP proxy: %v", err)
-	}
-	defer c.Logout()
-
-	// Login should FAIL because 5xx errors always reject (not a failover mechanism)
-	err = c.Login(account.Email, account.Password).Wait()
-	if err == nil {
-		t.Fatal("Expected login to fail with 5xx error (service unavailable), but it succeeded")
-	}
-	t.Logf("✓ Login correctly failed with 5xx error (service unavailable): %v", err)
-}
-
-// TestIMAPProxyFallbackToDefaultDisabled tests that when lookup_local_users=false,
-// proxy still rejects auth when remotelookup has service failures (5xx errors)
-// The setting has no effect on transient errors - they always reject
-func TestIMAPProxyFallbackToDefaultDisabled(t *testing.T) {
-	common.SkipIfDatabaseUnavailable(t)
-
-	// Create backend IMAP server
-	backendServer, account := common.SetupIMAPServerWithPROXY(t)
-	defer backendServer.Close()
-
-	// Create a remotelookup server that always returns 500 (simulating service failure)
-	remotelookupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{"error": "internal server error"})
-	}))
-	defer remotelookupServer.Close()
-
-	// Set up IMAP proxy with remotelookup enabled and lookup_local_users=false
-	proxyAddress := common.GetRandomAddress(t)
-	proxy := setupIMAPProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, false)
+	proxy := setupIMAPProxyWithLookup(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL)
 	defer proxy.Close()
 
 	// Test that authentication FAILS (service unavailable, regardless of setting)
@@ -93,8 +55,9 @@ func TestIMAPProxyFallbackToDefaultDisabled(t *testing.T) {
 	t.Logf("✓ Login correctly failed with 5xx error (service unavailable): %v", err)
 }
 
-// TestIMAPProxyFallbackUserNotFound tests user-not-found (404) behavior based on lookup_local_users setting
-func TestIMAPProxyFallbackUserNotFound(t *testing.T) {
+// TestIMAPProxyUserNotFoundIsRefused: a user the remote lookup does not know (404) is
+// refused, also one the database holds: the lookup answers for every user.
+func TestIMAPProxyUserNotFoundIsRefused(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
 	// Create backend IMAP server
@@ -108,31 +71,10 @@ func TestIMAPProxyFallbackUserNotFound(t *testing.T) {
 	}))
 	defer remotelookupServer.Close()
 
-	t.Run("FallbackEnabled", func(t *testing.T) {
-		// Set up proxy with lookup_local_users=true
-		// User-not-found (404) should fall back to main DB
-		proxyAddress := common.GetRandomAddress(t)
-		proxy := setupIMAPProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, true)
-		defer proxy.Close()
-
-		c, err := imapclient.DialInsecure(proxyAddress, nil)
-		if err != nil {
-			t.Fatalf("Failed to dial IMAP proxy: %v", err)
-		}
-		defer c.Logout()
-
-		// Login should succeed by falling back to main DB
-		if err := c.Login(account.Email, account.Password).Wait(); err != nil {
-			t.Fatalf("Login failed when user not found with lookup_local_users=true: %v", err)
-		}
-		t.Log("✓ Login succeeded when user not found (404) with lookup_local_users=true")
-	})
-
-	t.Run("FallbackDisabled", func(t *testing.T) {
-		// Set up proxy with lookup_local_users=false
+	t.Run("Refused", func(t *testing.T) {
 		// User-not-found (404) should reject (remotelookup is authoritative)
 		proxyAddress := common.GetRandomAddress(t)
-		proxy := setupIMAPProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, false)
+		proxy := setupIMAPProxyWithLookup(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL)
 		defer proxy.Close()
 
 		c, err := imapclient.DialInsecure(proxyAddress, nil)
@@ -144,9 +86,9 @@ func TestIMAPProxyFallbackUserNotFound(t *testing.T) {
 		// Login should fail because lookup is disabled and user not found in remotelookup
 		err = c.Login(account.Email, account.Password).Wait()
 		if err == nil {
-			t.Fatal("Expected login to fail with lookup_local_users=false when user not found (404), but it succeeded")
+			t.Fatal("Expected login to fail when user not found (404), but it succeeded")
 		}
-		t.Logf("✓ Login correctly failed when user not found (404) with lookup_local_users=false: %v", err)
+		t.Logf("✓ Login correctly failed when user not found (404): %v", err)
 	})
 }
 
@@ -165,9 +107,8 @@ func TestIMAPProxyFallback403Forbidden(t *testing.T) {
 	}))
 	defer remotelookupServer.Close()
 
-	// Set up proxy with lookup_local_users=true (shouldn't matter for 403)
 	proxyAddress := common.GetRandomAddress(t)
-	proxy := setupIMAPProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, true)
+	proxy := setupIMAPProxyWithLookup(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL)
 	defer proxy.Close()
 
 	c, err := imapclient.DialInsecure(proxyAddress, nil)
@@ -176,7 +117,7 @@ func TestIMAPProxyFallback403Forbidden(t *testing.T) {
 	}
 	defer c.Logout()
 
-	// Login should fail because 403 means AuthFailed (no fallback regardless of setting)
+	// Login should fail because 403 means AuthFailed (no fallback)
 	err = c.Login(account.Email, account.Password).Wait()
 	if err == nil {
 		t.Fatal("Expected login to fail with HTTP 403 Forbidden, but it succeeded")
@@ -199,9 +140,8 @@ func TestIMAPProxyFallback401Unauthorized(t *testing.T) {
 	}))
 	defer remotelookupServer.Close()
 
-	// Set up proxy with lookup_local_users=true (shouldn't matter for 401)
 	proxyAddress := common.GetRandomAddress(t)
-	proxy := setupIMAPProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, true)
+	proxy := setupIMAPProxyWithLookup(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL)
 	defer proxy.Close()
 
 	c, err := imapclient.DialInsecure(proxyAddress, nil)
@@ -210,7 +150,7 @@ func TestIMAPProxyFallback401Unauthorized(t *testing.T) {
 	}
 	defer c.Logout()
 
-	// Login should fail because 401 means AuthFailed (no fallback regardless of setting)
+	// Login should fail because 401 means AuthFailed (no fallback)
 	err = c.Login(account.Email, account.Password).Wait()
 	if err == nil {
 		t.Fatal("Expected login to fail with HTTP 401 Unauthorized, but it succeeded")
@@ -218,8 +158,9 @@ func TestIMAPProxyFallback401Unauthorized(t *testing.T) {
 	t.Logf("✓ Login correctly failed with HTTP 401 Unauthorized (AuthFailed): %v", err)
 }
 
-// setupIMAPProxyWithFallback creates IMAP proxy with remotelookup and configurable fallback
-func setupIMAPProxyWithFallback(t *testing.T, rdb *resilient.ResilientDatabase, proxyAddr string, backendAddrs []string, remotelookupURL string, fallbackToDefault bool) *common.TestServer {
+// setupIMAPProxyWithLookup creates a IMAP proxy that asks the remote lookup at
+// remotelookupURL, or authenticates against the database when it is "".
+func setupIMAPProxyWithLookup(t *testing.T, rdb *resilient.ResilientDatabase, proxyAddr string, backendAddrs []string, remotelookupURL string) *common.TestServer {
 	t.Helper()
 
 	hostname := "test-proxy-fallback"
@@ -247,16 +188,19 @@ func setupIMAPProxyWithFallback(t *testing.T, rdb *resilient.ResilientDatabase, 
 		},
 		TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              remotelookupURL + "/?email=$email",
-			Timeout:          "5s",
-			LookupLocalUsers: fallbackToDefault,
+			Enabled: true,
+			URL:     remotelookupURL + "/?email=$email",
+			Timeout: "5s",
 		},
+	}
+
+	if remotelookupURL == "" {
+		opts.RemoteLookup = nil
 	}
 
 	proxy, err := imapproxy.New(context.Background(), rdb, hostname, opts)
 	if err != nil {
-		t.Fatalf("Failed to create IMAP proxy with fallback=%v: %v", fallbackToDefault, err)
+		t.Fatalf("Failed to create IMAP proxy: %v", err)
 	}
 
 	// Start proxy in background

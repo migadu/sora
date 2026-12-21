@@ -415,10 +415,9 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 			}
 
 			// An error is no verdict on the user, whatever its kind (network, 5xx,
-			// circuit breaker, a malformed answer, or one this proxy cannot classify):
-			// NEVER fall back to the database. Only a definite "not found" does, and
-			// only with lookup_local_users (below); without it this node may have no
-			// database at all. Nothing is wrong with the client's credentials: answer a
+			// circuit breaker, a malformed answer, or one this proxy cannot classify),
+			// and never a reason to ask the database: with a remote lookup this node may
+			// have none. Nothing is wrong with the client's credentials: answer a
 			// temporary failure (-ERR [SYS/TEMP]) and do not charge the auth rate
 			// limiter, or clients retrying during an outage get delayed and blocked.
 			s.WarnLog("remotelookup transient error - service unavailable", "error", err)
@@ -529,41 +528,36 @@ func (s *POP3ProxySession) authenticate(username, password string) error {
 				return server.ErrAuthServiceUnavailable
 
 			case proxy.AuthUserNotFound:
-				// User not found in remotelookup (404/3xx)
-				if s.server.remotelookupConfig != nil && s.server.remotelookupConfig.ShouldLookupLocalUsers() {
-					s.InfoLog("user not found in remotelookup, local lookup enabled - attempting main DB")
-					metrics.RemoteLookupResult.WithLabelValues("pop3", "user_not_found_fallback").Inc()
-					// Fallthrough to main DB auth
-				} else {
-					// The lookup service never sees the password. A wrong password for an
-					// address it knows is refused after a verification against the returned
-					// hash, and the refusal is cached (AuthFailed above). Refuse this one
-					// the same way, or the response time to the login and to its repeat
-					// shows which addresses the service knows. A master login checks no
-					// hash for a known address, so it spends none here either.
-					if !masterAuthValidated {
-						db.DummyVerifyPassword(password)
-					}
-					if s.server.lookupCache != nil {
-						s.server.lookupCache.SetIfGeneration(cacheGeneration, s.server.name, username, &lookupcache.CacheEntry{
-							PasswordDigest: lookupcache.NewPasswordDigest(password),
-							Result:         lookupcache.AuthUserNotFound,
-							IsNegative:     true,
-						})
-					}
-					s.InfoLog("user not found in remotelookup, local lookup disabled - rejecting")
-					metrics.RemoteLookupResult.WithLabelValues("pop3", "user_not_found_rejected").Inc()
-					server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
-					metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
-					return consts.ErrAuthenticationFailed
+				// User not found in remotelookup (404/3xx): the lookup answers for every
+				// user, so this one is refused.
+				//
+				// The lookup service never sees the password. A wrong password for an
+				// address it knows is refused after a verification against the returned
+				// hash, and the refusal is cached (AuthFailed above). Refuse this one
+				// the same way, or the response time to the login and to its repeat
+				// shows which addresses the service knows. A master login checks no
+				// hash for a known address, so it spends none here either.
+				if !masterAuthValidated {
+					db.DummyVerifyPassword(password)
 				}
+				if s.server.lookupCache != nil {
+					s.server.lookupCache.SetIfGeneration(cacheGeneration, s.server.name, username, &lookupcache.CacheEntry{
+						PasswordDigest: lookupcache.NewPasswordDigest(password),
+						Result:         lookupcache.AuthUserNotFound,
+						IsNegative:     true,
+					})
+				}
+				s.InfoLog("user not found in remotelookup - rejecting")
+				metrics.RemoteLookupResult.WithLabelValues("pop3", "user_not_found_rejected").Inc()
+				server.RecordAuthAttemptKeys(ctx, s.server.authLimiter, s.clientConn, s.proxyInfo, authKeys, false)
+				metrics.AuthenticationAttempts.WithLabelValues("pop3_proxy", s.server.name, s.server.hostname, "failure").Inc()
+				return consts.ErrAuthenticationFailed
 			}
 		}
 	}
 
-	// Fallback to main DB
-	// If master auth was already validated, just get account ID and continue
-	// Otherwise, authenticate via main DB
+	// Without a remote lookup the database authenticates the user: if master auth
+	// was already validated, it only gives the account ID.
 	//
 	// A username that does not parse names no account: a failed login like any
 	// other, recorded and counted. Every login without a remote lookup gets here.

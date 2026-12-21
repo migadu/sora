@@ -198,8 +198,6 @@ func New(appCtx context.Context, rdb *resilient.ResilientDatabase, hostname stri
 	// Initialize remotelookup client if configured
 	routingLookup, err := proxy.InitializeRemoteLookup("managesieve", opts.RemoteLookup, opts.RemotePort)
 	if err != nil {
-		// Also with lookup_local_users, which adds the database for the users the
-		// lookup does not know and does not make the lookup optional.
 		cancel()
 		return nil, fmt.Errorf("failed to initialize remotelookup client: %w", err)
 	}

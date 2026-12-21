@@ -304,16 +304,15 @@ func (c *HTTPRemoteLookupClient) LookupUserRouteWithClientIP(ctx context.Context
 		// Check status code first - for error responses, status code is all we need
 		// Don't waste time reading/parsing body for non-200 responses
 
-		// 404 means user not found in remote system - fallback to DB if configured
+		// 404 means user not found in remote system: the caller refuses the user
 		if resp.StatusCode == http.StatusNotFound {
 			logger.Debug("remotelookup: User not found (404)", "user", lookupEmail)
 			return map[string]any{"result": AuthUserNotFound}, nil
 		}
 
-		// 3xx redirects mean "user exists but handle elsewhere" - this is a redirect to fallback
-		// Only fallback if lookup_local_users is enabled, otherwise reject (handled by caller)
+		// 3xx redirects are read as "not found" too: the caller refuses the user
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			logger.Debug("remotelookup: User redirect (3xx) - proceed to fallback", "status", resp.StatusCode, "user", lookupEmail)
+			logger.Debug("remotelookup: User redirect (3xx) - not found", "status", resp.StatusCode, "user", lookupEmail)
 			return map[string]any{"result": AuthUserNotFound}, nil
 		}
 
@@ -435,10 +434,9 @@ func (c *HTTPRemoteLookupClient) LookupUserRouteWithClientIP(ctx context.Context
 	if resultMap, ok := result.(map[string]any); ok {
 		if authResult, ok := resultMap["result"].(AuthResult); ok {
 			if authResult == AuthUserNotFound {
-				// Not cached here, and no dummy verification here: with lookup_local_users
-				// the caller goes on to the database login, which verifies; otherwise the
-				// caller refuses, spends the verification itself and caches the refusal
-				// for that password, as it does a wrong one.
+				// Not cached here, and no dummy verification here: the caller refuses,
+				// spends the verification itself and caches the refusal for that
+				// password, as it does a wrong one.
 				return nil, AuthUserNotFound, nil
 			}
 			if authResult == AuthFailed {

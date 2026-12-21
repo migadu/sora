@@ -226,7 +226,7 @@ func TestSoraAppliesASIGHUPOnceTheServersRun(t *testing.T) {
 	logPath := filepath.Join(dir, "sora.log")
 	cfgPath := filepath.Join(dir, "sora.toml")
 	addr := common.GetRandomAddress(t)
-	// A remote_lookup proxy without lookup_local_users needs no database.
+	// A remote_lookup proxy needs no database.
 	config := func(authIdleTimeout string) string {
 		return fmt.Sprintf(`
 [logging]

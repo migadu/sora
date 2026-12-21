@@ -75,7 +75,7 @@ func setupE2ETest(t *testing.T, rdb *resilient.ResilientDatabase, allowedHosts [
 		RemoteUseProxyProtocol: true, // Enable outgoing PROXY protocol from proxy to backend
 	}
 
-	proxy, err := userapiproxy.New(ctx, rdb, proxyOpts)
+	proxy, err := userapiproxy.New(ctx, proxyOpts)
 	if err != nil {
 		cancel()
 		t.Fatalf("Failed to create User API proxy: %v", err)

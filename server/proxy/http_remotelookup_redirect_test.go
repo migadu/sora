@@ -83,9 +83,8 @@ func TestHTTPRemoteLookupDoesNotFollowRedirects(t *testing.T) {
 
 // TestHTTPRemoteLookupNotFoundAnswersKeepConnection: a not-found answer (404, or a 3xx
 // now that redirects are not followed) must leave the keep-alive connection reusable.
-// An HTTP/1.1 body closed unread makes the transport drop the connection, so on a split
-// deployment (lookup_local_users) every lookup of a local user would pay a new TCP and
-// TLS handshake. Go's redirect follower used to drain the 3xx body for us.
+// An HTTP/1.1 body closed unread makes the transport drop the connection, so every
+// lookup of an address the service does not know would pay a new TCP and TLS handshake. Go's redirect follower used to drain the 3xx body for us.
 func TestHTTPRemoteLookupNotFoundAnswersKeepConnection(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

@@ -207,7 +207,7 @@ var (
 			Name: "sora_remote_lookup_result_total",
 			Help: "Total number of remote lookup results by outcome type.",
 		},
-		[]string{"protocol", "result"}, // protocol: imap/lmtp/pop3/managesieve, result: success/user_not_found_fallback/transient_error_fallback/transient_error_rejected
+		[]string{"protocol", "result"}, // protocol: imap/lmtp/pop3/managesieve, result: success/user_not_found_rejected/transient_error_rejected/...
 	)
 
 	RemoteLookupDuration = promauto.NewHistogramVec(

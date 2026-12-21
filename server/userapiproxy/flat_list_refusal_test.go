@@ -13,7 +13,6 @@ import (
 
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/pkg/lookupcache"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/testutils"
 	"golang.org/x/crypto/bcrypt"
@@ -21,7 +20,7 @@ import (
 
 // A flat remote_addrs list refuses the users the remote lookup refuses, as named pools
 // do (#911). A 401/403 is "the way to refuse an account" (config.toml.example), with no
-// fallback, and a 404/3xx without lookup_local_users is a refusal too. Routed into the
+// fallback, and a 404/3xx is a refusal too. Routed into the
 // list, the backend logged such a user in with the right password, and served the
 // requests of a token issued before the refusal. A login is answered as a wrong password
 // (401 {"error": "Invalid credentials"}, the backend's headers, one password
@@ -29,9 +28,8 @@ import (
 // backend. The second request of each pair is answered from the lookup cache where the
 // answer is cached (a 404).
 //
-// What still reaches the list: a user the lookup does not know with lookup_local_users
-// (the backend checks its own database), and any user while the lookup cannot be asked
-// (a flat list is one pool, routed as before pools).
+// What still reaches the list: any user while the lookup cannot be asked (a flat list is
+// one pool, routed as before pools).
 func TestUserAPIProxy_FlatListRefusesWhatTheLookupRefuses(t *testing.T) {
 	origCost := db.BcryptCost
 	db.BcryptCost = bcrypt.MinCost
@@ -57,30 +55,26 @@ func TestUserAPIProxy_FlatListRefusesWhatTheLookupRefuses(t *testing.T) {
 		return &scriptedLookup{result: proxy.AuthTemporarilyUnavailable, err: errors.New("connection refused")}
 	}
 	for _, c := range []struct {
-		name             string
-		lookup           *scriptedLookup
-		lookupLocalUsers bool
-		method, path     string
-		body             string
-		code             int    // the proxy's own answer; 0 = forwarded to the backend
-		msg              string // its error
-		verifications    int    // per request
+		name          string
+		lookup        *scriptedLookup
+		method, path  string
+		body          string
+		code          int    // the proxy's own answer; 0 = forwarded to the backend
+		msg           string // its error
+		verifications int    // per request
 	}{
-		{"login, lookup answers 401 or 403", refused(), false, http.MethodPost, "/user/auth/login", login, http.StatusUnauthorized, "Invalid credentials", 1},
-		{"login, lookup answers 401 or 403, lookup_local_users on", refused(), true, http.MethodPost, "/user/auth/login", login, http.StatusUnauthorized, "Invalid credentials", 1},
-		{"login, lookup answers 404 or 3xx", unknown(), false, http.MethodPost, "/user/auth/login", login, http.StatusUnauthorized, "Invalid credentials", 1},
-		{"token request, lookup answers 401 or 403", refused(), false, http.MethodGet, "/user/mailboxes", "", http.StatusServiceUnavailable, "Service unavailable", 0},
-		{"token request, lookup answers 404 or 3xx", unknown(), false, http.MethodGet, "/user/mailboxes", "", http.StatusServiceUnavailable, "Service unavailable", 0},
-		{"refresh, lookup answers 401 or 403", refused(), false, http.MethodPost, "/user/auth/refresh", refresh, http.StatusServiceUnavailable, "Service unavailable", 0},
-		{"refresh, lookup answers 404 or 3xx", unknown(), false, http.MethodPost, "/user/auth/refresh", refresh, http.StatusServiceUnavailable, "Service unavailable", 0},
+		{"login, lookup answers 401 or 403", refused(), http.MethodPost, "/user/auth/login", login, http.StatusUnauthorized, "Invalid credentials", 1},
+		{"login, lookup answers 404 or 3xx", unknown(), http.MethodPost, "/user/auth/login", login, http.StatusUnauthorized, "Invalid credentials", 1},
+		{"token request, lookup answers 401 or 403", refused(), http.MethodGet, "/user/mailboxes", "", http.StatusServiceUnavailable, "Service unavailable", 0},
+		{"token request, lookup answers 404 or 3xx", unknown(), http.MethodGet, "/user/mailboxes", "", http.StatusServiceUnavailable, "Service unavailable", 0},
+		{"refresh, lookup answers 401 or 403", refused(), http.MethodPost, "/user/auth/refresh", refresh, http.StatusServiceUnavailable, "Service unavailable", 0},
+		{"refresh, lookup answers 404 or 3xx", unknown(), http.MethodPost, "/user/auth/refresh", refresh, http.StatusServiceUnavailable, "Service unavailable", 0},
 
-		{"login, lookup answers 404 or 3xx, lookup_local_users on", unknown(), true, http.MethodPost, "/user/auth/login", login, 0, "", 0},
-		{"token request, lookup answers 404 or 3xx, lookup_local_users on", unknown(), true, http.MethodGet, "/user/mailboxes", "", 0, "", 0},
-		{"login, lookup service down", down(), false, http.MethodPost, "/user/auth/login", login, 0, "", 0},
-		{"token request, lookup service down", down(), false, http.MethodGet, "/user/mailboxes", "", 0, "", 0},
+		{"login, lookup service down", down(), http.MethodPost, "/user/auth/login", login, 0, "", 0},
+		{"token request, lookup service down", down(), http.MethodGet, "/user/mailboxes", "", 0, "", 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s, err := New(t.Context(), &resilient.ResilientDatabase{}, ServerOptions{
+			s, err := New(t.Context(), ServerOptions{
 				Name:           "flat-list-proxy",
 				Addr:           "127.0.0.1:0",
 				RemoteAddrs:    []string{strings.TrimPrefix(backend.URL, "http://")},
@@ -97,7 +91,6 @@ func TestUserAPIProxy_FlatListRefusesWhatTheLookupRefuses(t *testing.T) {
 			s.lookupCache = lookupcache.New("test", "test", 5*time.Minute, time.Minute, 100, time.Hour, 0)
 			t.Cleanup(func() { _ = s.lookupCache.Stop(context.Background()) })
 			s.routingLookup = c.lookup
-			s.lookupLocalUsers = c.lookupLocalUsers
 			handler := s.setupHandler()
 
 			for i := 1; i <= 2; i++ {

@@ -193,30 +193,6 @@ func TestIMAPProxyDefaultPoolTakesAnswersWithoutPool(t *testing.T) {
 	expectUnavailable(t, "auth-only answer with the dead pool as default", imapLogin(t, setupIMAPProxy(t, rdb, []proxy.PoolSpec{live, deadDefault}, lookupURL, nil), user))
 }
 
-// TestIMAPProxyLocalUsersLandInDefaultPool: with lookup_local_users, a user the lookup does
-// not know authenticates against the local database and is routed into the default pool,
-// and only there.
-func TestIMAPProxyLocalUsersLandInDefaultPool(t *testing.T) {
-	common.SkipIfDatabaseUnavailable(t)
-	backend, _ := common.SetupIMAPServerWithPROXY(t)
-	defer backend.Close()
-	rdb := backend.ResilientDB
-
-	user := common.CreateTestAccountWithEmail(t, rdb, fmt.Sprintf("local-%d@example.com", time.Now().UnixNano()), "pw")
-	_, lookupURL := newPoolLookup(t) // knows nobody: every lookup is a 404
-
-	live := proxy.PoolSpec{Name: "live", Backends: []string{backend.Address}, Settings: proxy.BackendSettings{UseProxyProtocol: true}}
-	dead := proxy.PoolSpec{Name: "dead", Backends: []string{"127.0.0.1:1"}, Settings: proxy.BackendSettings{UseProxyProtocol: true}}
-	liveDefault, deadDefault := live, dead
-	liveDefault.Default, deadDefault.Default = true, true
-	localUsers := func(o *imapproxy.ServerOptions) { o.RemoteLookup.LookupLocalUsers = true }
-
-	if err := imapLogin(t, setupIMAPProxy(t, rdb, []proxy.PoolSpec{liveDefault, dead}, lookupURL, localUsers), user); err != nil {
-		t.Fatalf("local user with the live pool as default: %v", err)
-	}
-	expectUnavailable(t, "local user with the dead pool as default", imapLogin(t, setupIMAPProxy(t, rdb, []proxy.PoolSpec{live, deadDefault}, lookupURL, localUsers), user))
-}
-
 // TestIMAPProxyWithoutPoolsIgnoresPoolAnswer: a proxy still configured with remote_addrs
 // (no [[pool]] blocks) keeps serving a user whose lookup answer already names a pool, from
 // remote_addrs, so the lookup API can switch to pool answers before every proxy is

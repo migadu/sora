@@ -109,10 +109,9 @@ components:
             error: "Request body too large"
     NoDatabase:
       description: >-
-        This node has no database: its Admin API has its own remote_lookup with
-        lookup_local_users = false, and no other server on the node needs one. Only the
-        endpoints that read the node's memory are served. No Retry-After: waiting does not
-        give the node a database.
+        This node has no database: its Admin API has its own enabled remote_lookup, and no
+        other server on the node needs one. Only the endpoints that read the node's memory
+        are served. No Retry-After: waiting does not give the node a database.
       content:
         application/json:
           schema:

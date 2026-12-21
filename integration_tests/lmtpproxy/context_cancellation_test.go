@@ -49,7 +49,7 @@ func TestLMTPProxyRemoteLookupContextCancellation(t *testing.T) {
 	defer remotelookupServer.Close()
 	defer close(remotelookupBlockChan)
 
-	// Set up LMTP proxy with remotelookup enabled and fallback disabled
+	// Set up LMTP proxy with remotelookup enabled
 	proxyAddress := common.GetRandomAddress(t)
 	rdb := common.SetupTestDatabase(t)
 
@@ -64,10 +64,9 @@ func TestLMTPProxyRemoteLookupContextCancellation(t *testing.T) {
 		ConnectTimeout:         5 * time.Second,
 		AuthIdleTimeout:        30 * time.Second,
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              remotelookupServer.URL + "/$email",
-			Timeout:          "30s", // Long timeout - we'll cancel before this
-			LookupLocalUsers: false, // Disable fallback to ensure remotelookup path is tested
+			Enabled: true,
+			URL:     remotelookupServer.URL + "/$email",
+			Timeout: "30s", // Long timeout - we'll cancel before this
 		},
 	}
 

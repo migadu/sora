@@ -22,12 +22,10 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/migadu/sora/cluster"
 	"github.com/migadu/sora/config"
-	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/logger"
 	"github.com/migadu/sora/pkg/lookupcache"
 	"github.com/migadu/sora/pkg/metrics"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
 )
@@ -61,11 +59,9 @@ type Server struct {
 	hostname               string // labels the metrics, like every other server's hostname
 	addr                   string
 	connManager            *proxy.ConnectionManager
-	remoteUseProxyProtocol bool // the server's own PROXY-header setting; a named pool's setting overrides it per route
-	remoteTLS              bool // the server's own backend TLS setting; a named pool's setting overrides it per route
-	remoteTLSVerify        bool // the server's own backend certificate check; likewise
-	lookupLocalUsers       bool // a user the remote lookup does not know is routed into the default pool
-	rdb                    *resilient.ResilientDatabase
+	remoteUseProxyProtocol bool                     // the server's own PROXY-header setting; a named pool's setting overrides it per route
+	remoteTLS              bool                     // the server's own backend TLS setting; a named pool's setting overrides it per route
+	remoteTLSVerify        bool                     // the server's own backend certificate check; likewise
 	routingLookup          proxy.UserRoutingLookup  // RemoteLookup client for user routing (optional)
 	affinityManager        *server.AffinityManager  // Affinity manager for sticky routing (optional)
 	lookupCache            *lookupcache.LookupCache // Route lookup cache (optional)
@@ -160,7 +156,7 @@ func checkJWTSecret(secret string) error {
 }
 
 // New creates a new User API proxy server
-func New(appCtx context.Context, rdb *resilient.ResilientDatabase, opts ServerOptions) (*Server, error) {
+func New(appCtx context.Context, opts ServerOptions) (*Server, error) {
 	ctx, cancel := context.WithCancel(appCtx)
 
 	if len(opts.RemoteAddrs) == 0 && len(opts.Pools) == 0 {
@@ -184,8 +180,6 @@ func New(appCtx context.Context, rdb *resilient.ResilientDatabase, opts ServerOp
 	if opts.RemoteLookup != nil && opts.RemoteLookup.Enabled {
 		remotelookupClient, err := proxy.InitializeRemoteLookup("userapi", opts.RemoteLookup, opts.RemotePort)
 		if err != nil {
-			// Also with lookup_local_users, which adds the database for the users the
-			// lookup does not know and does not make the lookup optional.
 			cancel()
 			return nil, fmt.Errorf("remotelookup initialization failed: %w", err)
 		}
@@ -400,8 +394,6 @@ func New(appCtx context.Context, rdb *resilient.ResilientDatabase, opts ServerOp
 		remoteUseProxyProtocol: opts.RemoteUseProxyProtocol,
 		remoteTLS:              opts.RemoteTLS,
 		remoteTLSVerify:        opts.RemoteTLSVerify,
-		lookupLocalUsers:       opts.RemoteLookup != nil && opts.RemoteLookup.ShouldLookupLocalUsers(),
-		rdb:                    rdb,
 		routingLookup:          routingLookup,
 		affinityManager:        opts.AffinityManager,
 		lookupCache:            lookupCache,
@@ -724,9 +716,8 @@ var errAuthBodyTooLarge = errors.New("auth request body too large")
 // not be the user's pool.
 var errRefreshTokenRefused = errors.New("refresh token refused")
 
-// errUserRefused is a user the remote lookup does not know (404/3xx) while
-// lookup_local_users is off, or one whose account it refuses (401/403): a verdict on the
-// user, not an outage. No backend may answer for that user, with named pools or a flat
+// errUserRefused is a user the remote lookup does not know (404/3xx), or one whose
+// account it refuses (401/403): a verdict on the user, not an outage. No backend may answer for that user, with named pools or a flat
 // remote_addrs list, so routeUser routes the request nowhere.
 var errUserRefused = errors.New("user refused by the remote lookup")
 
@@ -929,12 +920,9 @@ func (s *Server) getBackendForUser(ctx context.Context, email string, accountID 
 // is refused rather than routed into the default pool: account IDs are local to a pool's
 // database, so a backend of another pool is the wrong place for the user. That backend
 // refuses the token unless its address is a credential of the token's account ID in its
-// own database (userapi tokenAccount), but routing does not lean on that check. With
-// lookup_local_users, a JWT request the lookup does not know also has to identify an
-// active local account before it can enter the default pool.
+// own database (userapi tokenAccount), but routing does not lean on that check.
 //
-// A user the lookup does not know (without lookup_local_users) or refuses is
-// errUserRefused, with named pools or a flat remote_addrs list. A flat list is one pool:
+// A user the lookup does not know or refuses is errUserRefused, with named pools or a flat remote_addrs list. A flat list is one pool:
 // a lookup that fails still routes into it, as before pools.
 //
 // A backend in maintenance is never picked. A pin to one routes the user among that
@@ -1058,29 +1046,9 @@ func (s *Server) routeUser(ctx context.Context, email string, accountID int64, f
 			s.cacheRoute(cacheGeneration, email, &lookupcache.CacheEntry{AccountID: accountID, PoolName: routingInfo.PoolName})
 		}
 	}
-	if notFound && !s.lookupLocalUsers {
+	if notFound {
 		// With a flat list too: its backends would log the user in from their database.
-		return backendRoute{}, fmt.Errorf("%w: not known to the remote lookup, and lookup_local_users is off", errUserRefused)
-	}
-	if notFound && named {
-		// A valid JWT from another pool may carry the ID of an unrelated local
-		// account. A lookup miss is not evidence that its owner is a local user.
-		// Logins are authenticated by the backend. Requests carrying a token,
-		// including refreshes, need this check on every fallback, including
-		// negative-cache hits; the routing cache cannot establish local ownership.
-		if !forAuth || accountID != 0 {
-			if s.rdb == nil {
-				return backendRoute{}, fmt.Errorf("cannot verify local token ownership without a local database")
-			}
-			localCtx, cancel := context.WithTimeout(ctx, s.rdb.GetQueryTimeout())
-			defer cancel()
-			// A read replica may retain active account state after revocation.
-			localCtx = context.WithValue(localCtx, consts.UseMasterDBKey, true)
-			localID, err := s.rdb.GetActiveAccountIDByAddressWithRetry(localCtx, email)
-			if err != nil || accountID <= 0 || localID != accountID {
-				return backendRoute{}, fmt.Errorf("token does not identify an active local account")
-			}
-		}
+		return backendRoute{}, fmt.Errorf("%w: not known to the remote lookup", errUserRefused)
 	}
 
 	// 3. Inside the pool: affinity, then consistent hash.

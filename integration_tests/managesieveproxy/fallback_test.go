@@ -20,59 +20,9 @@ import (
 	"github.com/migadu/sora/server/managesieveproxy"
 )
 
-// TestManageSieveProxyFallbackToDefaultEnabled tests that when lookup_local_users=true,
-// proxy still rejects auth when remotelookup has service failures (5xx errors)
-// This is NOT a failover mechanism - transient errors always reject
-func TestManageSieveProxyFallbackToDefaultEnabled(t *testing.T) {
-	common.SkipIfDatabaseUnavailable(t)
-
-	// Create backend ManageSieve server
-	backendServer, account := common.SetupManageSieveServerWithMaster(t)
-	defer backendServer.Close()
-
-	// Create a remotelookup server that always returns 500 (simulating service failure)
-	remotelookupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{"error": "internal server error"})
-	}))
-	defer remotelookupServer.Close()
-
-	// Set up ManageSieve proxy with remotelookup enabled and lookup_local_users=true
-	proxyAddress := common.GetRandomAddress(t)
-	proxy := setupManageSieveProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, true)
-	defer proxy.Close()
-
-	// Test that authentication FAILS (service unavailable, no fallback for 5xx)
-	client, err := NewManageSieveClient(proxyAddress)
-	if err != nil {
-		t.Fatalf("Failed to connect to ManageSieve proxy: %v", err)
-	}
-	defer client.Close()
-
-	// Authenticate using PLAIN mechanism
-	authString := fmt.Sprintf("\x00%s\x00%s", account.Email, account.Password)
-	authBase64 := base64.StdEncoding.EncodeToString([]byte(authString))
-
-	err = client.SendCommand(fmt.Sprintf("AUTHENTICATE \"PLAIN\" \"%s\"", authBase64))
-	if err != nil {
-		t.Fatalf("Failed to send AUTHENTICATE command: %v", err)
-	}
-
-	response, err := client.ReadResponse()
-	if err != nil {
-		t.Fatalf("Failed to read AUTHENTICATE response: %v", err)
-	}
-
-	if strings.HasPrefix(response, "OK") {
-		t.Fatalf("Expected authentication to fail with 5xx error (service unavailable), but it succeeded: %s", response)
-	}
-	t.Logf("✓ Authentication correctly failed with 5xx error (service unavailable): %s", response)
-}
-
-// TestManageSieveProxyFallbackToDefaultDisabled tests that when lookup_local_users=false,
-// proxy still rejects auth when remotelookup has service failures (5xx errors)
-// The setting has no effect on transient errors - they always reject
-func TestManageSieveProxyFallbackToDefaultDisabled(t *testing.T) {
+// TestManageSieveProxyLookupFailureRejects: a remote lookup that fails (5xx) is no verdict on
+// the user, and never a reason to ask the database: the login is refused.
+func TestManageSieveProxyLookupFailureRejects(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
 	// Create backend ManageSieve server
@@ -86,9 +36,9 @@ func TestManageSieveProxyFallbackToDefaultDisabled(t *testing.T) {
 	}))
 	defer remotelookupServer.Close()
 
-	// Set up ManageSieve proxy with remotelookup enabled and lookup_local_users=false
+	// Set up ManageSieve proxy with remotelookup enabled
 	proxyAddress := common.GetRandomAddress(t)
-	proxy := setupManageSieveProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, false)
+	proxy := setupManageSieveProxyWithLookup(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL)
 	defer proxy.Close()
 
 	// Test that authentication fails (no fallback allowed)
@@ -113,13 +63,14 @@ func TestManageSieveProxyFallbackToDefaultDisabled(t *testing.T) {
 	}
 
 	if !strings.HasPrefix(response, "NO") && !strings.HasPrefix(response, "BYE") {
-		t.Fatalf("Expected authentication to fail with lookup_local_users=false, but got: %s", response)
+		t.Fatalf("Expected authentication to fail, but got: %s", response)
 	}
-	t.Logf("✓ Authentication correctly failed with lookup_local_users=false: %s", response)
+	t.Logf("✓ Authentication correctly failed: %s", response)
 }
 
-// TestManageSieveProxyFallbackUserNotFound tests user-not-found (404) behavior based on lookup_local_users setting
-func TestManageSieveProxyFallbackUserNotFound(t *testing.T) {
+// TestManageSieveProxyUserNotFoundIsRefused: a user the remote lookup does not know (404) is
+// refused, also one the database holds: the lookup answers for every user.
+func TestManageSieveProxyUserNotFoundIsRefused(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 
 	// Create backend ManageSieve server
@@ -133,10 +84,9 @@ func TestManageSieveProxyFallbackUserNotFound(t *testing.T) {
 	}))
 	defer remotelookupServer.Close()
 
-	t.Run("FallbackEnabled", func(t *testing.T) {
-		// Set up proxy with lookup_local_users=true
+	t.Run("Refused", func(t *testing.T) {
 		proxyAddress := common.GetRandomAddress(t)
-		proxy := setupManageSieveProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, true)
+		proxy := setupManageSieveProxyWithLookup(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL)
 		defer proxy.Close()
 
 		client, err := NewManageSieveClient(proxyAddress)
@@ -145,39 +95,7 @@ func TestManageSieveProxyFallbackUserNotFound(t *testing.T) {
 		}
 		defer client.Close()
 
-		// Authentication should succeed by falling back to main DB
-		authString := fmt.Sprintf("\x00%s\x00%s", account.Email, account.Password)
-		authBase64 := base64.StdEncoding.EncodeToString([]byte(authString))
-
-		err = client.SendCommand(fmt.Sprintf("AUTHENTICATE \"PLAIN\" \"%s\"", authBase64))
-		if err != nil {
-			t.Fatalf("Failed to send AUTHENTICATE command: %v", err)
-		}
-
-		response, err := client.ReadResponse()
-		if err != nil {
-			t.Fatalf("Failed to read AUTHENTICATE response: %v", err)
-		}
-
-		if !strings.HasPrefix(response, "OK") {
-			t.Fatalf("Authentication failed when user not found with fallback enabled: %s", response)
-		}
-		t.Log("✓ Authentication succeeded when user not found with lookup_local_users=true")
-	})
-
-	t.Run("FallbackDisabled", func(t *testing.T) {
-		// Set up proxy with lookup_local_users=false
-		proxyAddress := common.GetRandomAddress(t)
-		proxy := setupManageSieveProxyWithFallback(t, backendServer.ResilientDB, proxyAddress, []string{backendServer.Address}, remotelookupServer.URL, false)
-		defer proxy.Close()
-
-		client, err := NewManageSieveClient(proxyAddress)
-		if err != nil {
-			t.Fatalf("Failed to connect to ManageSieve proxy: %v", err)
-		}
-		defer client.Close()
-
-		// Authentication should fail because fallback is disabled
+		// Authentication should fail: the lookup does not know the user
 		authString := fmt.Sprintf("\x00%s\x00%s", account.Email, account.Password)
 		authBase64 := base64.StdEncoding.EncodeToString([]byte(authString))
 
@@ -192,14 +110,15 @@ func TestManageSieveProxyFallbackUserNotFound(t *testing.T) {
 		}
 
 		if strings.HasPrefix(response, "OK") {
-			t.Fatal("Expected authentication to fail with lookup_local_users=false when user not found, but it succeeded")
+			t.Fatal("Expected authentication to fail when user not found, but it succeeded")
 		}
-		t.Logf("✓ Authentication correctly failed when user not found with lookup_local_users=false: %s", response)
+		t.Logf("✓ Authentication correctly failed when user not found: %s", response)
 	})
 }
 
-// setupManageSieveProxyWithFallback creates ManageSieve proxy with remotelookup and configurable fallback
-func setupManageSieveProxyWithFallback(t *testing.T, rdb *resilient.ResilientDatabase, proxyAddr string, backendAddrs []string, remotelookupURL string, fallbackToDefault bool) *common.TestServer {
+// setupManageSieveProxyWithLookup creates a ManageSieve proxy that asks the remote lookup at
+// remotelookupURL, or authenticates against the database when it is "".
+func setupManageSieveProxyWithLookup(t *testing.T, rdb *resilient.ResilientDatabase, proxyAddr string, backendAddrs []string, remotelookupURL string) *common.TestServer {
 	t.Helper()
 
 	hostname := "test-proxy-fallback"
@@ -228,16 +147,19 @@ func setupManageSieveProxyWithFallback(t *testing.T, rdb *resilient.ResilientDat
 		},
 		TrustedProxies: []string{"127.0.0.0/8", "::1/128"},
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              remotelookupURL + "/?email=$email",
-			Timeout:          "5s",
-			LookupLocalUsers: fallbackToDefault,
+			Enabled: true,
+			URL:     remotelookupURL + "/?email=$email",
+			Timeout: "5s",
 		},
+	}
+
+	if remotelookupURL == "" {
+		opts.RemoteLookup = nil
 	}
 
 	proxy, err := managesieveproxy.New(context.Background(), rdb, hostname, opts)
 	if err != nil {
-		t.Fatalf("Failed to create ManageSieve proxy with fallback=%v: %v", fallbackToDefault, err)
+		t.Fatalf("Failed to create ManageSieve proxy: %v", err)
 	}
 
 	// Start proxy in background

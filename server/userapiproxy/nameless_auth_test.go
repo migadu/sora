@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/server/userapi"
 )
@@ -23,7 +22,7 @@ import (
 func newNamelessAuthProxy(t *testing.T, opts ServerOptions) (http.Handler, *scriptedLookup) {
 	t.Helper()
 	opts.Name, opts.Addr, opts.JWTSecret = "nameless-proxy", "127.0.0.1:0", corsTestSecret
-	s, err := New(t.Context(), &resilient.ResilientDatabase{}, opts)
+	s, err := New(t.Context(), opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

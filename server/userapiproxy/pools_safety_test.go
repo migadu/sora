@@ -42,16 +42,16 @@ func TestPools_UnownedPinMustFailClosed(t *testing.T) {
 
 func TestPools_RemovedRemoteUserMustNotBecomeLocal(t *testing.T) {
 	s, _ := newPoolsMaintenanceServer(t)
-	s.lookupLocalUsers = true
 	s.routingLookup = &scriptedLookup{result: proxy.AuthUserNotFound}
 	s.lookupCache = lookupcache.New("test", "test", time.Minute, time.Minute, 10, time.Hour, 0)
 	t.Cleanup(func() { _ = s.lookupCache.Stop(context.Background()) })
 	// The user presents a still-valid JWT issued in another pool before its lookup
-	// entry was removed. Local fallback needs to establish ownership of account 42.
+	// entry was removed. A user the lookup does not know is refused, the second time
+	// from the negative cache.
 	for i := 0; i < 2; i++ {
 		got, err := s.getBackendForUser(context.Background(), "removed@remote.example", 42)
 		if err == nil {
-			t.Fatalf("404 sent the remote JWT's account 42 to %+v without any local identity check", got)
+			t.Fatalf("request %d: 404 sent the remote JWT's account 42 to %+v", i, got)
 		}
 	}
 }
@@ -97,14 +97,14 @@ func TestPools_AuthUsesEndpointJSONSchema(t *testing.T) {
 	}
 }
 
-func TestPools_InvalidLookupCannotEnableLocalFallback(t *testing.T) {
-	s, err := New(context.Background(), nil, ServerOptions{
+func TestPools_InvalidLookupFailsTheStart(t *testing.T) {
+	s, err := New(context.Background(), ServerOptions{
 		Name: "test", JWTSecret: "test-secret-key-at-least-32-bytes!!",
 		Pools:        []proxy.PoolSpec{{Name: "default", Default: true, Backends: []string{"127.0.0.1:8081"}}},
-		RemoteLookup: &config.RemoteLookupConfig{Enabled: true, LookupLocalUsers: true, URL: "http://lookup.example.com"},
+		RemoteLookup: &config.RemoteLookupConfig{Enabled: true, URL: "http://lookup.example.com"},
 	})
 	if err == nil {
 		s.cancel()
-		t.Fatal("invalid lookup started a named-pool proxy with local fallback")
+		t.Fatal("invalid lookup started a named-pool proxy")
 	}
 }

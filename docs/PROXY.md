@@ -280,7 +280,7 @@ Which users reach which step:
 | Lookup answered `server` | 1 only |
 | Lookup answered `pool` | 2 to 5, in that pool |
 | Lookup answered neither (auth-only) | 2 to 5, in the default pool |
-| Checked in PostgreSQL (no lookup, or `lookup_local_users`) | 2 to 5, in the default pool |
+| Checked in PostgreSQL (no lookup) | 2 to 5, in the default pool |
 
 The decision is made in `DetermineRoute` and `ConnectWithProxy` in
 [server/proxy/connection_manager.go](../server/proxy/connection_manager.go). The User API proxy has
@@ -339,8 +339,8 @@ a loopback address: the request and the answer carry password hashes. Sora refus
   the fragment or in credentials written into the URL is not sent);
 - a `timeout`, `circuit_breaker` or `transport` duration, or a `remote_port`, that does not parse.
 
-This holds with `lookup_local_users` or without. Credentials written into the URL
-(`https://user:secret@lookup.example.com/...`) are masked in log lines and error messages.
+Credentials written into the URL (`https://user:secret@lookup.example.com/...`) are masked in log
+lines and error messages.
 
 ### 4.2 The answer
 
@@ -396,19 +396,16 @@ The proxy reads at most 1 MiB of the body.
 The HTTP client does not follow redirects: every `3xx` is "user not found". A `401` or `403` means
 your API refuses the account. Since your API never sees the password, the proxy spends one
 password verification before it refuses the login, so the refusal takes as long as a wrong
-password would. It does the same for a user not found when `lookup_local_users` is off.
+password would. It does the same for a user not found.
 
 An answer that is broken (bad JSON, a missing field, a hash Sora cannot check) says nothing about
 the password, so it is handled as an outage, not as a wrong password. An "other `4xx`" answer
 does not count against the breaker, because such answers may depend on the address looked up, and
 one client must not be able to open the breaker for every user.
 
-"User not found" is where `lookup_local_users` matters:
-
-- `lookup_local_users = false` (the default): the login fails. The LMTP proxy answers the
-  recipient with `550 5.1.1 User unknown`, or `450 4.1.1` with `user_not_found_response = "tempfail"`.
-- `lookup_local_users = true`: the proxy checks the user in its own PostgreSQL database, as a proxy
-  without remote lookup would. This lets you keep some users in the API and others in Sora.
+"User not found" fails the login: the API answers for every user, and the proxy does not look the
+user up in PostgreSQL. The LMTP proxy answers the recipient with `550 5.1.1 User unknown`, or
+`450 4.1.1` with `user_not_found_response = "tempfail"`.
 
 "Password rejected" fails the login with no fallback. "Service unavailable" never falls back to
 PostgreSQL either: the client gets a temporary failure. What the client sees is listed in
@@ -458,8 +455,7 @@ POP3, ManageSieve and LMTP proxy with a remote lookup.
 | `enabled` | `false` | Turn the lookup on. |
 | `url` | none | Required when enabled. |
 | `auth_token` | none | Bearer token sent with each request. |
-| `lookup_local_users` | `false` | Check PostgreSQL when the API says "user not found". Also makes a proxy node connect to PostgreSQL ([section 13](#13-proxy-nodes-and-the-database)). |
-| `user_not_found_response` | `"reject"` | LMTP proxy only: `"reject"` (550) or `"tempfail"` (450) for a recipient the API does not know, when `lookup_local_users` is off. Other values mean `"reject"`. |
+| `user_not_found_response` | `"reject"` | LMTP proxy only: `"reject"` (550) or `"tempfail"` (450) for a recipient the API does not know. Other values mean `"reject"`. |
 | `restrict_to_pool` | `false` | Refuse a `server` that is not one of the proxy's own backends (by configured name or resolved address). Protects against a compromised API pointing the proxy at an internal host. Without pools the user is then routed as in auth-only mode; with pools the login fails. |
 | `remote_port` | none | Port added to a `server` without one. When unset, the port of the proxy's own protocol is used ([section 4.2](#42-the-answer)). |
 | `remote_tls`, `remote_tls_use_starttls`, `remote_use_proxy_protocol`, `remote_use_id_command`, `remote_use_xclient`, `remote_use_utf8`, `remote_skip_forwarding_with_proxy_protocol` | `false` | Backend-leg settings for a pinned `server` (not for pools). |
@@ -536,10 +532,8 @@ blocked. So:
   same token is therefore not blocked. A success answered from the proxy's lookup cache counts the
   same, since the entry was written by such an answer.
 
-Every refusal by the lookup (`401`, `403`, and `404` without `lookup_local_users`), and a password
-that does not match the returned hash, is a failure under both keys. When the lookup says "not
-found" and `lookup_local_users = true`, the proxy checks the mailbox's own password in PostgreSQL;
-the suffix is then ignored, and a success clears only the mailbox's count.
+Every refusal by the lookup (`401`, `403`, `404`), and a password that does not match the returned
+hash, is a failure under both keys.
 
 Because a success the lookup answered for `mailbox@example.com@TOKEN` resets the count of `TOKEN`,
 **the API must refuse a suffix it does not accept as a token** (`401`, `403` or `404`) rather than
@@ -634,7 +628,7 @@ Sora checks the pools at startup and refuses to start when:
 - a pool backend has no port, its pool's `remote_ports` does not name a proxy server's protocol,
   and that server has no `remote_port`;
 - there is no default pool and a proxy server has no enabled remote lookup (then every user comes
-  without a pool name), or sets `lookup_local_users = true` (local users have no pool name).
+  without a pool name).
 
 ### 5.3 Routing with pools
 
@@ -689,7 +683,7 @@ Start from proxies that use `remote_addrs`:
 4. Make the lookup API answer `pool` for users. Watch `sora_proxy_pool_route_total` for
    `unknown_pool`: it means a proxy that does not know a pool the API named.
 5. When the API names a pool for every user, remove `default = true`. Sora then refuses to start
-   unless every proxy server has an enabled remote lookup without `lookup_local_users`.
+   unless every proxy server has an enabled remote lookup.
 
 Moving a user to another pool is a change in the API's answer. It takes effect at the user's next
 login that misses the lookup cache (at most `positive_ttl` later); sessions already open stay on the
@@ -1123,9 +1117,9 @@ logins are checked against the file instead of PostgreSQL.
 ### 11.1 When it is used
 
 Only by the IMAP, POP3 and ManageSieve proxies, and only for logins they check in PostgreSQL:
-proxies without remote lookup, and users that fall back with `lookup_local_users`. Logins answered
-by the remote lookup, and master logins, never use it. It needs the node to have database access
-([section 13](#13-proxy-nodes-and-the-database)). One file serves every proxy on the node.
+proxies without remote lookup. Logins answered by the remote lookup, and master logins, never use
+it. It needs the node to have database access ([section 13](#13-proxy-nodes-and-the-database)).
+One file serves every proxy on the node.
 
 ### 11.2 How a login uses it
 
@@ -1246,11 +1240,8 @@ stats.
 
 What a proxy needs PostgreSQL for:
 
-- checking passwords, when it has no remote lookup or uses `lookup_local_users`;
-- finding LMTP recipients, in the same cases;
-- the User API proxy's `lookup_local_users` check, with named pools, that a token for a user the
-  lookup does not know belongs to an active local account (on the primary database; otherwise
-  `503`). See [USER_API.md](USER_API.md#121-how-a-request-is-routed), step 5;
+- checking passwords, when it has no remote lookup;
+- finding LMTP recipients, in the same case;
 - reading the backend maintenance list;
 - the auth cache, which is attached to the database connection.
 
@@ -1258,9 +1249,9 @@ Which servers make a node connect to PostgreSQL:
 
 | Server | Needs the database |
 |---|---|
-| `imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy` | unless it has an enabled remote lookup with `lookup_local_users = false` |
-| `http_admin_api` | unless it has its own enabled remote lookup with `lookup_local_users = false` ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)) |
-| `user_api_proxy` | only with a remote lookup that has `lookup_local_users = true` |
+| `imap_proxy`, `pop3_proxy`, `managesieve_proxy`, `lmtp_proxy` | unless it has an enabled remote lookup |
+| `http_admin_api` | unless it has its own enabled remote lookup ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)) |
+| `user_api_proxy` | never |
 | every backend server | always |
 
 A node where no server needs it can leave `[database]` out. It logs
@@ -1273,12 +1264,11 @@ On a node without database access:
 
 An `http_admin_api` server on a proxy node lets you see the proxies' backend health with
 `sora-admin health status --backends`, since that state lives in the proxy process. With its own
-`[server.remote_lookup]` (and `lookup_local_users = false`) it needs no database: it lists and
-kicks sessions, asking the lookup which account an address belongs to
-([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)). It provisions and manages
-accounts by forwarding each account request to the Admin API on a backend of the account's
-pool, at the pool's `remote_ports.admin_api` (else the Admin API's `remote_port`, else its own
-port), with the pool's TLS settings and the client's own key
+`[server.remote_lookup]` it needs no database: it lists and kicks sessions, asking the lookup which
+account an address belongs to ([ADMIN_API.md section 2.1](ADMIN_API.md#21-without-a-database)).
+It provisions and manages accounts by forwarding each account request to the Admin API on a
+backend of the account's pool, at the pool's `remote_ports.admin_api` (else the Admin API's
+`remote_port`, else its own port), with the pool's TLS settings and the client's own key
 ([ADMIN_API.md section 2.2](ADMIN_API.md#22-forwarding-account-endpoints)); on a node without
 `[[pool]]` blocks, the account endpoints answer `503`.
 Without that block the Admin API needs the database, so such a node connects to PostgreSQL, and
@@ -1302,7 +1292,7 @@ database, but [database.write] has no hosts; ...`.
 | No pool for the route, pin unavailable, no backend reachable, backend login failed | `NO [UNAVAILABLE] Backend server temporarily unavailable` then `* BYE` | `-ERR [SYS/TEMP] Backend server temporarily unavailable` | `NO (UNAVAILABLE) "Backend server temporarily unavailable"` | `451 4.4.1 Backend connection failed` | `503` |
 | Remote lookup unavailable (timeout, 5xx, broken answer, breaker open; [section 4.3](#43-status-codes)) | `NO [UNAVAILABLE]` | `-ERR [SYS/TEMP]` | `NO (UNAVAILABLE)` | `451 4.4.3 Service temporarily unavailable, please try again later` | pools: `503`; no pools: routed by hash |
 | Remote lookup refuses the account (`401`, `403`) or the password | `NO Authentication failed` | `-ERR [AUTH] Authentication failed` | `NO "Authentication failed"` | as "user not found", never looked up in PostgreSQL | login: `401 Invalid credentials`; with a token: `503` |
-| User not found | `NO Authentication failed` | `-ERR [AUTH] Authentication failed` | `NO "Authentication failed"` | `550 5.1.1 User unknown` or `450 4.1.1` | login: `401 Invalid credentials`; with a token: `503`; unless `lookup_local_users` |
+| User not found | `NO Authentication failed` | `-ERR [AUTH] Authentication failed` | `NO "Authentication failed"` | `550 5.1.1 User unknown` or `450 4.1.1` | login: `401 Invalid credentials`; with a token: `503` |
 | Proxy shutting down | `NO [UNAVAILABLE]` | `-ERR [SYS/TEMP]` | `NO (UNAVAILABLE)` | `421 4.3.2` | |
 | Maintenance list never loaded | as "no backend reachable" | | | | `503` |
 
@@ -1338,7 +1328,7 @@ Notes:
 | `sora_proxy_routing_method_total` | `protocol`, `method` | Routing decisions by method: `remotelookup`, `affinity`, `affinity_cross_protocol`, `consistent_hash`, `roundrobin`. |
 | `sora_proxy_backend_connections_total` | `protocol`, `result` | Backend connections, `success` or `failure`. |
 | `sora_proxy_pool_route_total` | `protocol`, `pool`, `result` | Pool routing: `routed`, `unknown_pool`, `no_default`, `ambiguous_pool`. |
-| `sora_remote_lookup_result_total` | `protocol`, `result` | Lookup outcomes, e.g. `success`, `transient_error_rejected`, `user_not_found_fallback`, `user_not_found_rejected`, `shutdown`. |
+| `sora_remote_lookup_result_total` | `protocol`, `result` | Lookup outcomes, e.g. `success`, `transient_error_rejected`, `user_not_found_rejected`, `shutdown`. |
 | `sora_remote_lookup_duration_seconds` | `protocol`, `result` | Lookup latency (recorded by the LMTP proxy). |
 | `sora_lookup_cache_hits_total`, `sora_lookup_cache_misses_total`, `sora_lookup_cache_entries_total`, `sora_lookup_cache_hit_rate` | | Lookup cache. |
 | `sora_auth_cache_operations_total`, `sora_auth_cache_entries_total` | `result` | Auth cache. |

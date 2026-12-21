@@ -4,12 +4,8 @@ package imapproxy_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,7 +15,7 @@ import (
 )
 
 // TestIMAPProxyDBWrongPasswordCachedForEveryHashScheme covers #342: when the proxy
-// falls back to PostgreSQL, a wrong password is logged as invalid_password and cached
+// authenticates against PostgreSQL (no remote lookup), a wrong password is logged as invalid_password and cached
 // as a negative lookup-cache entry whatever scheme the stored hash uses. An SSHA512 or
 // SHA512 mismatch used to be taken for a transient database error: logged as
 // transient_error and never cached, so every retry went to the database again.
@@ -40,20 +36,11 @@ func TestIMAPProxyDBWrongPasswordCachedForEveryHashScheme(t *testing.T) {
 				t.Fatalf("Failed to create %s account: %v", hashType, err)
 			}
 
-			// The remote lookup knows nobody, so every login that gets past the lookup
-			// cache asks it once and then falls back to the database.
-			var lookups atomic.Int32
-			lookup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				lookups.Add(1)
-				w.WriteHeader(http.StatusNotFound)
-				json.NewEncoder(w).Encode(map[string]string{"error": "user not found"})
-			}))
-			defer lookup.Close()
-
 			logs := common.CaptureLogs(t)
 			proxyAddress := common.GetRandomAddress(t)
-			// No login gets past authentication, so the backend is never dialed.
-			proxy := setupIMAPProxyWithFallback(t, rdb, proxyAddress, []string{"127.0.0.1:1"}, lookup.URL, true)
+			// No remote lookup: the database authenticates. No login gets past
+			// authentication, so the backend is never dialed.
+			proxy := setupIMAPProxyWithLookup(t, rdb, proxyAddress, []string{"127.0.0.1:1"}, "")
 			defer proxy.Close()
 
 			for attempt := 1; attempt <= 2; attempt++ {
@@ -72,8 +59,10 @@ func TestIMAPProxyDBWrongPasswordCachedForEveryHashScheme(t *testing.T) {
 			if !strings.Contains(line, "reason=invalid_password") {
 				t.Errorf("wrong password logged as %q, want reason=invalid_password", line)
 			}
-			if got := lookups.Load(); got != 1 {
-				t.Errorf("two logins with the same wrong password made %d remote lookups, want 1: the second was not answered from the lookup cache", got)
+			// Each refusal is logged before its reply. The second login is answered from the
+			// lookup cache, which logs no refusal at this level.
+			if lines := logs.Lines("authentication failed", "method=main_db"); len(lines) != 1 {
+				t.Errorf("two logins with the same wrong password were refused by the database %d times, want once: the second was not answered from the lookup cache", len(lines))
 			}
 		})
 	}

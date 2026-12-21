@@ -66,10 +66,9 @@ func TestLMTPProxyPools(t *testing.T) {
 		ConnectTimeout:  5 * time.Second,
 		AuthIdleTimeout: 30 * time.Second,
 		RemoteLookup: &config.RemoteLookupConfig{
-			Enabled:          true,
-			URL:              lookup.URL + "/lookup?email=$email",
-			Timeout:          "5s",
-			LookupLocalUsers: false,
+			Enabled: true,
+			URL:     lookup.URL + "/lookup?email=$email",
+			Timeout: "5s",
 		},
 	})
 	if err != nil {

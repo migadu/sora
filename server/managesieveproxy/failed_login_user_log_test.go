@@ -71,7 +71,7 @@ func TestManageSieveProxyFailedLoginLogsUser(t *testing.T) {
 			lookup := httptest.NewServer(c.answer)
 			defer lookup.Close()
 
-			// lookup_local_users is off: the lookup service is authoritative.
+			// The lookup service is authoritative.
 			srv, err := New(context.Background(), &resilient.ResilientDatabase{}, "localhost", ServerOptions{
 				Name: "failed-login-log", Addr: "127.0.0.1:0", RemoteAddrs: []string{"127.0.0.1:1"}, ConnectTimeout: time.Second,
 				InsecureAuth: true,

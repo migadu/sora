@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/migadu/sora/pkg/resilient"
 )
 
 const stopStartTestSecret = "0123456789abcdef0123456789abcdef"
@@ -19,7 +18,7 @@ func newStopStartTestServer(t *testing.T, addr string, remoteAddrs ...string) *S
 	if len(remoteAddrs) == 0 {
 		remoteAddrs = []string{"192.0.2.10:8081"}
 	}
-	srv, err := New(context.Background(), &resilient.ResilientDatabase{}, ServerOptions{
+	srv, err := New(context.Background(), ServerOptions{
 		Name:           "stop-start",
 		Addr:           addr,
 		RemoteAddrs:    remoteAddrs,

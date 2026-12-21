@@ -26,7 +26,7 @@ type PoolConfig struct {
 	Backends []string `toml:"backends"`
 
 	// Default marks the pool an answer WITHOUT a pool name is routed into: an auth-only
-	// lookup answer, or a user found locally through lookup_local_users. At most one pool
+	// lookup answer, or every user of a proxy without a remote lookup. At most one pool
 	// may be the default. Without one such an answer is refused, so a lookup API that names
 	// a pool for every user runs without any fallback at all.
 	Default bool `toml:"default"`
@@ -249,9 +249,8 @@ func (c *Config) DefaultPool() *PoolConfig {
 //   - a proxy server lists remote_addrs OR the file declares pools, never both;
 //   - a proxy server has a remote_port when a pool backend is written without a port and
 //     its pool's remote_ports does not name the server's protocol;
-//   - a proxy that routes users without a pool name has a default pool to route them
-//     into: one that falls back to local users (lookup_local_users), and one without a
-//     remote lookup at all, whose every user comes with no pool name.
+//   - a proxy without a remote lookup, whose every user comes with no pool name, has a
+//     default pool to route them into.
 func (c *Config) ValidatePools() error {
 	if !c.HasPools() {
 		return nil
@@ -365,13 +364,8 @@ func (c *Config) ValidatePools() error {
 				}
 			}
 		}
-		if defaults == 0 {
-			if s.RemoteLookup == nil || !s.RemoteLookup.Enabled {
-				return fmt.Errorf("server %q: without remote_lookup every user comes with no pool name, which needs a pool with default = true", s.Name)
-			}
-			if s.RemoteLookup.ShouldLookupLocalUsers() {
-				return fmt.Errorf("server %q: lookup_local_users = true needs a pool with default = true to route local users into", s.Name)
-			}
+		if defaults == 0 && (s.RemoteLookup == nil || !s.RemoteLookup.Enabled) {
+			return fmt.Errorf("server %q: without remote_lookup every user comes with no pool name, which needs a pool with default = true", s.Name)
 		}
 	}
 	return nil

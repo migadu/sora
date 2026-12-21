@@ -10,7 +10,6 @@ import (
 
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/logger"
-	"github.com/migadu/sora/pkg/resilient"
 )
 
 // lockedBuffer is a bytes.Buffer for the concurrent writes of two loggers.
@@ -47,7 +46,7 @@ func TestUserAPIProxy_LookupCacheIgnoresPositiveRevalidationWindow(t *testing.T)
 	prevLogger := logger.Swap(capture)
 	t.Cleanup(func() { logger.Swap(prevLogger) })
 
-	s, err := New(context.Background(), &resilient.ResilientDatabase{}, ServerOptions{
+	s, err := New(context.Background(), ServerOptions{
 		Name:        t.Name(),
 		Addr:        "127.0.0.1:0",
 		RemoteAddrs: []string{"127.0.0.1:1"},

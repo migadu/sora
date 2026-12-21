@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -126,11 +124,6 @@ func TestLMTPProxyRecipientLookupUsesPrimaryDatabase(t *testing.T) {
 	rdb, accountID := setupSplitLMTPTestDatabase(t, recipient)
 	ctx := context.Background()
 
-	lookup404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(lookup404.Close)
-
 	for _, tc := range []struct {
 		name         string
 		remoteLookup *config.RemoteLookupConfig
@@ -138,15 +131,6 @@ func TestLMTPProxyRecipientLookupUsesPrimaryDatabase(t *testing.T) {
 		{
 			name:         "direct main database",
 			remoteLookup: nil,
-		},
-		{
-			name: "remotelookup 404 with lookup_local_users",
-			remoteLookup: &config.RemoteLookupConfig{
-				Enabled:          true,
-				URL:              lookup404.URL + "?email=$email",
-				Timeout:          "2s",
-				LookupLocalUsers: true,
-			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

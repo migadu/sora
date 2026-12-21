@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/migadu/sora/pkg/lookupcache"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server/proxy"
 )
 
@@ -103,28 +102,18 @@ func TestRouteUser_NamedPoolsRefuseWhatTheLookupDidNotAnswer(t *testing.T) {
 	}
 }
 
-// A user the lookup does not know is routed into the default pool only when the proxy
-// falls back to local users, as on every other proxy; the "not known" answer is cached
-// (negative TTL) so a burst of requests asks once.
-func TestRouteUser_UnknownUserNeedsLookupLocalUsers(t *testing.T) {
-	notFound := func() *scriptedLookup { return &scriptedLookup{result: proxy.AuthUserNotFound} }
-
+// A user the lookup does not know is refused, never routed into the default pool, as on
+// every other proxy; the "not known" answer is cached (negative TTL) so a burst of
+// requests asks once.
+func TestRouteUser_UnknownUserIsRefused(t *testing.T) {
 	s, _ := newPoolsMaintenanceServer(t)
-	s.routingLookup = notFound()
-	if got, err := s.getBackendForUser(context.Background(), "nobody@example.com", 42); err == nil {
-		t.Fatalf("without lookup_local_users: routed to %q, want a refusal", got.addr)
-	}
-
-	s, _ = newPoolsMaintenanceServer(t)
-	s.lookupLocalUsers = true
-	lookup := notFound()
+	lookup := &scriptedLookup{result: proxy.AuthUserNotFound}
 	s.routingLookup = lookup
 	s.lookupCache = lookupcache.New("test", "test", 5*time.Minute, time.Minute, 100, time.Hour, 0)
 	t.Cleanup(func() { _ = s.lookupCache.Stop(context.Background()) })
 	for i := 0; i < 3; i++ {
-		got, err := s.routeUser(context.Background(), "local@example.com", 0, true)
-		if err != nil || got.addr != "10.0.0.1:8081" {
-			t.Fatalf("with lookup_local_users: %q, %v; want the default pool's 10.0.0.1:8081", got.addr, err)
+		if got, err := s.routeUser(context.Background(), "nobody@example.com", 0, true); !errors.Is(err, errUserRefused) {
+			t.Fatalf("request %d: %q, %v; want errUserRefused", i, got.addr, err)
 		}
 	}
 	if n := len(lookup.asked()); n != 1 {
@@ -217,7 +206,7 @@ func newPoolsHTTPProxy(t *testing.T, opts ServerOptions, lookup proxy.UserRoutin
 	opts.Name = "test-proxy"
 	opts.Addr = "127.0.0.1:0"
 	opts.JWTSecret = "test-secret-key-at-least-32-bytes!!"
-	s, err := New(context.Background(), &resilient.ResilientDatabase{}, opts)
+	s, err := New(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

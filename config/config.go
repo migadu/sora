@@ -1397,7 +1397,11 @@ type RemoteLookupConfig struct {
 	AuthToken string `toml:"auth_token" secret:"true"` // Bearer token for HTTP authentication (optional)
 
 	// Backend connection settings
-	LookupLocalUsers                      bool   `toml:"lookup_local_users"`                         // Check local DB when remote returns 404/3xx (for split user scenarios)
+	// LookupLocalUsers is a removed setting, kept only to refuse it: the remote lookup
+	// answers for every user, and a user it does not know (404/3xx) is refused. true on an
+	// enabled lookup is a configuration error (ServerConfig.Validate), anything else a
+	// warning (WarnUnusedConfigOptions).
+	LookupLocalUsers                      *bool  `toml:"lookup_local_users"`
 	UserNotFoundResponse                  string `toml:"user_not_found_response"`                    // LMTP response when user not found: "reject" (550), "tempfail" (450) - default: "reject"
 	RemoteTLS                             bool   `toml:"remote_tls"`                                 // Use TLS for backend connections
 	RemoteTLSUseStartTLS                  bool   `toml:"remote_tls_use_starttls"`                    // Use STARTTLS for backend connections (requires remote_tls)
@@ -1450,15 +1454,6 @@ func (c *RemoteLookupConfig) GetTimeout() (time.Duration, error) {
 		return 5 * time.Second, nil
 	}
 	return helpers.ParseDuration(c.Timeout)
-}
-
-// ShouldLookupLocalUsers returns whether to check local DB when remote returns 404/3xx
-func (c *RemoteLookupConfig) ShouldLookupLocalUsers() bool {
-	// If new setting is explicitly set, use it
-	if c.LookupLocalUsers {
-		return true
-	}
-	return false
 }
 
 // GetUserNotFoundResponse returns the configured response for user not found scenario
@@ -3350,6 +3345,12 @@ func (s *ServerConfig) Validate() error {
 		}
 	}
 
+	// lookup_local_users was removed. Ignored, it would leave this node refusing every user
+	// only its database knows, so a file that still turns it on is refused, with the reason.
+	if s.lookupLocalUsersRefused() {
+		return fmt.Errorf("server %q: remote_lookup.lookup_local_users was removed: the remote lookup answers for every user, and refuses one it does not know (404); have it answer for the users this node's database holds, then remove the key", s.Name)
+	}
+
 	// The Sieve redirect rate limit (LMTP and Admin API delivery) counts the redirects
 	// newer than now - redirect_rate_window. A zero or negative window counts none, so
 	// every redirect would be allowed; redirect_rate_limit = 0 is how the limit is
@@ -3464,6 +3465,10 @@ func (s *ServerConfig) MetricsPath() string {
 func (s *ServerConfig) WarnUnusedConfigOptions(logger func(format string, args ...any)) {
 	for _, w := range s.poolWarnings {
 		logger("%s", w)
+	}
+	// What Validate does not refuse. A type that does not read the table is told about the table.
+	if s.RemoteLookup != nil && s.RemoteLookup.LookupLocalUsers != nil && !s.lookupLocalUsersRefused() && slices.Contains(remoteLookupServerTypes, s.Type) {
+		logger("WARNING: Server %s (type: %s) has 'remote_lookup.lookup_local_users' configured, but the setting was removed and has no effect; remove it", s.Name, s.Type)
 	}
 	for _, k := range serverTypeKeys {
 		if k.set(s) && !slices.Contains(k.appliedBy, s.Type) {
@@ -3933,23 +3938,27 @@ func (c *Config) HasMailBackend() bool {
 	return false
 }
 
+// lookupLocalUsersRefused reports whether the server turns on the removed
+// lookup_local_users on an enabled remote lookup, where it used to take effect.
+func (s *ServerConfig) lookupLocalUsersRefused() bool {
+	rl := s.RemoteLookup
+	return rl != nil && rl.Enabled && rl.LookupLocalUsers != nil && *rl.LookupLocalUsers
+}
+
 // NeedsDatabase reports whether the server queries the database. The mail backends, the
 // ManageSieve backend and the HTTP User API keep their accounts there. A mail proxy
-// authenticates its users there (the LMTP proxy looks up its recipients) unless a remote
-// lookup answers for all of them, which takes remote_lookup enabled with
-// lookup_local_users = false. The Admin API manages the accounts there, except on a node
-// whose users all come from such a lookup: there it serves what the node holds in
-// memory (connections, proxy backends, affinity) and asks the lookup which account an
-// address belongs to. The User API proxy leaves logins to its backends; it only checks a
-// local user's token there, with lookup_local_users = true.
+// authenticates its users there (the LMTP proxy looks up its recipients) unless it has
+// an enabled remote lookup, which answers for every user. The Admin API manages the
+// accounts there, except on a node with such a lookup: there it serves what the node
+// holds in memory (connections, proxy backends, affinity) and asks the lookup which
+// account an address belongs to. The User API proxy leaves logins to its backends and
+// never queries the database.
 func (s *ServerConfig) NeedsDatabase() bool {
 	switch s.Type {
 	case "imap", "lmtp", "pop3", "managesieve", "http_user_api":
 		return true
 	case "imap_proxy", "pop3_proxy", "managesieve_proxy", "lmtp_proxy", "http_admin_api":
-		return s.RemoteLookup == nil || !s.RemoteLookup.Enabled || s.RemoteLookup.ShouldLookupLocalUsers()
-	case "user_api_proxy":
-		return s.RemoteLookup != nil && s.RemoteLookup.ShouldLookupLocalUsers()
+		return s.RemoteLookup == nil || !s.RemoteLookup.Enabled
 	}
 	return false
 }

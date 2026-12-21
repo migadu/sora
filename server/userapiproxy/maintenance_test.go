@@ -13,7 +13,6 @@ import (
 	"github.com/migadu/sora/cluster"
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/pkg/lookupcache"
-	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 	"github.com/migadu/sora/server/proxy"
 )
@@ -147,7 +146,7 @@ func TestGetBackendForUser_RemoteLookupRouteByAnotherName(t *testing.T) {
 // maintenance set not loaded yet.
 func newHTTPTestProxy(t *testing.T, backend string) (*Server, *proxy.Maintenance) {
 	t.Helper()
-	s, err := New(context.Background(), &resilient.ResilientDatabase{}, ServerOptions{
+	s, err := New(context.Background(), ServerOptions{
 		Name:        "test-proxy",
 		Addr:        "127.0.0.1:0",
 		RemoteAddrs: []string{backend},
