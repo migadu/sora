@@ -783,7 +783,7 @@ func createPoolFromEndpointWithFailover(ctx context.Context, endpoint *config.Da
 
 		if err := dbPool.Ping(ctx); err != nil {
 			dbPool.Close()
-			lastErr = fmt.Errorf("failed to connect to the database: %w", err)
+			lastErr = fmt.Errorf("failed to connect to the database: %w", withTLSHint(err))
 			failoverManager.MarkHostUnhealthy(selectedHost, lastErr)
 			continue
 		}

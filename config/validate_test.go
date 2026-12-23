@@ -313,6 +313,14 @@ func TestConfigValidateWhatServiceSetupRefuses(t *testing.T) {
 		{name: "database.write host port not a number", content: "[database.write]\nhosts = [\"db.example.com:5433\", \"db2.example.com:abc\"]\n" + managesieve,
 			want: []problem{{"[database.write]", `invalid port "abc" in host "db2.example.com:abc"`}}},
 
+		// A CA file no connection is checked against.
+		{name: "database tls_ca_file", content: db + "tls = true\ntls_ca_file = \"/etc/sora/db-ca.pem\"\n" + managesieve},
+		{name: "database tls_verify = false", content: db + "tls = true\ntls_verify = false\n" + managesieve},
+		{name: "database.write tls_ca_file without tls", content: db + "tls_ca_file = \"/etc/sora/db-ca.pem\"\n" + managesieve,
+			want: []problem{{"[database.write]", "tls_ca_file is set, but certificates are only verified with tls = true"}}},
+		{name: "database.read tls_ca_file with tls_verify = false", content: db + "\n[database.read]\nhosts = [\"replica.example.com\"]\ntls = true\ntls_verify = false\ntls_ca_file = \"/etc/sora/db-ca.pem\"\n" + managesieve,
+			want: []problem{{"[database.read]", "tls_ca_file is set, but certificates are only verified with tls = true"}}},
+
 		// #1105: the TLS manager refused these last, after every other service was up.
 		{name: "tls letsencrypt", content: tls + "renew_before = \"720h\"\nsync_interval = \"0\"\n" + metrics},
 		{name: "tls file", content: "[tls]\nenabled = true\nprovider = \"file\"\ncert_file = \"/etc/sora/cert.pem\"\nkey_file = \"/etc/sora/key.pem\"\n" + metrics},

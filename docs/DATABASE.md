@@ -237,16 +237,28 @@ requiring a restart.
 
 ### TLS
 
-`tls = true` connects with PostgreSQL's `sslmode=require`: the connection is encrypted, but Sora
-does not check the server's certificate. There is no key for a CA file.
+`tls = true` connects with PostgreSQL's `sslmode=verify-full`: the connection is encrypted, and
+Sora checks that a trusted CA signed the server's certificate and that it names the host as
+written in `hosts`. An IP address there needs a certificate for that IP address.
 
-The driver Sora uses (pgx) reads the standard libpq environment variables, and the connection
-string Sora builds does not override the certificate ones. So, in Sora's environment:
+- **Private CA or self-signed certificate:** set `tls_ca_file` to a PEM file with the CA's
+  certificate, or with the self-signed certificate itself.
+- **`tls_verify = false`** connects with `sslmode=require`: the connection is encrypted, but any
+  certificate is accepted, so someone who can intercept the connection can read it and the
+  password. Earlier versions always connected this way.
 
-- `PGSSLROOTCERT=/etc/sora/db-ca.pem` makes it verify the certificate chain against that CA
-  (libpq's `verify-ca`: the host name is not checked);
-- `PGSSLROOTCERT=system` makes it verify the chain against the system's CAs and check the host
-  name (libpq's `verify-full`);
+Both keys are set per endpoint, in `[database.write]` and `[database.read]`. A certificate that is
+refused stops Sora at startup, and the error names the two keys. A read replica whose certificate
+is refused is retried in the background while reads go to the write endpoint.
+
+**Upgrading with `tls = true`:** before you upgrade, check that the certificate passes, or add
+`tls_verify = false`. An earlier version ignores the key with a warning, so the file can be changed
+first.
+
+The driver Sora uses (pgx) also reads the standard libpq environment variables:
+
+- `PGSSLROOTCERT` names the CA file where `tls_ca_file` is not set. With `tls_verify = false` it
+  makes Sora verify the certificate chain but not the host name (libpq's `verify-ca`);
 - `PGSSLCERT` and `PGSSLKEY` give a client certificate.
 
 These variables apply to every connection the process makes, the write and read endpoints alike.
