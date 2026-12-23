@@ -69,6 +69,10 @@ var (
 	// errTooManyConnections refuses a login over max_connections_per_user or
 	// max_connections_per_user_per_ip, with the reply managesieve_proxy sends.
 	errTooManyConnections = &managesieveserver.Error{Code: "TRYLATER", Message: "Too many connections"}
+
+	// errInMaintenance refuses a login the maintenance gate turned away, after the
+	// credentials checked out.
+	errInMaintenance = &managesieveserver.Error{Code: "TRYLATER", Message: "Server in maintenance, please try again later"}
 )
 
 // authUnavailable reports whether a failed Authenticate says nothing about the
@@ -680,10 +684,18 @@ func (s *ManageSieveSession) completeAuthentication(ctx context.Context, address
 	}
 	defer release()
 
-	// The connection limits come before the session takes the user: a login the
+	// Counted (and let in) before the session takes the user: a login the maintenance
+	// gate refuses leaves the session as it was, not logged in.
+	if !s.server.maintenanceGate.Admit(&s.server.authenticatedConnections, "managesieve") {
+		s.InfoLog("login refused: this backend is in maintenance", "address", address.BaseAddress())
+		return errInMaintenance
+	}
+
+	// The connection limits also come before the session takes the user: a login the
 	// tracker refuses is not logged in, so its close releases neither a count
 	// nor a tracker slot, and it must not count as a successful login (#864).
 	if err := s.registerConnection(ctx, accountID, address.FullAddress()); err != nil {
+		s.server.authenticatedConnections.Add(-1)
 		s.InfoLog("login refused: connection limit reached", "address", address.BaseAddress(), "reason", err)
 		return errTooManyConnections
 	}
@@ -695,9 +707,6 @@ func (s *ManageSieveSession) completeAuthentication(ctx context.Context, address
 	// Log authentication success, now that the session's user and account_id
 	// fields name the account.
 	s.InfoLog("authentication successful", "address", address.BaseAddress(), "cached", method == "cache", "method", method, "duration", fmt.Sprintf("%.3fs", time.Since(start).Seconds()))
-
-	// Increment authenticated connections counter
-	s.server.authenticatedConnections.Add(1)
 
 	// Track successful authentication
 	metrics.AuthenticatedConnectionsCurrent.WithLabelValues("managesieve", s.server.name, s.server.hostname).Inc()

@@ -123,8 +123,8 @@ const SessionsReportInterval = 10 * time.Second
 const SessionsReportMaxAge = 6 * SessionsReportInterval
 
 // InstanceSessions is what a node reports about the sessions it must let finish before it
-// stops, because they can add uploads or lose work: IMAP and POP3 sessions that have
-// authenticated, LMTP transactions, Admin API deliveries in flight.
+// stops, because they can add uploads or be cut off at work: IMAP, POP3 and ManageSieve
+// sessions that have authenticated, LMTP transactions, Admin API deliveries in flight.
 //
 // RefusingSince is set while the node refuses new such sessions because it is in
 // maintenance: the CreatedAt of the maintenance it refuses for (GetMaintenanceRefusal). The
