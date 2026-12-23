@@ -40,10 +40,19 @@ type commitFaultConn struct {
 	armed *atomic.Bool
 	fired *atomic.Bool
 	dead  atomic.Bool
+	// lose drops the COMMIT itself instead of its acknowledgement: the connection
+	// closes before the server sees it, so the server rolls back.
+	lose bool
 }
 
 func (c *commitFaultConn) Write(b []byte) (int, error) {
 	if c.dead.Load() {
+		return 0, lostAckError{}
+	}
+	if c.lose && isCommitQuery(b) && c.armed.CompareAndSwap(true, false) {
+		c.Conn.Close()
+		c.dead.Store(true)
+		c.fired.Store(true)
 		return 0, lostAckError{}
 	}
 	n, err := c.Conn.Write(b)
@@ -138,12 +147,17 @@ func newTestPool(t *testing.T, cfg *config.DatabaseConfig, dial func(ctx context
 // first COMMIT written while armed is set.
 func newFaultyPool(t *testing.T, cfg *config.DatabaseConfig, armed, fired *atomic.Bool) *pgxpool.Pool {
 	t.Helper()
+	return newCommitFaultPool(t, cfg, armed, fired, false)
+}
+
+func newCommitFaultPool(t *testing.T, cfg *config.DatabaseConfig, armed, fired *atomic.Bool, lose bool) *pgxpool.Pool {
+	t.Helper()
 	return newTestPool(t, cfg, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := new(net.Dialer).DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
-		return &commitFaultConn{Conn: conn, armed: armed, fired: fired}, nil
+		return &commitFaultConn{Conn: conn, armed: armed, fired: fired, lose: lose}, nil
 	})
 }
 

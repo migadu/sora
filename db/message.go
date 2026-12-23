@@ -965,12 +965,12 @@ func hydrateSequencesCore[T any](
 }
 
 // CountMessageIDsPresent returns how many of the given message ids currently exist in the
-// messages table. It backs the resolution of an ambiguous COPY commit: the copied rows
-// carry BIGSERIAL primary keys, which are present if and only if the inserting transaction
-// committed and are never reissued to a concurrent writer, so the count answers "did that
-// copy land?" exactly. Callers compare the count against len(ids): equal means committed,
+// messages table. It backs the resolution of an ambiguous commit of a COPY, MOVE or insert:
+// the new rows carry BIGSERIAL primary keys, which are present if and only if the inserting
+// transaction committed and are never reissued to a concurrent writer, so the count answers
+// "did that write land?" exactly. Callers compare the count against len(ids): equal means committed,
 // zero means rolled back (the INSERT is atomic, so a partial count cannot occur for a
-// single copy operation).
+// single operation).
 func (db *Database) CountMessageIDsPresent(ctx context.Context, ids []int64) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil

@@ -11,6 +11,7 @@ import (
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/db"
+	"github.com/migadu/sora/logger"
 	"github.com/migadu/sora/pkg/retry"
 	"github.com/migadu/sora/server"
 )
@@ -131,6 +132,9 @@ func (rd *ResilientDatabase) RenameCrossesSharedBoundaryWithRetry(ctx context.Co
 	return result.(bool), nil
 }
 
+// InsertMessageWithRetry stores a message. When the acknowledgement of its COMMIT is lost,
+// the new row's id is read back (resolveLostCommit): a message that was stored is reported
+// as stored, so that the client or the MTA does not send it a second time.
 func (rd *ResilientDatabase) InsertMessageWithRetry(ctx context.Context, options *db.InsertMessageOptions, upload db.PendingUpload) (messageID int64, uid int64, err error) {
 	return rd.insertMessageWithRetry(ctx, options, upload, nil)
 }
@@ -148,6 +152,7 @@ func (rd *ResilientDatabase) insertMessageWithRetry(ctx context.Context, options
 	unlock := rd.getOperationalDatabaseForOperation(ctx, true).LockMailbox(options.MailboxID)
 	defer unlock()
 
+	var insertedID, insertedUID int64
 	op := func(ctx context.Context, tx pgx.Tx) (any, error) {
 		id, u, opErr := rd.getOperationalDatabaseForOperation(ctx, true).InsertMessage(ctx, tx, options, upload)
 		if opErr == nil && writtenKeys != nil {
@@ -158,9 +163,16 @@ func (rd *ResilientDatabase) insertMessageWithRetry(ctx context.Context, options
 		if opErr != nil {
 			return []int64{id, u}, opErr
 		}
+		insertedID, insertedUID = id, u
 		return []int64{id, u}, nil
 	}
 	result, err := rd.executeWriteInTxWithRetry(ctx, writeRetryConfig, timeoutWrite, op)
+	if errors.Is(err, ErrCommitOutcomeUnknown) {
+		if err := rd.resolveLostCommit(ctx, "message insert", err, []int64{insertedID}); err != nil {
+			return 0, 0, err
+		}
+		return insertedID, insertedUID, nil
+	}
 	if err != nil {
 		// Extract UID from result even when there's an error (for ErrMessageExists)
 		if result != nil {
@@ -613,10 +625,12 @@ func (rd *ResilientDatabase) CopyMessagesWithRetry(ctx context.Context, uids *[]
 // lost actually landed, by checking whether its BIGSERIAL row ids are present. It returns
 // true only when every id exists (the copy committed), so a caller that answers OK on true
 // can never confirm a copy that rolled back. An empty id set is treated as not committed.
+// It asks the primary: a replica that lags would call a committed copy rolled back.
 func (rd *ResilientDatabase) CopiedMessagesCommittedWithRetry(ctx context.Context, ids []int64) (bool, error) {
 	if len(ids) == 0 {
 		return false, nil
 	}
+	ctx = context.WithValue(ctx, consts.UseMasterDBKey, true)
 	op := func(ctx context.Context) (any, error) {
 		return rd.getOperationalDatabaseForOperation(ctx, false).CountMessageIDsPresent(ctx, ids)
 	}
@@ -625,6 +639,28 @@ func (rd *ResilientDatabase) CopiedMessagesCommittedWithRetry(ctx context.Contex
 		return false, err
 	}
 	return result.(int) == len(ids), nil
+}
+
+// resolveLostCommit settles a write that inserted the message rows ids and failed with
+// commitErr, an ErrCommitOutcomeUnknown. It returns nil once the rows are read back, which
+// proves that the write committed. Otherwise it returns commitErr: the rows are not there,
+// or could not be looked up, and the caller must not report the write as done.
+func (rd *ResilientDatabase) resolveLostCommit(ctx context.Context, operation string, commitErr error, ids []int64) error {
+	committed, err := rd.CopiedMessagesCommittedWithRetry(ctx, ids)
+	switch {
+	case err != nil:
+		logger.Warn("Database: commit outcome unknown and the read-back failed", "component", "RESILIENT-FAILOVER",
+			"operation", operation, "messages", len(ids), "error", err, "commit_error", commitErr)
+		return commitErr
+	case !committed:
+		logger.Info("Database: commit acknowledgement lost, the write is not in the database", "component", "RESILIENT-FAILOVER",
+			"operation", operation, "messages", len(ids))
+		return commitErr
+	default:
+		logger.Warn("Database: commit acknowledgement lost, but the write did commit", "component", "RESILIENT-FAILOVER",
+			"operation", operation, "messages", len(ids))
+		return nil
+	}
 }
 
 func (rd *ResilientDatabase) CreateMailboxWithRetry(ctx context.Context, AccountID int64, name string, parentID *int64) error {
