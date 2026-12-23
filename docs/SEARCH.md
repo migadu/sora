@@ -160,8 +160,11 @@ When a message is delivered, Sora extracts one piece of plain text from it, afte
 
 1. the first `text/plain` part that is not an attachment, or
 2. if there is none, the first `text/html` part, converted to text. Embedded base64 images
-   (`data:` URIs) are removed first, and HTML longer than 1 MB is cut to its first 1 MB before
-   conversion. Malformed HTML is repaired first, so text after a stray `<` is kept.
+   (`data:` URIs) are removed first, and of the rest only the first 1 MB is read and converted.
+   Malformed HTML is repaired first, so text after a stray `<` is kept.
+
+Of a `text/plain` part only the first 256 KB is read, which is more than the index keeps (see
+below). A fault in a part after the point where reading stops goes unnoticed.
 
 Which parts count:
 

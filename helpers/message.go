@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
@@ -9,8 +10,8 @@ import (
 	"hash"
 	"io"
 	"mime/quotedprintable"
-	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/emersion/go-message"
 	"github.com/k3a/html2text"
@@ -20,14 +21,101 @@ import (
 	"lukechampine.com/blake3"
 )
 
-// stripBase64DataURIs removes base64-encoded data URIs from HTML to prevent huge plaintext conversions.
-// Common in newsletters with embedded images: <img src="data:image/png;base64,iVBORw0KG...">
-// Matches base64 strings >= 50 characters (roughly 37+ bytes of data)
-var dataURIRegex = regexp.MustCompile(`data:[^;]+;base64,[A-Za-z0-9+/=]{50,}`)
+// The search index takes the first 64 KB of a message's text (see db.InsertMessage), so a
+// text part is read only as far as that can need, however large it is.
+const (
+	// maxPlainTextForFTS is above 64 KB because undecodable and NUL bytes are dropped later,
+	// and so that the database still sees, logs and counts that a text was cut.
+	maxPlainTextForFTS = 256 * 1024
+	// maxHTMLForFTS counts the HTML without its embedded images. Markup takes most of it.
+	maxHTMLForFTS = 1024 * 1024
+)
 
-func stripBase64DataURIs(html string) string {
-	// Replace long base64 data URIs with a placeholder
-	return dataURIRegex.ReplaceAllString(html, "[embedded-image]")
+// readPlainTextForFTS returns the first maxPlainTextForFTS bytes of r, cut at a character
+// boundary. An error after them is not seen.
+func readPlainTextForFTS(r io.Reader) (string, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxPlainTextForFTS))
+	if err != nil {
+		return "", err
+	}
+	if len(b) == maxPlainTextForFTS {
+		for range utf8.UTFMax - 1 {
+			if c, size := utf8.DecodeLastRune(b); c != utf8.RuneError || size != 1 {
+				break
+			}
+			b = b[:len(b)-1]
+		}
+	}
+	return string(b), nil
+}
+
+// readHTMLForFTS returns the first maxHTMLForFTS bytes that r holds besides embedded images.
+// The images are dropped while reading: text after them is still found, and they are never
+// held in memory.
+func readHTMLForFTS(r io.Reader) (string, error) {
+	return readWithoutDataURIs(r, maxHTMLForFTS)
+}
+
+const (
+	embeddedImage = "[embedded-image]"
+	// minDataURIBase64 is the shortest base64 that is dropped (roughly 37 bytes of data).
+	minDataURIBase64 = 50
+	// dataURILookahead is how far past its limit readWithoutDataURIs reads, to tell whether
+	// text before the limit starts a data URI: room for its media type and parameters.
+	dataURILookahead = 1024
+)
+
+// readWithoutDataURIs returns the first limit bytes of r after replacing base64 data URIs with
+// a placeholder. Newsletters embed images that way: <img src="data:image/png;base64,iVBORw0KG...">.
+// It replaces what the regular expression data:[^;]+;base64,[A-Za-z0-9+/=]{50,} matches, a
+// match that runs over the limit too: the placeholder is shorter, so text after it fits.
+func readWithoutDataURIs(r io.Reader, limit int) (string, error) {
+	in := bufio.NewReaderSize(r, 32*1024)
+	var out []byte
+	// Where the text after the last two semicolons (or after the last placeholder) starts.
+	beforeSemicolon, afterSemicolon := 0, 0
+	uri := -1      // where the data URI whose base64 is being read starts, or -1
+	base64Len := 0 // how much of its base64 was read
+	for len(out) < limit+dataURILookahead || (uri >= 0 && base64Len < minDataURIBase64) {
+		c, err := in.ReadByte()
+		if err == io.EOF || (err != nil && len(out) >= limit) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if uri >= 0 {
+			if isBase64Byte(c) {
+				base64Len++
+				if base64Len < minDataURIBase64 {
+					out = append(out, c)
+				} else if base64Len == minDataURIBase64 {
+					out = append(out[:uri], embeddedImage...)
+					beforeSemicolon, afterSemicolon = len(out), len(out)
+				}
+				continue
+			}
+			uri = -1
+		}
+		out = append(out, c)
+		switch c {
+		case ';':
+			beforeSemicolon, afterSemicolon = afterSemicolon, len(out)
+		case ',':
+			if string(out[afterSemicolon:]) != "base64," || afterSemicolon == beforeSemicolon {
+				continue
+			}
+			beforeBase64 := out[beforeSemicolon : afterSemicolon-1]
+			if i := bytes.Index(beforeBase64, []byte("data:")); i >= 0 && i+len("data:") < len(beforeBase64) {
+				uri, base64Len = beforeSemicolon+i, 0
+			}
+		}
+	}
+	return string(out[:min(len(out), limit)]), nil
+}
+
+func isBase64Byte(c byte) bool {
+	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '+' || c == '/' || c == '='
 }
 
 const maxFTSMIMEDepth = 32
@@ -161,29 +249,34 @@ func ExtractPlaintextBody(msg *message.Entity) (*string, error) {
 			continue
 		}
 
-		b, err := io.ReadAll(part.Body)
+		var body **string
+		switch {
+		case typeErr != nil && mediaType == "text/plain":
+			body = &lenientPlain
+		case typeErr != nil:
+			body = &lenientHTML
+		case mediaType == "text/plain":
+			body = &plaintextBody
+		default:
+			body = &htmlBody
+		}
+		if *body != nil || (typeErr != nil && htmlBody != nil) {
+			continue // Its text would not be used, so it is not read.
+		}
+
+		var s string
+		if mediaType == "text/plain" {
+			s, err = readPlainTextForFTS(part.Body)
+		} else {
+			s, err = readHTMLForFTS(part.Body)
+		}
 		if err != nil {
 			// Malformed MIME part body (e.g., unexpected EOF, truncated data).
 			// Skip this part and continue - plaintext extraction is best-effort for FTS.
 			skippedParts = append(skippedParts, fmt.Sprintf("read %s part: %v", mediaType, err))
 			continue
 		}
-		s := string(b)
-
-		switch {
-		case typeErr != nil && mediaType == "text/plain":
-			if lenientPlain == nil {
-				lenientPlain = &s
-			}
-		case typeErr != nil:
-			if lenientHTML == nil {
-				lenientHTML = &s
-			}
-		case mediaType == "text/plain":
-			plaintextBody = &s
-		case htmlBody == nil:
-			htmlBody = &s
-		}
+		*body = &s
 	}
 	if plaintextBody == nil && htmlBody == nil {
 		plaintextBody, htmlBody = lenientPlain, lenientHTML
@@ -191,20 +284,11 @@ func ExtractPlaintextBody(msg *message.Entity) (*string, error) {
 
 	// If we don't have a plaintext body but we have an HTML body, convert it to plaintext
 	if plaintextBody == nil && htmlBody != nil {
-		// Strip base64-encoded data URIs before conversion to avoid massive plaintext
-		cleanedHTML := stripBase64DataURIs(*htmlBody)
-
-		// Also truncate extremely large HTML before conversion (>1MB) to prevent resource exhaustion
-		const maxHTMLForConversion = 1024 * 1024 // 1 MB
-		if len(cleanedHTML) > maxHTMLForConversion {
-			cleanedHTML = cleanedHTML[:maxHTMLForConversion]
-		}
-
 		// html2text mistakes a raw '<' in text for a tag and an apostrophe
 		// in an unquoted attribute for the start of a quoted value. Let the
 		// HTML5 tokenizer escape text and quote attributes before conversion,
 		// preserving the rest of a malformed HTML-only message for FTS.
-		z := html.NewTokenizer(strings.NewReader(cleanedHTML))
+		z := html.NewTokenizer(strings.NewReader(*htmlBody))
 		var normalized strings.Builder
 		for token := z.Next(); token != html.ErrorToken; token = z.Next() {
 			normalized.WriteString(z.Token().String())
