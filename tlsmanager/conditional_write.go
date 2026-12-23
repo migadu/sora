@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/google/uuid"
 	"github.com/migadu/sora/logger"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -51,18 +53,41 @@ func (c *S3Cache) putObjectIfUnchanged(ctx context.Context, s3Key string, data [
 // reads the object right before the write, and again after it to find a write that landed
 // on top. A writer that read the object before this write and stores its own after the
 // second read still goes unseen: that is what conditional_writes = false gives up.
+//
+// A write that fails in a way worth retrying, such as a 503, is repeated as often as the
+// S3 client would, but from the read on: the client itself would send the same bytes
+// again, over whatever another writer stored in the meantime.
 func (c *S3Cache) putObjectChecked(ctx context.Context, s3Key string, data []byte, etag string, exists bool) error {
-	_, current, err := c.getObjectETag(ctx, s3Key)
-	missing := errors.Is(err, autocert.ErrCacheMiss)
-	if err != nil && !missing {
-		return err
-	}
-	if exists == missing || (exists && current != etag) {
-		return errObjectChanged
-	}
+	retryer := c.client.Options().Retryer
+	for attempt := 1; ; attempt++ {
+		current, currentETag, err := c.getObjectETag(ctx, s3Key)
+		missing := errors.Is(err, autocert.ErrCacheMiss)
+		if err != nil && !missing {
+			return err
+		}
+		if attempt > 1 && !missing && bytes.Equal(current, data) {
+			return nil // the store kept the write it reported as failed
+		}
+		if exists == missing || (exists && currentETag != etag) {
+			return errObjectChanged
+		}
 
-	if err := c.putObject(ctx, s3Key, data); err != nil {
-		return err
+		err = c.putObject(ctx, s3Key, data, singleAttempt)
+		if err == nil {
+			break
+		}
+		if limit := retryer.MaxAttempts(); (limit > 0 && attempt >= limit) || !retryer.IsErrorRetryable(err) {
+			return err
+		}
+		delay, delayErr := retryer.RetryDelay(attempt, err)
+		if delayErr != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
 	}
 
 	stored, err := c.getObject(ctx, s3Key)
@@ -78,6 +103,9 @@ func (c *S3Cache) putObjectChecked(ctx context.Context, s3Key string, data []byt
 	return nil
 }
 
+// singleAttempt keeps the S3 client from repeating a request by itself.
+func singleAttempt(o *s3.Options) { o.RetryMaxAttempts = 1 }
+
 // notImplemented reports whether the store answered 501, as stores do to a request header
 // they do not support.
 func notImplemented(err error) bool {
@@ -86,9 +114,10 @@ func notImplemented(err error) bool {
 }
 
 const (
-	// writeProbeKey names the object checkConditionalWrites asks to replace. It never
-	// exists, unless the store ignores the condition.
-	writeProbeKey = s3KeyPrefix + "conditional-write-probe"
+	// writeProbePrefix, followed by a random ID, names the object checkConditionalWrites
+	// asks to replace. The name is new each time: a store that ignores the condition
+	// writes the object, and the check then deletes it.
+	writeProbePrefix = s3KeyPrefix + "conditional-write-probe-"
 	// writeProbeETag matches no object.
 	writeProbeETag = `"00000000000000000000000000000000"`
 )
@@ -108,7 +137,8 @@ func (c *S3Cache) checkConditionalWrites(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, s3OperationTimeout)
 	defer cancel()
 
-	input := c.putObjectInput(writeProbeKey, nil)
+	probeKey := writeProbePrefix + uuid.NewString()
+	input := c.putObjectInput(probeKey, nil)
 	input.IfMatch = aws.String(writeProbeETag)
 	_, err := c.client.PutObject(ctx, input)
 
@@ -117,7 +147,7 @@ func (c *S3Cache) checkConditionalWrites(ctx context.Context) {
 		// the setting that helps.
 		_, plainErr := c.client.PutObject(ctx, &s3.PutObjectInput{
 			Bucket:  aws.String(c.bucket),
-			Key:     aws.String(writeProbeKey),
+			Key:     aws.String(probeKey),
 			Body:    bytes.NewReader(nil),
 			IfMatch: aws.String(writeProbeETag),
 		})
@@ -133,8 +163,8 @@ func (c *S3Cache) checkConditionalWrites(ctx context.Context) {
 	case err == nil:
 		logger.Warn("TLS: The certificate store ignores If-Match - a node and sora-admin can overwrite each other's certificate changes unseen. "+
 			"Set conditional_writes = false in [tls.letsencrypt.s3] to have Sora look for such changes itself", "bucket", c.bucket)
-		if err := c.deleteObject(ctx, writeProbeKey); err != nil {
-			logger.Warn("TLS: Failed to delete the conditional write probe", "key", writeProbeKey, "error", err)
+		if err := c.deleteObject(ctx, probeKey); err != nil {
+			logger.Warn("TLS: Failed to delete the conditional write probe", "key", probeKey, "error", err)
 		}
 	case objectConflict(err):
 		logger.Debug("TLS: The certificate store supports conditional writes", "bucket", c.bucket)

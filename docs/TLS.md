@@ -398,9 +398,10 @@ conditional_writes = false
 ```
 
 Sora then checks for a change itself: it reads the object right before it writes, and again right
-after. If another writer was there, it starts over, as with a conditional request. This needs a
-store that returns an object as last written, and still an ETag. It is weaker, because a change can
-slip in between two requests:
+after. If another writer was there, it starts over, as with a conditional request. A write that
+fails for the moment, such as with a `503`, is repeated only after reading the object again. This
+needs a store that returns an object as last written, and still an ETag. It is weaker, because a
+change can slip in between two requests:
 
 - **`tls clean` during a renewal** can empty the entry of the new certificate. The node that ordered
   it stores it again at its next sync, from its local copy. This needs `enable_fallback` and
