@@ -17,7 +17,8 @@ var (
 	ErrEmptyData = errors.New("storage returned empty data")
 
 	// ErrCorruptObject indicates that an object was fetched but cannot be decoded (its
-	// ciphertext fails authentication, or is too short). It is a property of the stored
+	// ciphertext fails authentication, or is too short), or that it decrypts to another
+	// message than its key names (GetBodyContext). It is a property of the stored
 	// bytes, not of the storage service: it must neither be retried nor counted against
 	// the circuit breaker, and readers treat it as permanent.
 	ErrCorruptObject = errors.New("stored object is corrupt")

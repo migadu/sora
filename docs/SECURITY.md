@@ -581,6 +581,9 @@ encryption_key = "64 hex characters"   # 32 bytes, e.g. from: openssl rand -hex 
 ```
 
 Bodies are encrypted with AES-256-GCM using this key. The key must be exactly 64 hex characters.
+Someone who can write to the bucket can destroy bodies, but cannot change one, or have one user's
+served to another: Sora refuses an object that fails to decrypt, or that is not the message its key
+names.
 **If you lose the key, every encrypted body is lost.** Back it up apart from the servers, and use the
 same key on every node. Details are in [STORAGE.md](STORAGE.md).
 

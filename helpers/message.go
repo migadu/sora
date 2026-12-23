@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -249,6 +250,16 @@ func DecodeToBinary(part *message.Entity) (io.Reader, error) {
 func HashContent(content []byte) string {
 	sum := blake3.Sum256(content)
 	return fmt.Sprintf("%x", sum)
+}
+
+// ContentHasDigest reports whether digest, the name content is stored under, is one content
+// may have: its HashContent, or its SHA-256 digest, under which older versions of
+// `sora-admin import maildir` stored bodies (`sora-admin import rekey` moves those).
+func ContentHasDigest(content []byte, digest string) bool {
+	if HashContent(content) == digest {
+		return true
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(content)) == digest
 }
 
 // NewContentHasher returns a streaming HashContent: the hex encoding of its Sum is
