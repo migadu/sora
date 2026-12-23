@@ -165,13 +165,11 @@ func (s *IMAPSession) processForwardingParameters(forwardingFields map[string]st
 	// This allows capability filtering to work even when client connects through a proxy
 	// Only use ID command fingerprint if we don't already have one from PROXY v2 TLV (higher priority)
 	if ja4Fingerprint, ok := forwardingParams.Variables["ja4-fingerprint"]; ok && ja4Fingerprint != "" {
-		if s.ja4Fingerprint == "" {
-			s.ja4Fingerprint = ja4Fingerprint
+		// Applies the capability filters for the forwarded fingerprint
+		if s.setJA4Fingerprint(ja4Fingerprint) {
 			s.DebugLog("received JA4 fingerprint from proxy ID command", "ja4", ja4Fingerprint)
-			// Apply capability filters based on the forwarded fingerprint
-			s.applyCapabilityFilters()
 		} else {
-			s.DebugLog("ignoring JA4 from ID command, already have from PROXY TLV", "existing_ja4", s.ja4Fingerprint)
+			s.DebugLog("ignoring JA4 from ID command, already have from PROXY TLV", "existing_ja4", s.clientJA4())
 		}
 	}
 
@@ -180,7 +178,7 @@ func (s *IMAPSession) processForwardingParameters(forwardingFields map[string]st
 	if forwardingParams.SessionID != "" {
 		s.InfoLog("forwarding parameters accepted", "proxy_session", forwardingParams.SessionID)
 	}
-	s.DebugLog("processed forwarding parameters", "client_ip", forwardingParams.OriginatingIP, "client_port", forwardingParams.OriginatingPort, "proxy_ip", s.ProxyIP, "ttl", forwardingParams.ProxyTTL, "ja4", s.ja4Fingerprint)
+	s.DebugLog("processed forwarding parameters", "client_ip", forwardingParams.OriginatingIP, "client_port", forwardingParams.OriginatingPort, "proxy_ip", s.ProxyIP, "ttl", forwardingParams.ProxyTTL, "ja4", s.clientJA4())
 }
 
 // dropForwardingLoop ends a connection whose proxy TTL has run out. ID cannot answer
