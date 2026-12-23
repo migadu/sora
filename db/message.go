@@ -493,10 +493,22 @@ func (fields FetchFields) scan(rows pgx.Rows) ([]Message, error) {
 			err := row.Scan(&m.UID, &m.InternalDate, &m.Size)
 			return m, err
 		}
-		err := row.Scan(&m.UID, &m.InternalDate, &m.Size, &m.BitwiseFlags,
-			&m.CustomFlags, &m.CreatedModSeq, &m.UpdatedModSeq, &m.ExpungedModSeq)
-		return m, err
+		var raw []byte
+		if err := row.Scan(&m.UID, &m.InternalDate, &m.Size, &m.BitwiseFlags,
+			&raw, &m.CreatedModSeq, &m.UpdatedModSeq, &m.ExpungedModSeq); err != nil {
+			return m, err
+		}
+		m.decodeFetchFlags(raw)
+		return m, nil
 	})
+}
+
+// A malformed keyword list must not abort the rest of a FETCH chunk.
+func (m *Message) decodeFetchFlags(raw []byte) {
+	if err := json.Unmarshal(raw, &m.CustomFlags); err != nil {
+		m.CustomFlags = nil
+		logger.Error("Database: failed to unmarshal custom_flags", "uid", m.UID, "err", err)
+	}
 }
 
 func scanMessages(rows pgx.Rows, includeBodyStructure bool) ([]Message, error) {
@@ -537,9 +549,7 @@ func scanMessages(rows pgx.Rows, includeBodyStructure bool) ([]Message, error) {
 		// When !includeBodyStructure, msg.BodyStructure remains nil.
 		// Callers that need it (e.g. FETCH BODYSTRUCTURE) will lazy-fetch via GetMessageBodyStructure.
 
-		if err := json.Unmarshal(customFlagsJSON, &msg.CustomFlags); err != nil {
-			logger.Error("Database: failed to unmarshal custom_flags", "uid", msg.UID, "mailbox_id", msg.MailboxID, "err", err, "json", string(customFlagsJSON))
-		}
+		msg.decodeFetchFlags(customFlagsJSON)
 		msg.RecipientsJSON = recipientsJSON
 		messages = append(messages, msg)
 	}

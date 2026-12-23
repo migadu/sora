@@ -56,3 +56,30 @@ func TestFetchFieldsMatchFullMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchMalformedKeywordsContinueChunk(t *testing.T) {
+	d, account, _ := setupSearchTestDatabase(t)
+	defer d.Close()
+	ctx := context.Background()
+	mailbox := seedDenseMailbox(t, d, account, "MalformedKeywords", 2)
+	_, err := d.GetWritePool().Exec(ctx, `
+		UPDATE message_state s SET flags = 1,
+			custom_flags = CASE WHEN m.uid = 1 THEN '[42]'::jsonb ELSE '["valid"]'::jsonb END
+		FROM messages m WHERE s.message_id = m.id AND m.mailbox_id = $1`, mailbox)
+	require.NoError(t, err)
+	run := func(ctx context.Context, step func(context.Context, *Database) error) error {
+		return step(ctx, d)
+	}
+	for _, fields := range []FetchFields{FetchState, FetchFull} {
+		var got []Message
+		err := StreamFetchWithRunner(ctx, run, mailbox, imap.UIDSet{{Start: 1, Stop: 2}}, func(chunk []Message) error {
+			got = append(got, chunk...)
+			return nil
+		}, fields)
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.Empty(t, got[0].CustomFlags)
+		require.Equal(t, 1, got[0].BitwiseFlags)
+		require.Equal(t, []string{"valid"}, got[1].CustomFlags)
+	}
+}

@@ -381,3 +381,58 @@ func TestRestoreExpungeSequences(t *testing.T) {
 		}
 	}
 }
+
+func TestPollExpungeRanksMatchPreviousView(t *testing.T) {
+	d, account, _ := setupSearchTestDatabase(t)
+	defer d.Close()
+	ctx := context.Background()
+	const cursor = 200
+	for _, tc := range []struct {
+		name  string
+		size  int
+		mixed bool
+	}{
+		{"emptySparse", 50, false},
+		{"emptyDense", 51, false},
+		{"mixedSparse", 64, true},
+		{"mixedDense", 100, true},
+		{"mixedDenseTrailingArrival", 101, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mailbox := seedDenseMailbox(t, d, account, tc.name, tc.size)
+			// Place new arrivals between previously visible UIDs. Capture
+			// the client's actual UID order before expunging any messages.
+			if tc.mixed {
+				_, err := d.GetWritePool().Exec(ctx, `
+					UPDATE messages SET created_modseq = 500 + uid
+					WHERE mailbox_id = $1 AND uid % 4 = 1`, mailbox)
+				require.NoError(t, err)
+			}
+			var previous []uint32
+			err := d.GetReadPool().QueryRow(ctx, `
+				SELECT array_agg(uid ORDER BY uid) FROM messages
+				WHERE mailbox_id = $1 AND created_modseq <= $2`, mailbox, cursor).Scan(&previous)
+			require.NoError(t, err)
+			_, err = d.GetWritePool().Exec(ctx, `
+				UPDATE messages SET expunged_at = now(), expunged_modseq = 1000 + uid
+				WHERE mailbox_id = $1 AND (NOT $2::boolean OR uid % 2 = 0)`, mailbox, tc.mixed)
+			require.NoError(t, err)
+
+			poll, err := d.PollMailbox(ctx, mailbox, cursor)
+			require.NoError(t, err)
+			var want []MessageUpdate
+			for i := len(previous) - 1; i >= 0; i-- {
+				if !tc.mixed || previous[i]%2 == 0 {
+					want = append(want, MessageUpdate{UID: imap.UID(previous[i]), SeqNum: uint32(i + 1)})
+				}
+			}
+			var got []MessageUpdate
+			for _, u := range poll.Updates {
+				if u.IsExpunge {
+					got = append(got, MessageUpdate{UID: u.UID, SeqNum: u.SeqNum})
+				}
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
