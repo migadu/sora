@@ -307,6 +307,10 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 			return nil, err
 		}
 
+		// Flags the user may not set in the destination are left out (WithDestinationRights).
+		// A move within one mailbox, above, keeps them all: it changes no message's flags.
+		protectedSystem, protectedKeywords := protectedDestinationFlags(ctx)
+
 		// Different mailbox: normal insert from existing rows
 		_, err = tx.Exec(ctx, `
 			WITH src_data AS (
@@ -351,11 +355,11 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 				RETURNING id, uid
 			)
 			INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
-			SELECT i.id, $1, COALESCE(ms.flags, 0), s.custom_flags_canon, NOW(), nextval('messages_modseq')
+			SELECT i.id, $1, COALESCE(ms.flags, 0) & ~$10::int, CASE WHEN $11 THEN '[]'::jsonb ELSE s.custom_flags_canon END, NOW(), nextval('messages_modseq')
 			FROM inserted i
 			JOIN src_data s ON s.new_uid = i.uid
 			LEFT JOIN message_state ms ON ms.message_id = s.original_id
-		`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, destObjects)
+		`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, destObjects, protectedSystem, protectedKeywords)
 		if err != nil {
 			logger.Error("Database: failed to batch insert messages into destination mailbox", "err", err)
 			return nil, fmt.Errorf("failed to move messages: %w", err)

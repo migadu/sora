@@ -288,7 +288,9 @@ func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UI
 	// comment above).
 	// RFC 3501 §2.3.2: \Recent is a session flag and must NOT be stored
 	// persistently.  Preserve only the source message's existing flags.
+	// Flags the user may not set in the destination are left out (WithDestinationRights).
 	// A source without a message_state row (left by an older build) has none, and its copy gets a row with none.
+	protectedSystem, protectedKeywords := protectedDestinationFlags(ctx)
 	insRows, err := tx.Query(ctx, `
 		WITH src_data AS (
 			SELECT
@@ -340,14 +342,14 @@ func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UI
 		),
 		state_inserted AS (
 			INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
-			SELECT i.id, $1, COALESCE(ms.flags, 0), s.custom_flags_canon, NOW(), nextval('messages_modseq')
+			SELECT i.id, $1, COALESCE(ms.flags, 0) & ~$11::int, CASE WHEN $12 THEN '[]'::jsonb ELSE s.custom_flags_canon END, NOW(), nextval('messages_modseq')
 			FROM inserted i
 			JOIN src_data s ON s.new_uid = i.uid
 			LEFT JOIN message_state ms ON ms.message_id = s.original_id
 			RETURNING message_id
 		)
 		SELECT id FROM inserted ORDER BY uid
-	`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, expectedHashes, destObjects)
+	`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, expectedHashes, destObjects, protectedSystem, protectedKeywords)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to batch copy messages: %w", err)
 	}
