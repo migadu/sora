@@ -108,14 +108,14 @@ var ErrMoveSourceChanged = errors.New("a source message changed during the move"
 // caller looked wrote only the source's key. sourceHashes and destObjects may be nil, as
 // they are when every source row belongs to destAccountID.
 func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string) (map[imap.UID]imap.UID, error) {
-	uidMap, _, err := db.MoveMessagesReturningIDs(ctx, tx, ids, srcMailboxID, destMailboxID, destAccountID, destS3Domain, destS3Localpart, instanceID, sourceHashes, destObjects)
+	uidMap, _, err := db.MoveMessagesReturningRows(ctx, tx, ids, srcMailboxID, destMailboxID, destAccountID, destS3Domain, destS3Localpart, instanceID, sourceHashes, destObjects)
 	return uidMap, err
 }
 
-// MoveMessagesReturningIDs is MoveMessages for a caller that also needs the ids of the
-// new rows: they exist exactly when tx committed, so a caller that loses the COMMIT
-// acknowledgement can read them back (CountMessageIDsPresent).
-func (db *Database) MoveMessagesReturningIDs(ctx context.Context, tx pgx.Tx, ids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string) (map[imap.UID]imap.UID, []int64, error) {
+// MoveMessagesReturningRows is MoveMessages for a caller that also needs to identify the new
+// rows, so that it can look for them if the acknowledgement of the COMMIT is lost
+// (CountInsertedRows).
+func (db *Database) MoveMessagesReturningRows(ctx context.Context, tx pgx.Tx, ids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string) (map[imap.UID]imap.UID, *InsertedRows, error) {
 	// Map to store the original UID to new UID mapping
 	messageUIDMap := make(map[imap.UID]imap.UID)
 	if destObjects == nil {
@@ -238,7 +238,7 @@ func (db *Database) MoveMessagesReturningIDs(ctx context.Context, tx pgx.Tx, ids
 		return nil, nil, fmt.Errorf("failed to get destination mailbox name: %w", err)
 	}
 
-	var newMessageIDs []int64
+	var inserted *InsertedRows
 
 	// Batch insert the moved messages.
 	//
@@ -262,7 +262,7 @@ func (db *Database) MoveMessagesReturningIDs(ctx context.Context, tx pgx.Tx, ids
 
 		// Step 2: Insert new copies with new UIDs
 		// The expunged messages are now excluded from the unique index, so this succeeds
-		newMessageIDs, err = queryIDs(ctx, tx, `
+		inserted, err = queryInsertedRows(ctx, tx, `
 			WITH src_data AS (
 				SELECT
 					m.account_id, m.content_hash, m.uploaded, m.message_id, m.in_reply_to, m."references",
@@ -292,14 +292,14 @@ func (db *Database) MoveMessagesReturningIDs(ctx context.Context, tx pgx.Tx, ids
 					nextval('messages_modseq') AS created_modseq,
 					new_uid
 				FROM src_data
-				RETURNING id, uid
+				RETURNING id, uid, created_at
 			)
 			INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
 			SELECT i.id, $1, COALESCE(ms.flags, 0), COALESCE(ms.custom_flags, '[]'::jsonb), NOW(), nextval('messages_modseq')
 			FROM inserted i
 			JOIN src_data s ON s.new_uid = i.uid
 			LEFT JOIN message_state ms ON ms.message_id = s.original_id
-			RETURNING message_id
+			RETURNING message_id, (SELECT min(created_at) FROM inserted)
 		`, srcMailboxID, destMailboxName, messageIDs, newUIDs)
 		if err != nil {
 			logger.Error("Database: failed to insert new messages for same-mailbox move", "err", err)
@@ -323,7 +323,7 @@ func (db *Database) MoveMessagesReturningIDs(ctx context.Context, tx pgx.Tx, ids
 		protectedSystem, protectedKeywords := protectedDestinationFlags(ctx)
 
 		// Different mailbox: normal insert from existing rows
-		newMessageIDs, err = queryIDs(ctx, tx, `
+		inserted, err = queryInsertedRows(ctx, tx, `
 			WITH src_data AS (
 				SELECT
 					m.content_hash, m.uploaded, m.message_id, m.in_reply_to, m."references",
@@ -363,14 +363,14 @@ func (db *Database) MoveMessagesReturningIDs(ctx context.Context, tx pgx.Tx, ids
 					nextval('messages_modseq') AS created_modseq,
 					new_uid
 				FROM src_data
-				RETURNING id, uid
+				RETURNING id, uid, created_at
 			)
 			INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
 			SELECT i.id, $1, COALESCE(ms.flags, 0) & ~$10::int, CASE WHEN $11 THEN '[]'::jsonb ELSE s.custom_flags_canon END, NOW(), nextval('messages_modseq')
 			FROM inserted i
 			JOIN src_data s ON s.new_uid = i.uid
 			LEFT JOIN message_state ms ON ms.message_id = s.original_id
-			RETURNING message_id
+			RETURNING message_id, (SELECT min(created_at) FROM inserted)
 		`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, destObjects, protectedSystem, protectedKeywords)
 		if err != nil {
 			logger.Error("Database: failed to batch insert messages into destination mailbox", "err", err)
@@ -413,16 +413,7 @@ func (db *Database) MoveMessagesReturningIDs(ctx context.Context, tx pgx.Tx, ids
 	if err := window.end(ctx, tx); err != nil {
 		return nil, nil, err
 	}
-	return messageUIDMap, newMessageIDs, nil
-}
-
-// queryIDs runs a statement that returns one id per row and collects them.
-func queryIDs(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]int64, error) {
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[int64])
+	return messageUIDMap, inserted, nil
 }
 
 // canonicalizeMovedCustomFlags returns, for each id in messageIDs (in order), the

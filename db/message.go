@@ -955,23 +955,3 @@ func hydrateSequencesCore[T any](
 
 	return rows.Err()
 }
-
-// CountMessageIDsPresent returns how many of the given message ids currently exist in the
-// messages table. It backs the resolution of an ambiguous commit of a COPY, MOVE or insert:
-// the new rows carry BIGSERIAL primary keys, which are present if and only if the inserting
-// transaction committed and are never reissued to a concurrent writer, so the count answers
-// "did that write land?" exactly. Callers compare the count against len(ids): equal means committed,
-// zero means rolled back (the INSERT is atomic, so a partial count cannot occur for a
-// single operation).
-func (db *Database) CountMessageIDsPresent(ctx context.Context, ids []int64) (int, error) {
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	var count int
-	err := db.GetReadPoolWithContext(ctx).QueryRow(ctx,
-		`SELECT count(*) FROM messages WHERE id = ANY($1)`, ids).Scan(&count)
-	if err != nil {
-		return 0, fmt.Errorf("failed to count message ids: %w", err)
-	}
-	return count, nil
-}

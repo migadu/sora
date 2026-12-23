@@ -192,11 +192,11 @@ var destObjectKeepalive = 30 * time.Second
 // oversized cross-account command before destination locks or storage callbacks.
 // This also counts legacy rows already owned by the destination.
 //
-// When the acknowledgement of the COMMIT is lost, the ids of the new rows are read back
+// When the acknowledgement of the COMMIT is lost, the new rows are looked for
 // (resolveLostCommit): a move that was applied is reported as done, with its UIDs.
 func (rd *ResilientDatabase) MoveMessagesWithRetry(ctx context.Context, ids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string, ensureDestObject func(ctx context.Context, contentHash string) error) (map[imap.UID]imap.UID, error) {
 	var movedUIDs map[imap.UID]imap.UID
-	var newMessageIDs []int64
+	var insertedRows *db.InsertedRows
 	op := func(opCtx context.Context, tx pgx.Tx) (any, error) {
 		if err := rd.getOperationalDatabaseForOperation(opCtx, true).CheckCopyMoveBodyBudget(opCtx, tx, srcMailboxID, destMailboxID, destAccountID, ids, destObjects); err != nil {
 			return nil, err
@@ -213,12 +213,12 @@ func (rd *ResilientDatabase) MoveMessagesWithRetry(ctx context.Context, ids *[]i
 			opCtx = writeCtx
 		}
 		var err error
-		movedUIDs, newMessageIDs, err = rd.getOperationalDatabaseForOperation(opCtx, true).MoveMessagesReturningIDs(opCtx, tx, ids, srcMailboxID, destMailboxID, destAccountID, destS3Domain, destS3Localpart, instanceID, sourceHashes, destObjects)
+		movedUIDs, insertedRows, err = rd.getOperationalDatabaseForOperation(opCtx, true).MoveMessagesReturningRows(opCtx, tx, ids, srcMailboxID, destMailboxID, destAccountID, destS3Domain, destS3Localpart, instanceID, sourceHashes, destObjects)
 		return nil, err
 	}
 	_, err := rd.executeWriteInTxWithRetry(ctx, writeRetryConfig, timeoutWrite, op, db.ErrCrossAccountBodyLimit)
 	if errors.Is(err, ErrCommitOutcomeUnknown) {
-		err = rd.resolveLostCommit(ctx, "message move", err, newMessageIDs)
+		err = rd.resolveLostCommit(ctx, "message move", err, insertedRows)
 	}
 	if err != nil {
 		return nil, err

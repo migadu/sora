@@ -43,6 +43,8 @@ type commitFaultConn struct {
 	// lose drops the COMMIT itself instead of its acknowledgement: the connection
 	// closes before the server sees it, so the server rolls back.
 	lose bool
+	// afterLoss, if set, runs once the COMMIT is lost, before the caller learns of it.
+	afterLoss func()
 }
 
 func (c *commitFaultConn) Write(b []byte) (int, error) {
@@ -53,6 +55,9 @@ func (c *commitFaultConn) Write(b []byte) (int, error) {
 		c.Conn.Close()
 		c.dead.Store(true)
 		c.fired.Store(true)
+		if c.afterLoss != nil {
+			c.afterLoss()
+		}
 		return 0, lostAckError{}
 	}
 	n, err := c.Conn.Write(b)
@@ -289,8 +294,8 @@ func TestCopyMessagesNotDuplicatedWhenCommitAckLost(t *testing.T) {
 
 // TestAmbiguousCopyCommitResolvesToCommitted is the positive half of the COPY ambiguity
 // resolution: when the COMMIT applies but its acknowledgement is lost, the wrapper returns
-// ErrCommitOutcomeUnknown together with the new rows' BIGSERIAL ids, and reading those ids
-// back on a healthy connection confirms the copy committed. This is what lets the IMAP COPY
+// ErrCommitOutcomeUnknown together with the identity of the new rows, and looking for them
+// on a healthy connection confirms the copy committed. This is what lets the IMAP COPY
 // handler answer OK truthfully instead of the loss-unsafe alternatives (a spurious NO that
 // duplicates on retry, or a spurious OK on a copy that never landed).
 func TestAmbiguousCopyCommitResolvesToCommitted(t *testing.T) {
@@ -305,7 +310,7 @@ func TestAmbiguousCopyCommitResolvesToCommitted(t *testing.T) {
 
 	uids := []imap.UID{1, 2, 3}
 	armed.Store(true)
-	uidMap, newIDs, err := faulty.CopyMessagesWithRetry(context.Background(), &uids,
+	uidMap, newRows, err := faulty.CopyMessagesWithRetry(context.Background(), &uids,
 		fixture.srcID, fixture.destID, fixture.accountID, "example.com", "user", "test-instance", nil, nil, nil)
 
 	if !fired.Load() {
@@ -316,8 +321,8 @@ func TestAmbiguousCopyCommitResolvesToCommitted(t *testing.T) {
 	}
 
 	// The captured values must survive the discarded transaction result.
-	if len(newIDs) != messageCount {
-		t.Fatalf("got %d captured message ids, want %d — the side-effect capture did not survive the ambiguous commit", len(newIDs), messageCount)
+	if newRows == nil || len(newRows.IDs) != messageCount {
+		t.Fatalf("got captured rows %+v, want %d — the side-effect capture did not survive the ambiguous commit", newRows, messageCount)
 	}
 	if len(uidMap) != messageCount {
 		t.Errorf("captured uidMap has %d entries, want %d", len(uidMap), messageCount)
@@ -326,7 +331,7 @@ func TestAmbiguousCopyCommitResolvesToCommitted(t *testing.T) {
 	// The read-back — on a HEALTHY database — must confirm the copy committed. This is the
 	// exact decision the COPY handler makes before answering OK.
 	healthy := newTestResilientDatabase(cfg, plain)
-	committed, rbErr := healthy.CopiedMessagesCommittedWithRetry(context.Background(), newIDs)
+	committed, rbErr := healthy.CopiedMessagesCommittedWithRetry(context.Background(), newRows)
 	if rbErr != nil {
 		t.Fatalf("read-back failed: %v", rbErr)
 	}
@@ -336,7 +341,7 @@ func TestAmbiguousCopyCommitResolvesToCommitted(t *testing.T) {
 }
 
 // TestCopiedMessagesCommittedReadBackIsExact pins the read-back primitive itself: it reports
-// committed only when EVERY id is present. A false "committed" is the loss case (the handler
+// committed only when EVERY row is present. A false "committed" is the loss case (the handler
 // would answer OK on a copy that rolled back, and a copy-delete client would then expunge
 // the source), so the partial and absent cases must both report not-committed.
 func TestCopiedMessagesCommittedReadBackIsExact(t *testing.T) {
@@ -350,28 +355,31 @@ func TestCopiedMessagesCommittedReadBackIsExact(t *testing.T) {
 
 	// Commit a real copy on a healthy connection and collect its ids.
 	uids := []imap.UID{1, 2, 3}
-	_, newIDs, err := rdb.CopyMessagesWithRetry(ctx, &uids,
+	_, newRows, err := rdb.CopyMessagesWithRetry(ctx, &uids,
 		fixture.srcID, fixture.destID, fixture.accountID, "example.com", "user", "test-instance", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("copy failed: %v", err)
 	}
-	if len(newIDs) != messageCount {
-		t.Fatalf("got %d new ids, want %d", len(newIDs), messageCount)
+	if newRows == nil || len(newRows.IDs) != messageCount {
+		t.Fatalf("got new rows %+v, want %d", newRows, messageCount)
 	}
+	at := newRows.CreatedAt
 
 	cases := []struct {
 		name string
-		ids  []int64
+		rows *db.InsertedRows
 		want bool
 	}{
-		{"all present → committed", newIDs, true},
-		{"none present → not committed", []int64{-1, -2, -3}, false},
-		{"partial present → not committed", append([]int64{newIDs[0], newIDs[1]}, -1), false},
-		{"empty → not committed", nil, false},
+		{"all present → committed", newRows, true},
+		{"none present → not committed", &db.InsertedRows{IDs: []int64{-1, -2, -3}, CreatedAt: at}, false},
+		{"partial present → not committed", &db.InsertedRows{IDs: []int64{newRows.IDs[0], newRows.IDs[1], -1}, CreatedAt: at}, false},
+		{"the ids in rows of another transaction → not committed", &db.InsertedRows{IDs: newRows.IDs, CreatedAt: at.Add(-time.Microsecond)}, false},
+		{"empty → not committed", &db.InsertedRows{CreatedAt: at}, false},
+		{"none → not committed", nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := rdb.CopiedMessagesCommittedWithRetry(ctx, tc.ids)
+			got, err := rdb.CopiedMessagesCommittedWithRetry(ctx, tc.rows)
 			if err != nil {
 				t.Fatalf("read-back error: %v", err)
 			}

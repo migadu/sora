@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -132,5 +133,90 @@ func TestInsertAndMoveAreNotReportedDoneWhenCommitLost(t *testing.T) {
 	}
 	if n := countLiveMessages(t, plain, fixture.destID); n != 0 {
 		t.Errorf("destination has %d messages, want none", n)
+	}
+}
+
+// A sequence value is durable only once a later commit is flushed: after a crash,
+// PostgreSQL can give the ids of a lost transaction to another one. The rows of that one
+// are no proof that the lost one was applied. Saying so would lose the message.
+func TestLostCommitIsNotProvenByRowsThatGotItsIDs(t *testing.T) {
+	const messageCount = 3
+	cfg := testDatabaseConfig()
+	plain := newTestPool(t, cfg, nil)
+	ctx := context.Background()
+
+	uids := []imap.UID{1, 2, 3}
+	for name, tc := range map[string]struct {
+		rows  int
+		write func(rdb *ResilientDatabase, f copyFixture) error
+	}{
+		"insert": {1, func(rdb *ResilientDatabase, f copyFixture) error {
+			_, _, err := insertWithoutMessageID(rdb, f)
+			return err
+		}},
+		"move": {messageCount, func(rdb *ResilientDatabase, f copyFixture) error {
+			_, err := rdb.MoveMessagesWithRetry(ctx, &uids, f.srcID, f.destID, f.accountID,
+				"example.com", "user", "test-instance", nil, nil, nil)
+			return err
+		}},
+		"copy": {messageCount, func(rdb *ResilientDatabase, f copyFixture) error {
+			_, rows, err := rdb.CopyMessagesWithRetry(ctx, &uids, f.srcID, f.destID, f.accountID,
+				"example.com", "user", "test-instance", nil, nil, nil)
+			if !errors.Is(err, ErrCommitOutcomeUnknown) {
+				return err
+			}
+			if committed, err := rdb.CopiedMessagesCommittedWithRetry(ctx, rows); err != nil || committed {
+				return err
+			}
+			return ErrCommitOutcomeUnknown
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newCopyFixture(t, plain, messageCount)
+			other := newCopyFixture(t, plain, 0)
+
+			// What a crash right before the COMMIT leads to, with another account's
+			// messages stored after the restart: they get the ids the lost write had.
+			var reused int64
+			reuseIDs := func() {
+				tag, err := plain.Exec(ctx, `
+					INSERT INTO messages (
+						id, account_id, uid, s3_domain, s3_localpart, content_hash, uploaded,
+						recipients_json, message_id, subject, sent_date, internal_date, size,
+						body_structure, mailbox_id, mailbox_path, created_modseq)
+					SELECT s.last_value - n, $1, n + 1, 'example.com', 'other', 'reused-' || n, TRUE,
+						'[]'::jsonb, '<reused-' || n || '@example.com>', 'subject', NOW(), NOW(), 100,
+						'\x00'::bytea, $2, 'DEST', nextval('messages_modseq')
+					FROM messages_id_seq s, generate_series(0, $3::int - 1) n`,
+					other.accountID, other.destID, tc.rows)
+				if err != nil {
+					t.Errorf("reuse the ids: %v", err)
+				}
+				reused = tag.RowsAffected()
+			}
+
+			var armed, fired atomic.Bool
+			rdb := newTestResilientDatabase(cfg, newTestPool(t, cfg, func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := new(net.Dialer).DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &commitFaultConn{Conn: conn, armed: &armed, fired: &fired, lose: true, afterLoss: reuseIDs}, nil
+			}))
+			armed.Store(true)
+			err := tc.write(rdb, fixture)
+			if !fired.Load() || reused != int64(tc.rows) {
+				t.Fatalf("fault injected: %v, ids reused: %d of %d", fired.Load(), reused, tc.rows)
+			}
+			if !errors.Is(err, ErrCommitOutcomeUnknown) {
+				t.Errorf("the lost %s returned %v, want ErrCommitOutcomeUnknown", name, err)
+			}
+			if n := countLiveMessages(t, plain, fixture.destID); n != 0 {
+				t.Errorf("destination has %d messages, want none", n)
+			}
+			if n := countLiveMessages(t, plain, fixture.srcID); n != messageCount {
+				t.Errorf("source has %d messages, want all %d", n, messageCount)
+			}
+		})
 	}
 }
