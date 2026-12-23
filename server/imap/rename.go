@@ -276,7 +276,7 @@ func (s *IMAPSession) Rename(ctx context.Context, w *imapserver.RenameWriter, ex
 	}
 	// If len(newParts) <= 1, newParentMailboxID remains nil, which is correct for a top-level mailbox.
 
-	// Rename using the mailbox owner's AccountID
+	// Rename using the mailbox owner's AccountID; the user's rights are checked again
 	names, renameErr := s.server.rdb.RenameMailboxReturningNamesWithRetry(ctx, oldMailbox.ID, ownerAccountID, AccountID, newName, newParentMailboxID)
 	err = renameErr
 	if err != nil {
@@ -288,6 +288,14 @@ func (s *IMAPSession) Rename(ctx context.Context, w *imapserver.RenameWriter, ex
 				Type: imap.StatusResponseTypeNo,
 				Code: imap.ResponseCodeAlreadyExists,
 				Text: "Mailbox already exists",
+			}
+		}
+		if errors.Is(err, consts.ErrNotPermitted) {
+			// The right was revoked since the check above, or a replica answered it.
+			return &imap.Error{
+				Type: imap.StatusResponseTypeNo,
+				Code: imap.ResponseCodeNoPerm,
+				Text: "You do not have permission to rename this mailbox",
 			}
 		}
 		return s.internalError("failed to rename mailbox '%s' to '%s': %v", existingName, newName, err)
