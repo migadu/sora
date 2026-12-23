@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -172,16 +171,8 @@ func (db *Database) setMessageFlagsBatch(ctx context.Context, tx pgx.Tx, message
 	preserveSystem := 0
 	preserveCustom := false
 	if rights != nil {
-		if !strings.ContainsRune(*rights, 's') {
-			preserveSystem |= FlagSeen
-		}
-		if !strings.ContainsRune(*rights, 't') {
-			preserveSystem |= FlagDeleted
-		}
-		if !strings.ContainsRune(*rights, 'w') {
-			preserveSystem |= ^(FlagSeen | FlagDeleted)
-			preserveCustom = true
-		} else if !helpers.HasFlag(newFlags, imap.FlagFlagged) {
+		preserveSystem, preserveCustom = protectedFlags(*rights)
+		if !preserveCustom && !helpers.HasFlag(newFlags, imap.FlagFlagged) {
 			// Match STORE's unflagging policy without touching protected colors.
 			newFlags = slices.DeleteFunc(slices.Clone(newFlags), helpers.IsFlagColorKeyword)
 		}

@@ -244,9 +244,8 @@ func TestNotifyOwnRenameUnselectedInbox(t *testing.T) {
 }
 
 // TestNotifyOwnCopyWithoutFlagRights: when a user holds 'lri' without full flag
-// rights ('s', 't', 'w') on a watched shared mailbox, COPY strips disallowed
-// source flags after inserting the copied messages. Those post-copy flag-strip
-// updates are still part of the client's own COPY and must not emit a spurious
+// rights ('s', 't', 'w') on a watched shared mailbox, COPY leaves the disallowed
+// source flags out of the copies. The client's own COPY must not emit a spurious
 // STATUS, while a subsequent foreign write to the shared mailbox still does.
 func TestNotifyOwnCopyWithoutFlagRights(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)

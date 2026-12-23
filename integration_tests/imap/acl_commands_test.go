@@ -1092,6 +1092,84 @@ func TestACL_CopyFiltersFlagsByRights(t *testing.T) {
 	t.Logf("✓ COPY stripped \\Deleted and \\Flagged the user could not set on the destination")
 }
 
+// TestACL_MoveFiltersFlagsByRights: MOVE has the effect of a COPY (RFC 6851 section 3.3), so
+// it too leaves out the flags the user may not set in the destination, without failing.
+func TestACL_MoveFiltersFlagsByRights(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+
+	for _, tt := range []struct {
+		rights string
+		want   []imap.Flag
+	}{
+		{"lri", nil},
+		{"lris", []imap.Flag{imap.FlagSeen}},
+		{"lriw", []imap.Flag{imap.FlagFlagged, "Project"}},
+	} {
+		t.Run(tt.rights, func(t *testing.T) {
+			server, owner, _ := common.SetupIMAPServerWithRealS3(t)
+			defer server.Close()
+			member, password := createSecondUser(t, server, "example.com", "movefilter")
+
+			login := func(email, password string) *imapclient.Client {
+				t.Helper()
+				c, err := imapclient.DialInsecure(server.Address, nil)
+				if err != nil {
+					t.Fatalf("dial: %v", err)
+				}
+				if err := c.Login(email, password).Wait(); err != nil {
+					t.Fatalf("login as %s: %v", email, err)
+				}
+				return c
+			}
+			c1 := login(owner.Email, owner.Password)
+			defer c1.Logout()
+			dst := fmt.Sprintf("Shared/MoveDst-%d", common.GetTimestamp())
+			if err := c1.Create(dst, nil).Wait(); err != nil {
+				t.Fatalf("CREATE: %v", err)
+			}
+			if err := c1.SetACL(dst, imap.RightsIdentifier(member), imap.RightModificationReplace, imap.RightSet(tt.rights)).Wait(); err != nil {
+				t.Fatalf("SETACL: %v", err)
+			}
+
+			// The member moves a message with every kind of flag out of their own INBOX.
+			c2 := login(member, password)
+			defer c2.Logout()
+			body := []byte("Subject: moveflags\r\n\r\nbody")
+			appendCmd := c2.Append("INBOX", int64(len(body)), &imap.AppendOptions{
+				Flags: []imap.Flag{imap.FlagSeen, imap.FlagDeleted, imap.FlagFlagged, "Project"},
+			})
+			if _, err := appendCmd.Write(body); err != nil {
+				t.Fatalf("APPEND: %v", err)
+			}
+			if err := appendCmd.Close(); err != nil {
+				t.Fatalf("APPEND: %v", err)
+			}
+			if _, err := appendCmd.Wait(); err != nil {
+				t.Fatalf("APPEND: %v", err)
+			}
+			if _, err := c2.Select("INBOX", nil).Wait(); err != nil {
+				t.Fatalf("SELECT INBOX: %v", err)
+			}
+			if _, err := c2.Move(imap.SeqSetNum(1), dst).Wait(); err != nil {
+				t.Fatalf("MOVE must succeed with the 'i' right: %v", err)
+			}
+
+			if _, err := c1.Select(dst, nil).Wait(); err != nil {
+				t.Fatalf("SELECT %s: %v", dst, err)
+			}
+			msgs, err := c1.Fetch(imap.SeqSetNum(1), &imap.FetchOptions{Flags: true}).Collect()
+			if err != nil || len(msgs) != 1 {
+				t.Fatalf("FETCH: %d messages, %v", len(msgs), err)
+			}
+			for _, f := range []imap.Flag{imap.FlagSeen, imap.FlagDeleted, imap.FlagFlagged, "Project"} {
+				if got, want := containsFlag(msgs[0].Flags, f), containsFlag(tt.want, f); got != want {
+					t.Errorf("moved message has %s = %v, want %v (rights %q, flags %v)", f, got, want, tt.rights, msgs[0].Flags)
+				}
+			}
+		})
+	}
+}
+
 // TestACL_StoreReplacePreservesUnmodifiableFlags verifies RFC 4314 §4: a STORE
 // FLAGS (replace) must NOT clear flags the user lacks the right to modify. A user
 // with only 's' replacing the flag set leaves \Deleted ('t') and \Flagged ('w')
