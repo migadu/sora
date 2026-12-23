@@ -1100,9 +1100,9 @@ func (d *Database) GetMailboxSummary(ctx context.Context, mailboxID int64) (*Mai
 
 // GetFirstUnseenSeqNum checks a short UID-ordered prefix before doing
 // any aggregate work. Legacy mailboxes may have no state rows at all.
-// Without an indexed candidate, keep streaming until the first missing
-// row. With a candidate, cap individual state probes so a long seen
-// prefix can still be counted and checked in one set-based pass.
+// Always cap individual probes. With an indexed candidate, check its
+// prefix for earlier unseen or stateless messages. Otherwise an anti-join
+// finds the first missing state without fetching flags for each message.
 func (d *Database) GetFirstUnseenSeqNum(ctx context.Context, mailboxID int64) (uint32, error) {
 	inMailbox := "m.expunged_at IS NULL"
 	args := []any{mailboxID}
@@ -1114,32 +1114,48 @@ func (d *Database) GetFirstUnseenSeqNum(ctx context.Context, mailboxID int64) (u
 		WITH candidate AS (
 			SELECT m.uid FROM message_state ms
 			JOIN messages m ON m.id = ms.message_id AND m.mailbox_id = ms.mailbox_id
-			WHERE ms.mailbox_id = $1 AND (ms.flags & %d) = 0 AND %s
+			WHERE ms.mailbox_id = $1 AND (ms.flags & %[1]d) = 0 AND %[2]s
 			ORDER BY ms.message_id LIMIT 1
 		), early AS (
 			SELECT m.id, m.uid, row_number() OVER (ORDER BY m.uid) AS seq
-			FROM messages m WHERE m.mailbox_id = $1 AND %s
+			FROM messages m WHERE m.mailbox_id = $1 AND %[2]s
 			ORDER BY m.uid
-			LIMIT CASE WHEN EXISTS (SELECT 1 FROM candidate) THEN 16 END
+			LIMIT 16
 		), prefix AS (
 			SELECT count(*) AS total, min(m.uid) FILTER (WHERE ms.message_id IS NULL) AS earlier
 			FROM messages m LEFT JOIN message_state ms
-			  ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id AND (ms.flags & %d) <> 0
-			WHERE m.mailbox_id = $1 AND %s
+			  ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id AND (ms.flags & %[1]d) <> 0
+			WHERE m.mailbox_id = $1 AND %[2]s
 			  AND m.uid < (SELECT uid FROM candidate)
+		), fallback AS (
+			SELECT earlier, total + 1 AS candidate_seq FROM prefix
+			WHERE EXISTS (SELECT 1 FROM candidate)
+			UNION ALL
+			-- No recorded unseen message: only a missing state can be unseen.
+			SELECT (
+				SELECT m.uid FROM messages m
+				WHERE m.mailbox_id = $1 AND %[2]s AND NOT EXISTS (
+					SELECT 1 FROM message_state ms
+					WHERE ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id
+				)
+				ORDER BY m.uid LIMIT 1
+			), 0 WHERE NOT EXISTS (SELECT 1 FROM candidate)
 		)
 		SELECT COALESCE((
 			SELECT e.seq FROM early e
 			WHERE (COALESCE((SELECT ms.flags FROM message_state ms
-				WHERE ms.message_id = e.id AND ms.mailbox_id = $1), 0) & %d) = 0
+				WHERE ms.message_id = e.id AND ms.mailbox_id = $1), 0) & %[1]d) = 0
 			ORDER BY e.uid LIMIT 1
-		), CASE WHEN EXISTS (SELECT 1 FROM candidate) THEN (
-			SELECT CASE WHEN earlier IS NULL THEN total + 1 ELSE (
-				SELECT count(*) + 1 FROM messages m
-				WHERE m.mailbox_id = $1 AND %s AND m.uid < earlier
-			) END FROM prefix
-		) ELSE 0 END)
-	`, FlagSeen, inMailbox, inMailbox, FlagSeen, inMailbox, FlagSeen, inMailbox)
+		), (
+			SELECT CASE
+				WHEN earlier IS NOT NULL THEN (
+					SELECT count(*) + 1 FROM messages m
+					WHERE m.mailbox_id = $1 AND %[2]s AND m.uid < earlier
+				)
+				ELSE candidate_seq
+			END FROM fallback
+		))
+	`, FlagSeen, inMailbox)
 	var seq uint32
 	err := d.readQuerier(ctx).QueryRow(ctx, query, args...).Scan(&seq)
 	if err != nil {

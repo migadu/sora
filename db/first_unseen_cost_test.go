@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -61,4 +62,41 @@ func TestFirstUnseenLegacyPrefixBoundary(t *testing.T) {
 		check(ctx, uid)
 		check(WithSeqView(ctx, 39), uid)
 	}
+}
+
+// When all recorded states are seen, the partial index has no candidate.
+// Only the short early probe should number rows individually, even if the
+// first missing state is thousands of messages into the mailbox.
+func TestFirstUnseenLegacyLateMissingState(t *testing.T) {
+	d, account, _ := setupSearchTestDatabase(t)
+	defer d.Close()
+	ctx := context.Background()
+	const missing = 3800
+	mailbox := seedDenseMailbox(t, d, account, "LegacyLate", 4096)
+	_, err := d.GetWritePool().Exec(ctx, "UPDATE message_state SET flags = 1 WHERE mailbox_id = $1", mailbox)
+	require.NoError(t, err)
+	_, err = d.GetWritePool().Exec(ctx, `
+		DELETE FROM message_state s USING messages m
+		WHERE s.message_id = m.id AND m.mailbox_id = $1 AND m.uid = $2`, mailbox, missing)
+	require.NoError(t, err)
+	_, err = d.GetWritePool().Exec(ctx, "ANALYZE messages, message_state")
+	require.NoError(t, err)
+
+	tracer := &queryCapturingTracer{}
+	pool := newCapturingPool(t, ctx, d.GetReadPool(), tracer)
+	defer pool.Close()
+	traced := &Database{WritePool: d.GetWritePool(), ReadPool: pool}
+	seq, err := traced.GetFirstUnseenSeqNum(ctx, mailbox)
+	require.NoError(t, err)
+	require.Equal(t, uint32(missing), seq)
+	queries := tracer.captured()
+	require.Len(t, queries, 1)
+	var numbered float64
+	for node, rows := range explainRowsPerNode(t, ctx, pool, queries[0]) {
+		if strings.HasSuffix(node, ":WindowAgg") {
+			numbered += rows
+		}
+	}
+	require.Positive(t, numbered, "expected the UID-ordered early probe")
+	require.LessOrEqual(t, numbered, float64(16), "the early probe must stay bounded without a candidate")
 }
