@@ -899,8 +899,9 @@ already open are never affected by another account's change.
   and the credential's version from the primary database. A token refresh checks the credential
   there too, and is refused when the account is gone, when the address now belongs to another
   account, when the password changed after the token was issued, or when the token carries no
-  credential version. An access token stays valid until it expires: the feed does not cancel tokens
-  already issued ([USER_API.md](USER_API.md)). A `lookup_cache` table on an `http_user_api` block is
+  credential version. Every request makes the same checks from the read pool, so a password change
+  stops the tokens issued before it at their next request, or once a lagging replica has the change
+  ([USER_API.md](USER_API.md#32-use-the-token)). The feed plays no part in this. A `lookup_cache` table on an `http_user_api` block is
   ignored with a warning.
 - **Remote lookup.** Credentials that a remote lookup service owns are not in PostgreSQL, so the feed
   knows nothing of them. Their cache follows the lookup cache's own lifetimes

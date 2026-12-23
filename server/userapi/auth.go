@@ -29,8 +29,8 @@ type JWTClaims struct {
 	Email     string `json:"email"`
 	AccountID int64  `json:"account_id"`
 	// AuthEpoch is the credential's password epoch (credentials.updated_at, unix
-	// seconds) at the time the token was issued. The refresh endpoint compares it
-	// against the current epoch so a password change invalidates the session; a
+	// seconds) at the time the token was issued. Every request and every refresh compares
+	// it against the current epoch so a password change invalidates the session; a
 	// missing/zero value (e.g. a token issued before this field existed) is treated
 	// as stale and forces re-login. See db.GetCredentialEpoch.
 	AuthEpoch int64 `json:"auth_epoch,omitempty"`
@@ -242,8 +242,8 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	// otherwise non-revocable, so refresh is where we cut off sessions for accounts
 	// that have been deleted/disabled, reassigned to another account, or had their
 	// password changed since the token was issued. This bounds a leaked token to at
-	// most one token_duration window. tokenAccount refuses the first two, as on every
-	// request; the password check is refresh's own.
+	// most one token_duration window. tokenAccount refuses all three, as on every
+	// request, here from the primary.
 	email, accountID, epoch, err := s.tokenAccount(r.Context(), claims, s.refreshAccount)
 	if err != nil {
 		if errors.Is(err, errTokenNotBound) {
@@ -261,13 +261,6 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		}
 		logger.Warn("HTTP Mail API: Error revalidating account on refresh", "name", s.name, "error", err)
 		s.writeError(w, http.StatusServiceUnavailable, "Service unavailable")
-		return
-	}
-	if claims.AuthEpoch < epoch.Unix() {
-		// Password changed after this token was issued (or the token predates the
-		// auth_epoch claim) — force a fresh login instead of renewing.
-		logger.Info("HTTP Mail API: Refusing refresh for stale token (password changed)", "name", s.name, "email", email)
-		s.writeTokenRefused(w)
 		return
 	}
 
@@ -291,7 +284,7 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 
 // generateToken creates a new JWT token for the user. authEpoch binds the token
 // to the credential's password version (see JWTClaims.AuthEpoch) so a later
-// password change can invalidate it on refresh.
+// password change invalidates it.
 func (s *Server) generateToken(email string, accountID int64, authEpoch int64) (string, time.Time, error) {
 	expiresAt := time.Now().Add(s.tokenDuration)
 
@@ -348,9 +341,10 @@ func (s *Server) validateToken(tokenString string) (*JWTClaims, error) {
 }
 
 // errTokenNotBound is tokenAccount's refusal: the token does not name an active
-// account of this server's database. It is answered 401 like an invalid token. The
-// error tokenAccount returns wraps it with the reason, for the caller to log.
-var errTokenNotBound = errors.New("token does not name an active local account")
+// account of this server's database, or it is older than that account's password. It
+// is answered 401 like an invalid token. The error tokenAccount returns wraps it with
+// the reason, for the caller to log.
+var errTokenNotBound = errors.New("token refused")
 
 // tokenAccountTimeout bounds tokenAccount's lookup, retries included. The read path
 // retries up to four times with the [database] query_timeout (30s by default) each, and
@@ -361,24 +355,24 @@ const tokenAccountTimeout = 10 * time.Second
 
 // accountLookup resolves a canonical address to its active account in this server's
 // database, returning consts.ErrUserNotFound when it has none. epoch is the
-// credential's password epoch, or zero when the lookup does not read it.
+// credential's password epoch.
 type accountLookup func(ctx context.Context, address string) (accountID int64, epoch time.Time, err error)
 
-// requestAccount is jwtAuthMiddleware's lookup: the active account from the read pool
-// (a replica when one is configured), without the epoch.
+// requestAccount is jwtAuthMiddleware's lookup: the active account and the credential's
+// password epoch from the read pool (a replica when one is configured).
 //
 // Every protected request makes it, so it must not depend on the primary: with the
 // primary down or saturated, read-only requests keep working from the replica, as they
 // did before tokens were bound. The price is replica lag: for the seconds a replica
 // trails the primary, a token of an account just deleted, moved or given another address
-// is still honoured. That is small next to what the binding closes (the rest of the
+// or password is still honoured. A token newer than what the replica shows is not
+// refused: its login read the primary. That is small next to what the binding closes (the rest of the
 // token's lifetime, up to token_duration), and refresh re-checks on the primary.
 func (s *Server) requestAccount(ctx context.Context, address string) (int64, time.Time, error) {
 	if s.activeAccountID == nil {
 		return 0, time.Time{}, errors.New("no database to resolve the token's account")
 	}
-	id, err := s.activeAccountID(ctx, address)
-	return id, time.Time{}, err
+	return s.activeAccountID(ctx, address)
 }
 
 // refreshAccount is handleRefreshToken's lookup: the active account and the
@@ -400,7 +394,8 @@ func (s *Server) refreshAccount(ctx context.Context, address string) (int64, tim
 // of every named pool) accept each other's tokens, so a token issued before its user
 // moved to another pool, or before its address was deleted or given to another
 // account, carries an ID that here is nobody's or another user's. The token is honoured
-// only when its address is a credential of an active account here with that same ID.
+// only when its address is a credential of an active account here with that same ID, and
+// its auth_epoch is not older than the credential's password.
 //
 // It returns an error wrapping errTokenNotBound when the token is refused, and any other
 // error when the database could not answer within tokenAccountTimeout (the caller fails
@@ -432,6 +427,11 @@ func (s *Server) tokenAccount(ctx context.Context, claims *JWTClaims, lookup acc
 		// token was issued, or a token numbered by another database: never act as
 		// another account.
 		return "", 0, time.Time{}, fmt.Errorf("%w: %s is account %d here, the token names %d", errTokenNotBound, email, accountID, claims.AccountID)
+	}
+	if claims.AuthEpoch < epoch.Unix() {
+		// The password changed after this token was issued, or the token predates the
+		// auth_epoch claim.
+		return "", 0, time.Time{}, fmt.Errorf("%w: the password of %s changed since it was issued", errTokenNotBound, email)
 	}
 	return email, accountID, epoch, nil
 }

@@ -60,20 +60,21 @@ type Server struct {
 	sharedMailboxes   config.SharedMailboxesConfig // [shared_mailboxes]; see ServerOptions
 
 	// The two lookups tokenAccount binds a token to its account with. Both resolve an
-	// address to its active account with the same query (lower(address) on the unique
-	// credentials index, deleted_at IS NULL); they differ in where they read.
+	// address to its active account and the credential's password epoch with the same
+	// query (lower(address) on the unique credentials index, deleted_at IS NULL); they
+	// differ in where they read.
 	//
-	// activeAccountID (rdb.GetActiveAccountIDByAddressWithRetry) reads the read pool,
+	// activeAccountID (rdb.GetCredentialEpochFromReadPoolWithRetry) reads the read pool,
 	// a replica when one is configured; jwtAuthMiddleware uses it on every request, so
 	// read-only requests keep working while the primary is down or saturated.
 	//
-	// credentialEpoch (rdb.GetCredentialEpochWithRetry) reads the primary and adds the
-	// credential's password epoch; handleRefreshToken uses it, since refresh is the
-	// revocation gate and a replica may still show revoked state.
+	// credentialEpoch (rdb.GetCredentialEpochWithRetry) reads the primary;
+	// handleRefreshToken uses it, since a refresh extends a token by a full
+	// token_duration and a replica may still show revoked state.
 	//
 	// Both are nil without a database, and then every token is refused with 503,
 	// never let through unbound. Tests without a database set them.
-	activeAccountID func(ctx context.Context, address string) (int64, error)
+	activeAccountID func(ctx context.Context, address string) (int64, time.Time, error)
 	credentialEpoch func(ctx context.Context, address string) (int64, time.Time, error)
 }
 
@@ -221,7 +222,7 @@ func New(rdb *resilient.ResilientDatabase, options ServerOptions) (*Server, erro
 		sharedMailboxes:   options.SharedMailboxes,
 	}
 	if rdb != nil {
-		s.activeAccountID = rdb.GetActiveAccountIDByAddressWithRetry
+		s.activeAccountID = rdb.GetCredentialEpochFromReadPoolWithRetry
 		s.credentialEpoch = rdb.GetCredentialEpochWithRetry
 	}
 	s.settings.Store(&reloadableSettings{
