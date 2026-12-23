@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,8 @@ const writeTestDomain = "mail.example.com"
 
 // noConditionS3 is a store like Backblaze B2: it answers 501 to a PUT that carries
 // If-Match or If-None-Match, and stores any other. The hooks run once each, around the
-// next PUT of an entry, to place another writer's change exactly there.
+// next PUT of an entry, to place another writer's change exactly there. answer replaces
+// the status of that PUT, whatever became of it.
 type noConditionS3 struct {
 	*stubS3
 	mu        sync.Mutex
@@ -30,6 +32,7 @@ type noConditionS3 struct {
 	refused   int
 	beforePut func()
 	afterPut  func()
+	answer    int
 }
 
 func newNoConditionS3(t *testing.T) (*noConditionS3, string) {
@@ -54,8 +57,8 @@ func (s *noConditionS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.puts++
-	before, after := s.beforePut, s.afterPut
-	s.beforePut, s.afterPut = nil, nil
+	before, after, answer := s.beforePut, s.afterPut, s.answer
+	s.beforePut, s.afterPut, s.answer = nil, nil, 0
 	s.mu.Unlock()
 
 	if before != nil {
@@ -67,7 +70,10 @@ func (s *noConditionS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if after != nil {
 		after()
 	}
-	w.WriteHeader(rec.Code)
+	if answer == 0 {
+		answer = rec.Code
+	}
+	w.WriteHeader(answer)
 }
 
 func writeNotImplemented(w http.ResponseWriter) {
@@ -217,6 +223,60 @@ func TestUnconditionalWritesFindConcurrentChanges(t *testing.T) {
 	}
 }
 
+// A failed write is repeated only after another look at the object: the S3 client would
+// send it again over a change another writer made in the meantime.
+func TestUnconditionalWriteReadsBeforeItRetries(t *testing.T) {
+	const unavailable = http.StatusServiceUnavailable
+	for _, tt := range []struct {
+		name     string
+		prepare  func(store *noConditionS3)
+		conflict bool
+		fails    bool
+		object   string
+		puts     int
+	}{
+		{"unavailable once", func(s *noConditionS3) {
+			s.failPuts(unavailable)
+			s.afterPut = func() { s.failPuts(0) }
+		}, false, false, "mine", 2},
+		{"changed while unavailable", func(s *noConditionS3) {
+			s.failPuts(unavailable)
+			s.afterPut = func() { s.failPuts(0); s.setEntry([]byte("other")) }
+		}, true, true, "other", 1},
+		{"stored but reported as failed", func(s *noConditionS3) { s.answer = unavailable }, false, false, "mine", 1},
+		{"stored, reported as failed and replaced", func(s *noConditionS3) {
+			s.answer = unavailable
+			s.afterPut = func() { s.setEntry([]byte("other")) }
+		}, true, true, "other", 1},
+		{"unavailable for good", func(s *noConditionS3) { s.failPuts(unavailable) }, false, true, "read", 2},
+		{"refused", func(s *noConditionS3) { s.failPuts(http.StatusForbidden) }, false, true, "read", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AWS_MAX_ATTEMPTS", "2")
+			ctx := context.Background()
+			store, endpoint := newNoConditionS3(t)
+			cache := newWriteTestCache(t, endpoint, unconditional())
+			key := S3ObjectKey(writeTestDomain)
+			store.setEntry([]byte("read"))
+			_, etag, err := cache.getObjectETag(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.prepare(store)
+			err = cache.putObjectIfUnchanged(ctx, key, []byte("mine"), etag, true)
+			if (err != nil) != tt.fails || objectConflict(err) != tt.conflict {
+				t.Errorf("err = %v, want an error = %v, a conflict = %v", err, tt.fails, tt.conflict)
+			}
+			if got := store.entry(); string(got) != tt.object {
+				t.Errorf("object = %q, want %q", got, tt.object)
+			}
+			if puts, _ := store.counts(); puts != tt.puts {
+				t.Errorf("sent %d PUTs, want %d", puts, tt.puts)
+			}
+		})
+	}
+}
+
 // A write that cannot be read back may have been overwritten, so it is no success.
 func TestUnconditionalWriteReportsAFailedVerification(t *testing.T) {
 	store, endpoint := newNoConditionS3(t)
@@ -258,6 +318,27 @@ func TestUnconditionalWritesKeepADeletion(t *testing.T) {
 			}
 		}
 		if err := cache.Put(ctx, writeTestDomain, cert); !errors.Is(err, ErrCertificateRevoked) {
+			t.Errorf("Put: err = %v, want ErrCertificateRevoked", err)
+		}
+		checkDeleted(t, store, cert)
+	})
+
+	t.Run("deletion during a failed renewal", func(t *testing.T) {
+		t.Setenv("AWS_MAX_ATTEMPTS", "2")
+		store, endpoint := newNoConditionS3(t)
+		cache := newWriteTestCache(t, endpoint, unconditional())
+		cert := writeTestCertificate(t, -60*day, 30*day, 1)
+		if err := cache.Put(ctx, writeTestDomain, cert); err != nil {
+			t.Fatal(err)
+		}
+		store.failPuts(http.StatusServiceUnavailable)
+		store.afterPut = func() {
+			store.failPuts(0)
+			if err := cache.MarkDeleted(ctx, key, time.Now()); err != nil {
+				t.Errorf("MarkDeleted: %v", err)
+			}
+		}
+		if err := cache.Put(ctx, writeTestDomain, writeTestCertificate(t, -time.Hour, 89*day, 2)); !errors.Is(err, ErrCertificateRevoked) {
 			t.Errorf("Put: err = %v, want ErrCertificateRevoked", err)
 		}
 		checkDeleted(t, store, cert)
@@ -453,6 +534,38 @@ func TestCheckConditionalWrites(t *testing.T) {
 				t.Errorf("the check left %d objects in the bucket", len(stub.objects))
 			}
 		})
+	}
+}
+
+// A store that ignores the condition writes the probe, so the check must not name an object
+// that can exist: not one of a certificate, nor the probe of another node.
+func TestConditionalWriteProbeUsesANewName(t *testing.T) {
+	stub, _ := newStubS3(t)
+	var mu sync.Mutex
+	touched := map[string][]string{}
+	endpoint := storeURL(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			mu.Lock()
+			touched[r.Method] = append(touched[r.Method], r.URL.Path)
+			mu.Unlock()
+		}
+		r.Header.Del("If-Match")
+		stub.ServeHTTP(w, r)
+	}))
+	cache := newWriteTestCache(t, endpoint, nil)
+	cache.checkConditionalWrites(context.Background())
+	cache.checkConditionalWrites(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	puts, deletes := touched[http.MethodPut], touched[http.MethodDelete]
+	if len(puts) != 2 || puts[0] == puts[1] || !slices.Equal(puts, deletes) {
+		t.Errorf("wrote %q and deleted %q, want two different objects, each deleted", puts, deletes)
+	}
+	for _, path := range puts {
+		if !strings.HasPrefix(path, "/certs/"+writeProbePrefix) {
+			t.Errorf("wrote %q", path)
+		}
 	}
 }
 

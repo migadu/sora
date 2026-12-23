@@ -232,12 +232,13 @@ func (c *S3Cache) putObjectInput(s3Key string, data []byte) *s3.PutObjectInput {
 	return input
 }
 
-// putObject writes data to the object s3Key, whatever it holds.
-func (c *S3Cache) putObject(ctx context.Context, s3Key string, data []byte) error {
+// putObject writes data to the object s3Key, whatever it holds. The S3 client repeats a
+// failed request by itself, unless opts say otherwise.
+func (c *S3Cache) putObject(ctx context.Context, s3Key string, data []byte, opts ...func(*s3.Options)) error {
 	ctx, cancel := context.WithTimeout(ctx, s3OperationTimeout)
 	defer cancel()
 
-	if _, err := c.client.PutObject(ctx, c.putObjectInput(s3Key, data)); err != nil {
+	if _, err := c.client.PutObject(ctx, c.putObjectInput(s3Key, data), opts...); err != nil {
 		return fmt.Errorf("failed to upload to S3: %w", err)
 	}
 	return nil
