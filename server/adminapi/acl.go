@@ -59,8 +59,8 @@ func (s *Server) aclContext(r *http.Request) context.Context {
 // handleACLGrant handles POST /admin/mailboxes/acl/grant
 func (s *Server) handleACLGrant(w http.ResponseWriter, r *http.Request) {
 	var req ACLGrantRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid request body")
 		return
 	}
 
@@ -111,8 +111,8 @@ func (s *Server) handleACLGrant(w http.ResponseWriter, r *http.Request) {
 // handleACLRevoke handles POST /admin/mailboxes/acl/revoke
 func (s *Server) handleACLRevoke(w http.ResponseWriter, r *http.Request) {
 	var req ACLRevokeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid request body")
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid request body")
 		return
 	}
 

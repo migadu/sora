@@ -389,6 +389,7 @@ header listing the methods it does serve; a path no endpoint has is
 | 202 | Accepted: an account purge was requested and runs in the background. |
 | 207 | Mail delivery to several recipients where at least one failed. |
 | 400 | The request is wrong: bad JSON, a missing field, a bad parameter, or a refused change. |
+| 413 | `Request body too large`: a JSON body over 1 MiB, or over 16 MiB for a message restore. |
 | 401 | No or malformed `Authorization` header, or a wrong key. |
 | 403 | The read-only key on a write, or client address not in `allowed_hosts`. |
 | 404 | The account, credential, mailbox or record does not exist, or no endpoint has the path. |
