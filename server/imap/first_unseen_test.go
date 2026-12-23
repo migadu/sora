@@ -2,7 +2,6 @@ package imap
 
 import (
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/migadu/sora/db"
@@ -31,21 +30,28 @@ func TestFirstUnseenCacheSnapshot(t *testing.T) {
 }
 
 func TestFirstUnseenCacheExpiry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var c firstUnseenCache
-		s := db.MailboxSummary{StatsVersion: 7, NumMessages: 2, UnseenCount: 1}
-		c.store(1, s, 2)
-		time.Sleep(firstUnseenTTL - time.Nanosecond)
-		if seq, ok := c.load(1, s); !ok || seq != 2 {
-			t.Fatal("entry expired early")
-		}
-		time.Sleep(time.Nanosecond)
-		if _, ok := c.load(1, s); ok {
-			t.Fatal("a hit extended the original expiration")
-		}
-		c.store(1, s, 1)
-		if seq, ok := c.load(1, s); !ok || seq != 1 {
-			t.Fatal("fresh result unavailable after expiration")
-		}
-	})
+	var c firstUnseenCache
+	s := db.MailboxSummary{StatsVersion: 7, NumMessages: 2, UnseenCount: 1}
+	before := time.Now()
+	c.store(1, s, 2)
+	e := c[1].Load()
+	expiresAt := e.expiresAt
+	if expiresAt.Before(before.Add(firstUnseenTTL)) || expiresAt.After(time.Now().Add(firstUnseenTTL)) {
+		t.Fatalf("entry expires at %v, want %v after it was stored", expiresAt, firstUnseenTTL)
+	}
+	if seq, ok := c.load(1, s); !ok || seq != 2 {
+		t.Fatal("entry expired early")
+	}
+	if !c[1].Load().expiresAt.Equal(expiresAt) {
+		t.Fatal("a hit extended the original expiration")
+	}
+	// Backdate the entry instead of waiting out the TTL.
+	e.expiresAt = time.Now()
+	if _, ok := c.load(1, s); ok {
+		t.Fatal("reused an expired sequence")
+	}
+	c.store(1, s, 1)
+	if seq, ok := c.load(1, s); !ok || seq != 1 {
+		t.Fatal("fresh result unavailable after expiration")
+	}
 }
