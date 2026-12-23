@@ -308,7 +308,7 @@ already open keep the settings they started with.
 | `lmtp_proxy` | `timeouts.absolute_session_timeout`, `max_message_size` |
 | `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
-| `user_api_proxy` | `jwt_secret`, `allowed_origins` |
+| `user_api_proxy` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
 | `metrics` | nothing; every change is listed as needing a restart |
 
 The list lives in `reloadableServerSettings` in

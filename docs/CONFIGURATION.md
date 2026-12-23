@@ -302,8 +302,8 @@ These conditions only log, and startup continues:
   (lowered to that) or above its `session_memory_limit` (which then is its `APPENDLIMIT`), its
   `command_timeout` is 35 minutes or more (the IMAP library closes idle sessions at 35 minutes), or
   `disabled_caps` or a `client_filters` entry names a capability it cannot withdraw; an
-  `http_user_api` server's `token_duration` is above 7 days (lowered to that); an `http_admin_api`
-  or `http_user_api` server's `allowed_hosts` has an entry that is not an IP address or CIDR; a
+  `http_user_api` server's `token_duration` is above 7 days (lowered to that); an `http_admin_api`,
+  `http_user_api` or `user_api_proxy` server's `allowed_hosts` has an entry that is not an IP address or CIDR; a
   server with `tls = true` sets `tls_cert_file` or `tls_key_file` while `[tls]` is enabled (the
   `[tls]` certificate is used); `[tls.letsencrypt]` has `enable_fallback = false`; `[cluster]`
   `addr` has a port and `port` is also set, `addr` is a loopback address, or `peers` names this node
@@ -417,7 +417,7 @@ Only the settings in this table reload:
 | `lmtp_proxy` | `timeouts.absolute_session_timeout`, `max_message_size` |
 | `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
-| `user_api_proxy` | `jwt_secret`, `allowed_origins` |
+| `user_api_proxy` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
 | `metrics` | nothing |
 
 A server that applied a change logs it, for example `IMAP config reloaded` with the list of updated
@@ -1172,10 +1172,10 @@ names it.
 |---|---|---|---|---|
 | `api_key` | string | none | `http_admin_api`, `metrics` | Bearer token. Required for `http_admin_api` (without it the server is skipped). Optional for `metrics`. |
 | `read_only_api_key` | string | none | `http_admin_api` | Optional second key, accepted for `GET` requests only. Same rules as `api_key`; must differ from it. See [ADMIN_API.md](ADMIN_API.md#3-authentication-and-access-control). |
-| `allowed_hosts` | list of strings | empty (any host) | `http_admin_api`, `http_user_api`, `metrics` | IPs or CIDR blocks allowed to connect. |
+| `allowed_hosts` | list of strings | empty (any host) | `http_admin_api`, `http_user_api`, `user_api_proxy`, `metrics` | IPs or CIDR blocks allowed to connect. |
 | `jwt_secret` | string | none | `http_user_api`, `user_api_proxy` | Key that signs and checks JWTs. Without it the server is skipped. |
 | `token_duration` | duration | `"24h"` | `http_user_api` | Token lifetime. Must not be negative. |
-| `token_issuer` | string | `"sora-mail-api"` | `http_user_api` | JWT issuer. |
+| `token_issuer` | string | `"sora-mail-api"`; none on the proxy | `http_user_api`, `user_api_proxy` | JWT issuer. The proxy checks it only when it is set. |
 | `allowed_origins` | list of strings | none | `http_user_api`, `user_api_proxy` | CORS origins. The proxy uses them for the errors it answers itself. |
 
 ### 9.14 Metrics server keys

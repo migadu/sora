@@ -3498,13 +3498,13 @@ func (s *ServerConfig) WarnUnusedConfigOptions(logger func(format string, args .
 			logger("WARNING: Server %s (type: %s) has '%s' configured, but only %s servers apply it%s", s.Name, s.Type, k.name, strings.Join(k.appliedBy, ", "), note)
 		}
 	}
-	// Only these filter clients by address. Every other type, the User API proxy
-	// included, serves every client whatever the list says.
+	// Only these filter clients by address. Every other type serves every client
+	// whatever the list says.
 	if len(s.AllowedHosts) > 0 {
 		switch s.Type {
-		case "metrics", "http_admin_api", "http_user_api":
+		case "metrics", "http_admin_api", "http_user_api", "user_api_proxy":
 		default:
-			logger("WARNING: Server %s (type: %s) has 'allowed_hosts' configured, but this only applies to metrics, http_admin_api and http_user_api servers; it does not restrict which clients this server accepts", s.Name, s.Type)
+			logger("WARNING: Server %s (type: %s) has 'allowed_hosts' configured, but this only applies to metrics, http_admin_api, http_user_api and user_api_proxy servers; it does not restrict which clients this server accepts", s.Name, s.Type)
 		}
 	}
 	if s.TLSUseStartTLS {
@@ -3652,7 +3652,7 @@ var serverTypeKeys = []struct {
 	{"jwt_secret", func(s *ServerConfig) bool { return s.JWTSecret != "" }, []string{"http_user_api", "user_api_proxy"}},
 	{"allowed_origins", func(s *ServerConfig) bool { return len(s.AllowedOrigins) > 0 }, []string{"http_user_api", "user_api_proxy"}},
 	{"token_duration", func(s *ServerConfig) bool { return s.TokenDuration != "" }, []string{"http_user_api"}},
-	{"token_issuer", func(s *ServerConfig) bool { return s.TokenIssuer != "" }, []string{"http_user_api"}},
+	{"token_issuer", func(s *ServerConfig) bool { return s.TokenIssuer != "" }, []string{"http_user_api", "user_api_proxy"}},
 	// The metrics listener's path, and the collection settings only a metrics
 	// block applies (configureMetrics).
 	{"path", func(s *ServerConfig) bool { return s.Path != "" }, []string{"metrics"}},

@@ -269,7 +269,8 @@ from another database is refused, not run as another local account. The one exce
 database that has the same address under the same account ID, such as a clone of the issuing
 database: there the token names the same identity and is accepted. Giving each pool its own
 `token_issuer` closes even that, since a token is then refused by its `iss` before any account
-is looked up (the User API proxy does not check the issuer). Routing (section 12) still sends
+is looked up. (Leave `token_issuer` unset on a User API proxy in front of such pools: it takes
+one issuer, and leaves the check to the backends without it.) Routing (section 12) still sends
 each user to their own pool, where their token works.
 
 ---
@@ -878,8 +879,8 @@ remote_use_proxy_protocol = true
    the lookup knows. See [AUTHENTICATION.md](AUTHENTICATION.md#10-authentication-rate-limiting).
 
 2. **Every other request** must carry a valid token, except a CORS preflight (12.3). The proxy
-   checks the signature with its own `jwt_secret` and the expiry (not the issuer; the backend
-   checks that), and routes by the token's `email`. A missing or bad token gets the same `401`
+   checks the signature with its own `jwt_secret` and the expiry, and the issuer when its block
+   sets `token_issuer` (the backend always checks it), and routes by the token's `email`. A missing or bad token gets the same `401`
    from the proxy that a backend would send (12.3).
 3. The backend is chosen by the lookup cache, then the remote lookup (which only routes here:
    it does not check passwords), then the user's pool, then affinity (with `enable_affinity =
@@ -926,7 +927,8 @@ Each body is `{"error":"message"}` with the message below. Set the proxy's
 
 | Status | Body | When |
 |---|---|---|
-| 401 | `Authorization header required`, `Authorization header must be 'Bearer <token>'`, `Invalid or expired token` | Missing, malformed, expired or wrongly signed bearer token. |
+| 403 | `Host not allowed` | The client address is not in the proxy's `allowed_hosts`. Checked first, on every path. |
+| 401 | `Authorization header required`, `Authorization header must be 'Bearer <token>'`, `Invalid or expired token` | Missing, malformed, expired or wrongly signed bearer token, or one of another issuer than `token_issuer`. |
 | 401 | `Invalid or expired token` | A refused refresh token, including one without usable account identity. |
 | 401 | `Invalid credentials` | A login the remote lookup refuses or does not know, or a login the proxy's rate limiter blocks, as described in 12.1. |
 | 413 | `Request body too large` | A login or refresh body over 64 KiB. |
@@ -950,6 +952,8 @@ call the API through the proxy.
 | `type`, `name`, `addr` | required | `user_api_proxy`, a name, the listen address. |
 | `jwt_secret` | none | Must equal the backends' `jwt_secret`. Empty: the proxy is skipped with `User API proxy server enabled but no JWT secret configured - skipping`. Under 32 bytes or the placeholder: Sora refuses to start. Reloaded on SIGHUP, with the same rules as on the backend. |
 | `allowed_origins` | `[]` | CORS origins of the errors the proxy answers itself (12.3); set it to the backends' list. Reloaded on SIGHUP. |
+| `allowed_hosts` | `[]` (everyone) | Client addresses the proxy serves: IP addresses and CIDR blocks. The address is the connecting host, or with `proxy_protocol` the client the header names; `X-Forwarded-For` is not read. Reloaded on SIGHUP. |
+| `token_issuer` | none | The `iss` a token must carry: the backends' `token_issuer` (`"sora-mail-api"` when they set none). Unset, only the backends check it. Leave it unset when the pools' backends have different issuers. |
 | `remote_addrs` | none | Backend `host:port` list. Either this or `[[pool]]` blocks are required. |
 | `remote_port` | none | Port for backends listed without one. |
 | `remote_tls` | `false` | Speak HTTPS to the backends. |
@@ -972,14 +976,12 @@ call the API through the proxy.
 | `[server.lookup_cache]` | off | Caches route lookup answers (a pin, a pool, or "not known") for `positive_ttl`, or `negative_ttl` for "not known". Without the table there is no cache; with it the cache is on unless it sets `enabled = false`. It is never used when the remote lookup URL contains `$ip`, since the answer then depends on the client. Keys and defaults are in [CONFIGURATION.md](CONFIGURATION.md#910-lookup-cache-serverlookup_cache). The proxy checks no passwords, so `positive_revalidation_window` does not apply and is reported with a startup warning. |
 | `[server.auth_rate_limit]` | off | Login rate limiting of every login through the proxy (12.1). The keys are in [AUTHENTICATION.md](AUTHENTICATION.md). Blocked clients show at `GET /admin/auth/blocked?protocol=userapi_proxy`. |
 
-`allowed_hosts`, `token_duration`, `token_issuer`, `max_connections_per_user`,
-`max_connections_per_user_per_ip` and `remote_tls_use_starttls` have no effect on this proxy
-(it speaks plain HTTP or HTTPS to its backends, with no STARTTLS); set in its block, each is
-reported with a startup warning. To restrict which clients reach the proxy, use a firewall or
-the load balancer in front of it. Affinity is
+`token_duration`, `max_connections_per_user`, `max_connections_per_user_per_ip` and
+`remote_tls_use_starttls` have no effect on this proxy (it speaks plain HTTP or HTTPS to its
+backends, with no STARTTLS); set in its block, each is reported with a startup warning. Affinity is
 used when the block sets `enable_affinity = true` and the cluster runs its affinity store
 (`[cluster.affinity] enabled = true`). The proxy's HTTP
-limits are fixed: 30 seconds to read a request and 30 seconds to write a response (from the end
+limits are fixed: 10 seconds for the request headers, 30 seconds to read a request and 30 seconds to write a response (from the end
 of the delay for a login the proxy's rate limit delays), 120 seconds for an idle connection,
 and 15 seconds to finish open requests at shutdown.
 

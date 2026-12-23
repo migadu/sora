@@ -2522,6 +2522,9 @@ tls_verify = false
 #allowed_origins = ["https://mail.example.com"]  # Same list as the backends' allowed_origins. CORS headers for the errors the proxy
                                     # answers itself (401 for a refused token or login, 502/503 when no backend answers), so a browser client
                                     # can read them; responses a backend answers carry the backend's own. Empty = none.
+#allowed_hosts = []                  # IP/CIDR allow-list of clients; host names match no client. Empty = all hosts.
+#token_issuer = "sora-mail-api"      # [OPTIONAL] Refuse tokens of another issuer at the proxy already: the backends' token_issuer.
+                                    # Unset = only the backends check it (needed when pools use different issuers).
 #max_connections = 10000             # Maximum total concurrent connections (0 = unlimited)
 #max_connections_per_ip = 100        # Maximum connections per client IP (0 = unlimited)
 #connect_timeout = "10s"             # Timeout for establishing backend connections
