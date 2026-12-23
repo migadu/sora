@@ -7,8 +7,8 @@ import (
 )
 
 // MaintenanceGate is how a backend in maintenance refuses new sessions itself: the
-// sessions it must let finish before it stops (IMAP and POP3 logins, LMTP transactions,
-// Admin API deliveries), however they reach it. The proxies stop routing to it, but
+// sessions it must let finish before it stops (IMAP, POP3 and ManageSieve logins, LMTP
+// transactions, Admin API deliveries), however they reach it. The proxies stop routing to it, but
 // something that bypasses them (direct ingress, a proxy on an older build) would otherwise
 // still start one, and `sora-admin backends ... --wait` could call the node safe to stop
 // just as it did.

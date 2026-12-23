@@ -241,7 +241,7 @@ See [PROXY.md](PROXY.md).
 | `sora_backend_maintenance_poll_failures_total` | counter | none | Failed reads of that list. Until a first read succeeds, the proxy dials no backend. |
 | `sora_backend_maintenance_sessions_closed_total` | counter | `proxy` | Sessions a proxy closed because their backend is in maintenance. |
 | `sora_backend_maintenance_refusing` | gauge | none | On a backend: `1` while it refuses new sessions because it is in maintenance (or does not know yet), else `0`. |
-| `sora_backend_maintenance_sessions_refused_total` | counter | `protocol` | New sessions a backend refused for maintenance. `protocol`: `imap`, `pop3`, `lmtp`, `http_delivery`. |
+| `sora_backend_maintenance_sessions_refused_total` | counter | `protocol` | New sessions a backend refused for maintenance. `protocol`: `imap`, `pop3`, `managesieve`, `lmtp`, `http_delivery`. |
 
 ### 3.10 Cluster state
 

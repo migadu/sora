@@ -86,9 +86,10 @@ func (deps *serverDependencies) attachBackendMaintenance(ctx context.Context, pr
 }
 
 // drainSessionSource is a server whose sessions the node must let finish before it stops:
-// IMAP and POP3 sessions that logged in, LMTP transactions and the Admin API's mail deliveries.
-// They can stage uploads, or (POP3) apply their deletions only at QUIT. Each admits them
-// through the node's maintenance gate.
+// IMAP, POP3 and ManageSieve sessions that logged in, LMTP transactions and the Admin API's
+// mail deliveries. They can stage uploads, or (POP3) apply their deletions only at QUIT, or
+// (ManageSieve) are a user in the middle of editing a script. Each admits them through the
+// node's maintenance gate.
 type drainSessionSource interface {
 	DrainSessions() int64
 }
@@ -256,7 +257,7 @@ func (r *sessionsReporter) setRefusing(refusing bool) {
 	}
 	switch {
 	case refusing:
-		logger.Warn("Backend maintenance: this node is in maintenance - refusing new sessions (IMAP and POP3 logins, LMTP transactions, Admin API deliveries)", "instance_id", r.instanceID, "maintenance_since", r.refusingSince)
+		logger.Warn("Backend maintenance: this node is in maintenance - refusing new sessions (IMAP, POP3 and ManageSieve logins, LMTP transactions, Admin API deliveries)", "instance_id", r.instanceID, "maintenance_since", r.refusingSince)
 	case r.known:
 		logger.Info("Backend maintenance: this node is out of maintenance - accepting new sessions", "instance_id", r.instanceID)
 	}

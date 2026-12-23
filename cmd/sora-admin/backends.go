@@ -29,9 +29,9 @@ var sessionsReportMaxAge = db.SessionsReportMaxAge
 // refusalNote is what the backend itself does in maintenance, for traffic the proxies do
 // not hold back.
 const refusalNote = "Once it has been in maintenance for its [backend_maintenance] refuse_after (default 30s),\n" +
-	"the backend also refuses new sessions itself (IMAP and POP3 logins, LMTP transactions, Admin\n" +
-	"API deliveries) with a temporary failure, however they reach it: LMTP sent to it directly,\n" +
-	"its own Admin API, a proxy on an older build."
+	"the backend also refuses new sessions itself (IMAP, POP3 and ManageSieve logins, LMTP\n" +
+	"transactions, Admin API deliveries) with a temporary failure, however they reach it: LMTP sent\n" +
+	"to it directly, its own Admin API, a proxy on an older build."
 
 // errNotInMaintenance reports a --host that is not in maintenance.
 var errNotInMaintenance = errors.New("not in maintenance")

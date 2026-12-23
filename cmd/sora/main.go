@@ -1833,6 +1833,7 @@ func startDynamicManageSieveServer(ctx context.Context, deps *serverDependencies
 		AbsoluteSessionTimeout:    absoluteSessionTimeout,
 		MinBytesPerMinute:         serverConfig.GetMinBytesPerMinute(),
 		Config:                    &deps.config,
+		MaintenanceGate:           deps.maintenanceGate,
 	})
 
 	if err != nil {
