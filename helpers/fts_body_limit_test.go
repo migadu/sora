@@ -133,19 +133,34 @@ func TestExtractPlaintextBodySkipsUnusedHTMLParts(t *testing.T) {
 	}
 }
 
-// readWithoutDataURIs replaces what the regular expression in its comment matches.
+// An image that starts right before the limit is dropped before the HTML is cut, so the word
+// after it is found wherever the limit falls in the image.
+func TestExtractPlaintextBodyFindsTextAfterImageOnTheLimit(t *testing.T) {
+	image := `<img src="data:image/svg+xml;base64,` + strings.Repeat("QUJD", 100) + `">`
+	for _, before := range []int{0, 12, 33, 34, 35, 60, 100, len(image) - 1, len(image)} {
+		text, _ := extractCounting(t, "Content-Type: text/html; charset=utf-8\r\n\r\n"+
+			strings.Repeat(" ", maxHTMLForFTS-before)+image+"needle")
+		// Without the image, the word fits as soon as the rest of this does.
+		if fits := before >= len(`<img src="`+embeddedImage+`">needle`); strings.Contains(text, "needle") != fits {
+			t.Errorf("limit %d bytes into the image: text %q, want the word after it: %v", before, text, fits)
+		}
+	}
+}
+
+// readWithoutDataURIs replaces what the regular expression in its comment matches, and cuts
+// the result at the limit, not its input.
 func TestReadWithoutDataURIsMatchesRegexp(t *testing.T) {
 	dataURI := regexp.MustCompile(`data:[^;]+;base64,[A-Za-z0-9+/=]{50,}`)
 	pieces := []string{
 		"data:", "data:", "image/png", ";", ";base64,", ";base64,", "base64,", ",", "=", `">`, "text ", "\xff", "é", "\r\n",
-		strings.Repeat("A", 49), strings.Repeat("B", 50), strings.Repeat("C", 51), strings.Repeat("D", 300),
+		strings.Repeat("A", 49), strings.Repeat("B", 50), strings.Repeat("C", 51), strings.Repeat("D", 100),
 		"data:image/png;base64,", "data:text/html;charset=utf-8;base64,", embeddedImage,
 	}
 	rnd := rand.New(rand.NewSource(1))
 	replaced := 0
 	for range 200_000 {
 		var in strings.Builder
-		for range 1 + rnd.Intn(12) {
+		for range 1 + rnd.Intn(9) { // shorter than dataURILookahead altogether
 			in.WriteString(pieces[rnd.Intn(len(pieces))])
 		}
 		want := dataURI.ReplaceAllString(in.String(), embeddedImage)
@@ -155,8 +170,13 @@ func TestReadWithoutDataURIsMatchesRegexp(t *testing.T) {
 		if got := withoutDataURIs(t, in.String()); got != want {
 			t.Fatalf("input %q\n got %q\nwant %q", in.String(), got, want)
 		}
+		limit := rnd.Intn(len(in.String()) + 1)
+		got, err := readWithoutDataURIs(strings.NewReader(in.String()), limit)
+		if want := want[:min(len(want), limit)]; err != nil || got != want {
+			t.Fatalf("input %q, limit %d\n got %q, %v\nwant %q", in.String(), limit, got, err, want)
+		}
 	}
-	if replaced < 10_000 {
+	if replaced < 5_000 {
 		t.Errorf("only %d inputs held a data URI", replaced)
 	}
 }
@@ -172,7 +192,7 @@ func TestReadWithoutDataURIsLimitAndError(t *testing.T) {
 		{"abcdef", 4, "abcd"},
 		{"ab" + uri + `">cd`, 100, "ab" + embeddedImage + `">cd`},
 		{"ab" + uri + `">cd`, 30, "ab" + embeddedImage + `">cd`}, // it falls into the base64
-		{"ab" + uri + `">` + uri, 30, "ab" + embeddedImage + `">data:image`},
+		{"ab" + uri + `">` + uri, 30, "ab" + embeddedImage + `">` + embeddedImage[:10]},
 	} {
 		got, err := readWithoutDataURIs(strings.NewReader(tc.in), tc.limit)
 		if err != nil || got != tc.want {

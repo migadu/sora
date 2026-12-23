@@ -59,11 +59,15 @@ const (
 	embeddedImage = "[embedded-image]"
 	// minDataURIBase64 is the shortest base64 that is dropped (roughly 37 bytes of data).
 	minDataURIBase64 = 50
+	// dataURILookahead is how far past its limit readWithoutDataURIs reads, to tell whether
+	// text before the limit starts a data URI: room for its media type and parameters.
+	dataURILookahead = 1024
 )
 
 // readWithoutDataURIs returns the first limit bytes of r after replacing base64 data URIs with
 // a placeholder. Newsletters embed images that way: <img src="data:image/png;base64,iVBORw0KG...">.
-// It replaces what the regular expression data:[^;]+;base64,[A-Za-z0-9+/=]{50,} matches.
+// It replaces what the regular expression data:[^;]+;base64,[A-Za-z0-9+/=]{50,} matches, a
+// match that runs over the limit too: the placeholder is shorter, so text after it fits.
 func readWithoutDataURIs(r io.Reader, limit int) (string, error) {
 	in := bufio.NewReaderSize(r, 32*1024)
 	var out []byte
@@ -71,9 +75,9 @@ func readWithoutDataURIs(r io.Reader, limit int) (string, error) {
 	beforeSemicolon, afterSemicolon := 0, 0
 	uri := -1      // where the data URI whose base64 is being read starts, or -1
 	base64Len := 0 // how much of its base64 was read
-	for len(out) < limit || (uri >= 0 && base64Len < minDataURIBase64) {
+	for len(out) < limit+dataURILookahead || (uri >= 0 && base64Len < minDataURIBase64) {
 		c, err := in.ReadByte()
-		if err == io.EOF {
+		if err == io.EOF || (err != nil && len(out) >= limit) {
 			break
 		}
 		if err != nil {
