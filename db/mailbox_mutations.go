@@ -85,9 +85,11 @@ type mailboxRenameCapture struct {
 	changes []MailboxNameMutation
 }
 
+// RenameMailboxReturningNames renames a mailbox of ownerID for viewerID, who needs the 'x'
+// right on it if it is shared, and returns the names it changed.
 func (d *Database) RenameMailboxReturningNames(ctx context.Context, tx pgx.Tx, mailboxID, ownerID, viewerID int64, name string, parentID *int64) ([]MailboxNameMutation, error) {
 	capture := mailboxRenameCapture{viewer: viewerID}
-	if err := d.renameMailbox(ctx, tx, mailboxID, ownerID, name, parentID, &capture); err != nil {
+	if err := d.renameMailbox(ctx, tx, mailboxID, ownerID, viewerID, name, parentID, &capture); err != nil {
 		return nil, err
 	}
 	return capture.changes, nil

@@ -80,13 +80,21 @@ func (s *IMAPSession) Delete(ctx context.Context, mboxName string) error {
 	// update) and return immediately; the background cleaner expunges its messages
 	// and removes the row. This keeps DELETE off the per-mailbox lock for the whole
 	// bulk expunge, which previously drove DELETE P99 to ~1 minute on large folders.
-	// Use mailbox.AccountID (the owner) not AccountID (the requester) for shared mailbox support.
-	err = s.server.rdb.SoftDeleteMailboxWithRetry(ctx, mailbox.ID, mailbox.AccountID)
+	// The user's 'x' right on a shared mailbox is checked again in the transaction.
+	err = s.server.rdb.SoftDeleteMailboxWithRetry(ctx, mailbox.ID, AccountID)
 	if errors.Is(err, consts.ErrMailboxHasChildren) {
 		// A child was created after the pre-check above; the transaction caught it.
 		return &imap.Error{
 			Type: imap.StatusResponseTypeNo,
 			Text: fmt.Sprintf("Mailbox '%s' has children and cannot be deleted.", mboxName),
+		}
+	}
+	if errors.Is(err, consts.ErrNotPermitted) {
+		// The right was revoked since the check above, or a replica answered it.
+		return &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Code: imap.ResponseCodeNoPerm,
+			Text: "You do not have permission to delete this mailbox",
 		}
 	}
 	if err != nil {
