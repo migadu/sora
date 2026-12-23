@@ -1302,7 +1302,7 @@ defaults to `[tls.letsencrypt] fallback_dir`, or `/var/lib/sora/certs`.
 |---|---|---|
 | `list` (or `ls`) | `--cache-dir`, `--details`, `--json` | Lists certificates in S3: domain, type (ECDSA or RSA), expiry, whether this host has a local copy, and the S3 key. `--details` adds issuer, serial and algorithms and shows full keys. |
 | `delete` (or `del`, `rm`) | `--domain` or `--key`, `--cache-dir`, `--dry-run` | Deletes a certificate from S3 (see the notes below for the local mirror). No prompt. |
-| `clean` | `--cache-dir`, `--dry-run`, `--force` | Deletes expired certificates from S3 and the local mirror, after a `[y/N]` prompt unless `--force`. |
+| `clean` | `--cache-dir`, `--dry-run`, `--force` | Deletes expired certificates from S3 and the local mirror, and leftover challenge objects from S3, after a `[y/N]` prompt unless `--force`. |
 | `cache` (or `sync`) | `--cache-dir`, `--domain`, `--force` | Downloads the certificates of `[tls.letsencrypt] domains` (or only `--domain`) from S3 into the local mirror, both ECDSA and RSA. Expired ones are skipped. Existing files are kept unless `--force`. |
 
 S3 keys are hashes of the certificate names, so `list` names a certificate by matching the key
@@ -1345,6 +1345,12 @@ Notes on `clean`:
   partway, the next `clean` finishes the work.
 - In the local directory, `clean` removes only the expired file it read; a valid replacement
   written meanwhile stays.
+- `clean` also deletes the challenge objects of old Let's Encrypt orders (`<token>+http-01` and
+  `<name>+token` in [TLS.md](TLS.md#storage-in-s3)) from S3. An order removes its own when it
+  ends, so one stays only if the node died or lost S3 meanwhile. `clean` takes an object for a
+  challenge only if the hash in its key proves it, and deletes it only if it is more than a day
+  old. A newer one is left alone, since an order may still use it. Any other object without a
+  certificate stays, and `clean` reports it as an error.
 - A certificate next to a deletion timestamp from an older version cannot be dated, and `clean`
   does not settle it: run `tls delete --domain` for it once every writer is upgraded.
 
@@ -1483,6 +1489,6 @@ time. Neither needs a config file.
 | `cache purge` | The local cache of this host. | Refills from S3. | `(y/N)` prompt unless `--confirm`. |
 | `relay delete` | Queued relay messages. | None. | `--confirm` flag required. |
 | `tls delete` | A certificate in S3, replaced by a deletion barrier (with `--domain`, also this host's local copy). | Let's Encrypt issues a new one. | None. |
-| `tls clean` | Expired certificates. | None needed. | `[y/N]` prompt unless `--force`. |
+| `tls clean` | Expired certificates and leftover challenge objects. | None needed. | `[y/N]` prompt unless `--force`. |
 | `migrate down` | Schema objects and their data. | `migrate up` restores the schema, not the data. | None. |
 | `connections kick` | Open sessions (users can log in again). | Not applicable. | `(y/N)` prompt unless `--confirm` or `-y`. |
