@@ -72,13 +72,13 @@ func TestCopyDestObjectsUseOneConnectionAcrossSlowS3(t *testing.T) {
 	}
 	uids := []imap.UID{1, 2, 3}
 	sourceHashes := map[imap.UID]string{1: f.hashes[0], 2: f.hashes[1], 3: f.hashes[2]}
-	uidMap, ids, err := rdb.CopyMessagesWithRetry(ctx, &uids, f.srcID, f.destID, f.ownerID,
+	uidMap, rows, err := rdb.CopyMessagesWithRetry(ctx, &uids, f.srcID, f.destID, f.ownerID,
 		"example.net", "owner", "test-instance", sourceHashes, ensured, ensure)
 	if err != nil {
 		t.Fatalf("single-connection COPY with slow S3: %v", err)
 	}
-	if len(uidMap) != 3 || len(ids) != 3 || calls != 2 {
-		t.Fatalf("COPY returned %d UIDs/%d IDs and made %d S3 checks", len(uidMap), len(ids), calls)
+	if len(uidMap) != 3 || rows == nil || len(rows.IDs) != 3 || calls != 2 {
+		t.Fatalf("COPY returned %d UIDs/rows %+v and made %d S3 checks", len(uidMap), rows, calls)
 	}
 	for i, hash := range f.hashes {
 		var uploaded bool

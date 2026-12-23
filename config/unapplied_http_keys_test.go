@@ -56,11 +56,11 @@ func TestWarnUnusedConfigOptions_HTTPConnectionLimits(t *testing.T) {
 	}
 }
 
-// allowed_hosts is enforced by the metrics listener and the Admin and User APIs only.
-// Every other server type, the User API proxy included, serves every client whatever
-// the list says, so a block that sets it is told so at startup (#708).
+// allowed_hosts is enforced by the metrics listener, the Admin and User APIs and the User
+// API proxy only. Every other server type serves every client whatever the list says, so
+// a block that sets it is told so at startup (#708).
 func TestWarnUnusedConfigOptions_AllowedHostsOnlyOnHTTPServers(t *testing.T) {
-	enforcing := []string{"metrics", "http_admin_api", "http_user_api"}
+	enforcing := []string{"metrics", "http_admin_api", "http_user_api", "user_api_proxy"}
 	for _, serverType := range ServerTypes {
 		t.Run(serverType, func(t *testing.T) {
 			s := ServerConfig{Type: serverType, Name: "server-708", AllowedHosts: []string{"192.0.2.10", "10.0.0.0/8"}}
@@ -78,7 +78,7 @@ func TestWarnUnusedConfigOptions_AllowedHostsOnlyOnHTTPServers(t *testing.T) {
 	}
 
 	// An empty list restricts nothing on any server type: nothing to warn about.
-	if warnings := warningsFor(ServerConfig{Type: "user_api_proxy", Name: "server-708", AllowedHosts: []string{}}); len(warnings) > 0 {
+	if warnings := warningsFor(ServerConfig{Type: "imap", Name: "server-708", AllowedHosts: []string{}}); len(warnings) > 0 {
 		t.Errorf("an empty allowed_hosts was warned about: %v", warnings)
 	}
 }
@@ -120,7 +120,7 @@ func TestWarnUnusedConfigOptions_KeysOnlySomeServerTypesRead(t *testing.T) {
 		{"jwt_secret", func(s *ServerConfig) { s.JWTSecret = "0123456789abcdef0123456789abcdef" }, userAPI},
 		{"allowed_origins", func(s *ServerConfig) { s.AllowedOrigins = []string{"https://mail.example.com"} }, userAPI},
 		{"token_duration", func(s *ServerConfig) { s.TokenDuration = "12h" }, []string{"http_user_api"}},
-		{"token_issuer", func(s *ServerConfig) { s.TokenIssuer = "mail.example.com" }, []string{"http_user_api"}},
+		{"token_issuer", func(s *ServerConfig) { s.TokenIssuer = "mail.example.com" }, userAPI},
 		{"path", func(s *ServerConfig) { s.Path = "/metrics" }, metricsOnly},
 		{"enable_user_metrics", func(s *ServerConfig) { s.EnableUserMetrics = true }, metricsOnly},
 		{"enable_domain_metrics", func(s *ServerConfig) { s.EnableDomainMetrics = &no }, metricsOnly},

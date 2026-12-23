@@ -1434,7 +1434,7 @@ func rewriteSeqNumCriteria(c *imap.SearchCriteria, uidBySeq map[uint32]imap.UID,
 	}
 }
 
-func (db *Database) getSearchMessagesQueryExecutor(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, orderByClause string, limit, mailboxMessageCount int) ([]SearchMessageResult, error) {
+func (db *Database) getSearchMessagesQueryExecutor(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, orderByClause string, limit, mailboxMessageCount int, withSeqNums bool) ([]SearchMessageResult, error) {
 	criteria = cloneSearchCriteria(criteria)
 	dropEmptyTextTerms(criteria)
 	isSearchAll := isCriteriaSearchAll(criteria)
@@ -1628,7 +1628,7 @@ func (db *Database) getSearchMessagesQueryExecutor(ctx context.Context, mailboxI
 	}
 
 	// Dynamic sequence hydration (O(1) mapped iteration rather than PostgreSQL quadratic windowing)
-	if len(messages) > 0 {
+	if withSeqNums && len(messages) > 0 {
 		if err := db.HydrateSearchMessageSequences(ctx, mailboxID, messages); err != nil {
 			return nil, fmt.Errorf("failed to hydrate sequences dynamically: %w", err)
 		}
@@ -1701,8 +1701,12 @@ func dropEmptyTextTerms(c *imap.SearchCriteria) {
 }
 
 // SearchMessagesWithCriteria retrieves only lightweight message metadata needed for IMAP SEARCH requests.
-func (db *Database) SearchMessagesWithCriteria(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, limit, mailboxMessageCount int) ([]SearchMessageResult, error) {
-	messages, err := db.getSearchMessagesQueryExecutor(ctx, mailboxID, accountID, criteria, "", limit, mailboxMessageCount) // Empty string triggers default sort
+//
+// withSeqNums, true when left out, fills in each message's sequence number. A caller
+// that answers with UIDs passes false: numbering reads the UIDs of the whole mailbox,
+// however few messages matched. Seq is 0 then.
+func (db *Database) SearchMessagesWithCriteria(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, limit, mailboxMessageCount int, withSeqNums ...bool) ([]SearchMessageResult, error) {
+	messages, err := db.getSearchMessagesQueryExecutor(ctx, mailboxID, accountID, criteria, "", limit, mailboxMessageCount, len(withSeqNums) == 0 || withSeqNums[0]) // Empty string triggers default sort
 	if err != nil {
 		return nil, fmt.Errorf("SearchMessagesWithCriteria: %w", err)
 	}
@@ -1710,7 +1714,8 @@ func (db *Database) SearchMessagesWithCriteria(ctx context.Context, mailboxID, a
 }
 
 // SearchMessagesSorted retrieves lightweight message metadata that matches the search criteria, sorted.
-func (db *Database) SearchMessagesSorted(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, sortCriteria []imap.SortCriterion, limit, mailboxMessageCount int) ([]SearchMessageResult, error) {
+// withSeqNums is as in SearchMessagesWithCriteria.
+func (db *Database) SearchMessagesSorted(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, sortCriteria []imap.SortCriterion, limit, mailboxMessageCount int, withSeqNums ...bool) ([]SearchMessageResult, error) {
 	// Every query path in getSearchMessagesQueryExecutor aliases the messages table
 	// as "m". The complex paths additionally LEFT JOIN messages_fts_v2 (which also has
 	// a sent_date column), so an unqualified ORDER BY column would be ambiguous
@@ -1718,7 +1723,7 @@ func (db *Database) SearchMessagesSorted(ctx context.Context, mailboxID, account
 	// Always qualify sort columns with "m.".
 	orderBy := db.buildSortOrderClauseWithPrefix(sortCriteria, "m")
 
-	messages, err := db.getSearchMessagesQueryExecutor(ctx, mailboxID, accountID, criteria, orderBy, limit, mailboxMessageCount)
+	messages, err := db.getSearchMessagesQueryExecutor(ctx, mailboxID, accountID, criteria, orderBy, limit, mailboxMessageCount, len(withSeqNums) == 0 || withSeqNums[0])
 	if err != nil {
 		return nil, fmt.Errorf("SearchMessagesSorted: %w", err)
 	}

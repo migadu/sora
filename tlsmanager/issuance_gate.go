@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -110,6 +112,35 @@ func isCertificateCacheKey(name string) bool {
 func isChallengeCacheKey(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
 	return strings.HasSuffix(name, "+http-01") || strings.HasSuffix(name, "+token")
+}
+
+// ChallengeCacheName returns the autocert cache name of the ACME challenge entry stored at
+// s3Key with the contents data: "<token>+http-01" for the answer to an HTTP-01 challenge,
+// "<domain>+token" for a TLS-ALPN-01 certificate. The key is a hash of that name, so the
+// name is rebuilt from the contents and the hash proves it: ok is false for anything else.
+func ChallengeCacheName(s3Key string, data []byte) (name string, ok bool) {
+	// The answer to an HTTP-01 challenge is "<token>.<account key thumbprint>".
+	if token, _, found := strings.Cut(string(data), "."); found {
+		if name := token + "+http-01"; S3ObjectKey(name) == s3Key {
+			return name, true
+		}
+	}
+	for block, rest := pem.Decode(data); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return "", false
+		}
+		for _, domain := range cert.DNSNames {
+			if name := domain + "+token"; S3ObjectKey(name) == s3Key {
+				return name, true
+			}
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // mayIssue reports whether this node is allowed to order certificates at all.

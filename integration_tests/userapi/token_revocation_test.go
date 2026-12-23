@@ -41,7 +41,7 @@ func (tc *TestContext) refresh(t *testing.T, token string) int {
 
 // TestTokenRevocation_OnRefresh verifies the M10 refresh-gate: a stateless JWT can
 // still be renewed normally, but renewal is refused once the account is deleted or
-// its password is changed — bounding a leaked/post-revocation token to one window.
+// its password is changed, and that a password change also stops the token's requests.
 func TestTokenRevocation_OnRefresh(t *testing.T) {
 	tc := setupTestServer(t)
 	ctx := context.Background()
@@ -62,6 +62,9 @@ func TestTokenRevocation_OnRefresh(t *testing.T) {
 		if code := tc.refresh(t, token); code != http.StatusOK {
 			t.Fatalf("pre-change refresh: expected 200, got %d", code)
 		}
+		if code, _ := tc.withToken(t, token, http.MethodGet, "/user/mailboxes", ""); code != http.StatusOK {
+			t.Fatalf("pre-change request: expected 200, got %d", code)
+		}
 
 		// Ensure the new credentials.updated_at lands in a later whole second than
 		// the token's auth_epoch (which is second-granular).
@@ -78,6 +81,15 @@ func TestTokenRevocation_OnRefresh(t *testing.T) {
 		// The old token must no longer be refreshable.
 		if code := tc.refresh(t, token); code != http.StatusUnauthorized {
 			t.Fatalf("post-change refresh: expected 401, got %d", code)
+		}
+		// Nor usable for anything else, although it has not expired.
+		if code, _ := tc.withToken(t, token, http.MethodGet, "/user/mailboxes", ""); code != http.StatusUnauthorized {
+			t.Fatalf("post-change request: expected 401, got %d", code)
+		}
+		// The new password logs in to a token that works at once.
+		newToken := tc.loginFor(t, acct.Email, "an-entirely-new-password-1!")
+		if code, _ := tc.withToken(t, newToken, http.MethodGet, "/user/mailboxes", ""); code != http.StatusOK {
+			t.Fatalf("request with a new token: expected 200, got %d", code)
 		}
 	})
 

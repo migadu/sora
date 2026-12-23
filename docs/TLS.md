@@ -282,6 +282,8 @@ With this provider, Sora starts an HTTP server on `:80` (all addresses; the port
 changed). It answers Let's Encrypt's challenge requests under `/.well-known/acme-challenge/`. Any
 other `GET` or `HEAD` request is redirected to the same URL over `https://`; other methods get
 `400 Use HTTPS`. The log says `Starting HTTP-01 challenge server on :80 for Let's Encrypt`.
+It serves at most 1000 connections at a time, with at most 16 KiB of request headers, and closes a
+connection that is idle for 10 seconds; further connections wait. These limits are fixed.
 
 If Sora cannot bind port 80 (another program has it, or the process lacks the permission to bind a
 port below 1024), it stops with `HTTP-01 challenge server failed: ...`. The shipped systemd unit
@@ -629,7 +631,7 @@ Sora holds in memory.
 | `sora-admin tls list` | Lists certificates in S3, whether each is in the local directory, and with `--details` their expiry. |
 | `sora-admin tls cache` | Copies certificates from S3 into the local directory, for example on a new node. |
 | `sora-admin tls delete --domain <name>` | Puts a deletion barrier (section 7) in place of the name's ECDSA and RSA certificates in S3, and removes this host's local copies. With `--key` instead, it puts the barrier in place of the one S3 object of that key (as `tls list --details` shows it) and leaves the local directory alone. |
-| `sora-admin tls clean` | Replaces expired certificates in S3 with empty entries (section 7) and removes this host's expired local copies. In a versioned bucket it also deletes the old object versions that hold expired certificates. A certificate renewed while it runs is kept. |
+| `sora-admin tls clean` | Replaces expired certificates in S3 with empty entries (section 7) and removes this host's expired local copies. In a versioned bucket it also deletes the old object versions that hold expired certificates. A certificate renewed while it runs is kept. It also deletes the challenge objects that old orders left in S3. |
 
 Flags, output and the bucket permissions `clean` needs are in
 [ADMIN_CLI.md](ADMIN_CLI.md#21-tls). Both `delete` and `clean` change objects only with

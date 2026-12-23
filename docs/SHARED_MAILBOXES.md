@@ -320,7 +320,7 @@ always allowed.
 | `STORE` | `s` for `\Seen`, `t` for `\Deleted`, `w` for every other flag. Flags the user may not change are left alone; the command fails only if none of the named flags may be changed. |
 | `APPEND` into the folder | `i` |
 | `COPY` into the folder | `i`. Flags the user could not set themselves are not copied. |
-| `MOVE` | `i` on the destination, `t` and `e` on the source |
+| `MOVE` | `i` on the destination, `t` and `e` on the source. Flags the user could not set in the destination themselves are not moved along. |
 | `EXPUNGE` | `e` |
 | `CREATE` below the folder | `k` on the nearest existing ancestor |
 | `DELETE` | `x` |

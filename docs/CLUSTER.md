@@ -71,7 +71,7 @@ You need the cluster when you want any of the following:
 | `enable_affinity = true` on a proxy | The affinity store only exists in cluster mode, with `[cluster.affinity] enabled = true`. |
 | Several nodes that use Let's Encrypt with one S3 bucket | Without the cluster every node orders and renews certificates on its own. See [TLS.md](TLS.md#8-lets-encrypt-in-a-cluster). |
 | `max_connections_per_ip` on IMAP, POP3 or ManageSieve proxies to cap a client address over all proxy nodes | Without the cluster each proxy listener counts only its own connections. |
-| IMAP, POP3 or ManageSieve proxies that share authentication rate limits | Without the cluster each proxy listener counts failures and blocks addresses on its own, so a client that guesses passwords starts afresh on every node and on every listener. |
+| IMAP, POP3, ManageSieve or User API proxies that share authentication rate limits | Without the cluster each proxy listener counts failures and blocks addresses on its own, so a client that guesses passwords starts afresh on every node and on every listener. |
 
 A single proxy node can run a cluster of one: set `enabled = true`, leave `peers` empty, and the
 node logs `No peers to join - running as standalone single-node cluster` and becomes its own leader.
@@ -338,10 +338,10 @@ listener.
 - `max_connections` is not shared. On backends and on the `user_api_proxy`, `max_connections_per_ip`
   counts per listener, in cluster mode too.
 
-### 6.6 Authentication rate limits (IMAP, POP3 and ManageSieve proxies)
+### 6.6 Authentication rate limits of the proxies
 
-In cluster mode, every `imap_proxy`, `pop3_proxy` and `managesieve_proxy` listener with
-`auth_rate_limit` enabled shares the state of its rate limiter
+In cluster mode, every `imap_proxy`, `pop3_proxy`, `managesieve_proxy` and `user_api_proxy`
+listener with `auth_rate_limit` enabled shares the state of its rate limiter
 ([AUTHENTICATION.md](AUTHENTICATION.md#10-authentication-rate-limiting)) with the listeners of the
 same protocol: those on the other nodes, and the other ones on its own node, such as an IMAP proxy on
 port 143 and another on port 993. IMAP failures never count on a POP3 proxy.
@@ -371,8 +371,8 @@ Details:
   clears the node's blocks, the received ones included; the other nodes keep theirs.
 - `sora-admin stats blocked` lists the blocks of one node, the ones it received included
   ([AUTHENTICATION.md](AUTHENTICATION.md#109-seeing-who-is-blocked)).
-- The limiters of the backends (`imap`, `pop3`, `managesieve`), of the `http_user_api` and of the
-  `user_api_proxy` never share anything, and the `lmtp_proxy` has none. Without the cluster, or with
+- The limiters of the backends (`imap`, `pop3`, `managesieve`) and of the `http_user_api` never
+  share anything, and the `lmtp_proxy` has none. Without the cluster, or with
   `[cluster.rate_limit_sync] enabled = false`, every listener counts and blocks on its own.
 
 ---
@@ -385,7 +385,7 @@ These stay on one node, or live in PostgreSQL:
 |---|---|
 | `max_connections` | Counted per listener on each node. |
 | Per-user limits and `max_connections_per_ip` on backends, `max_connections_per_ip` on the User API proxy | Counted per listener. |
-| Authentication rate limits of the backends, the User API and the User API proxy | Per listener, in memory. |
+| Authentication rate limits of the backends and the User API | Per listener, in memory. |
 | Tier 1 (IP and name) blocks of the proxies | Per listener, in memory. |
 | The proxies' lookup cache | Per proxy server, in memory. The cluster only tells it to drop a user's entries (section 6.2). |
 | The proxies' auth cache (`[auth_cache]`) | A local SQLite file per node. |
@@ -484,7 +484,10 @@ These details matter when you size a busy cluster or read a warning in the log.
   it falls behind, new events are dropped and
   `Cluster: Gossip handler queue full, dropping events` is logged (at most every 10 seconds).
 - **Full-state exchange.** Every 30 seconds each node exchanges the state of its connection
-  trackers and per-IP trackers with one random member over TCP. memberlist refuses a state larger than 20 MB.
+  trackers and per-IP trackers with one random member over TCP. The state is limited to 16 MiB, enough
+  for over 100000 users connected to one node. A tracker's state that does not fit is left out, with
+  `Cluster: State is too large to exchange with peers - leaving it out`; the other nodes then learn
+  of its changes from gossip only. A larger state from another node is refused.
 - **memberlist's own log.** Sora logs memberlist's errors and warnings at Error and Warn level, for
   example `memberlist: Decrypt packet failed` from a node with a different `secret_key`.
 
@@ -592,7 +595,7 @@ Durations accept Go units (`"30m"`, `"24h"`) and days (`"7d"`); see
 
 ### `[cluster.rate_limit_sync]`
 
-Sharing of the authentication rate limits of the IMAP, POP3 and ManageSieve proxies (section 6.6).
+Sharing of the authentication rate limits of the IMAP, POP3, ManageSieve and User API proxies (section 6.6).
 It applies only to proxy listeners with `auth_rate_limit` enabled. Each node applies the keys to what
 it sends and to what it accepts; set them the same on every node.
 
@@ -611,7 +614,7 @@ These live in the proxy `[[server]]` blocks and are documented in [PROXY.md](PRO
   ManageSieve proxies (section 6.1).
 - `enable_affinity`: use the shared affinity store (section 6.3).
 - `max_connections_per_ip`: cluster-wide on IMAP, POP3 and ManageSieve proxies (section 6.5).
-- `auth_rate_limit`: shared by IMAP, POP3 and ManageSieve proxies as `[cluster.rate_limit_sync]`
+- `auth_rate_limit`: shared by IMAP, POP3, ManageSieve and User API proxies as `[cluster.rate_limit_sync]`
   says (section 6.6); see [AUTHENTICATION.md](AUTHENTICATION.md#10-authentication-rate-limiting).
 
 ### A complete example

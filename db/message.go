@@ -623,79 +623,71 @@ func (db *Database) GetMessagesByFlag(ctx context.Context, mailboxID int64, flag
 	return messages, nil
 }
 
-// MessageUIDSeq holds the UID and sequence number of a message, used for
-// lightweight operations like EXPUNGE that do not need full message data.
-type MessageUIDSeq struct {
-	UID imap.UID
-	Seq uint32
-}
-
-// GetDeletedMessageUIDsAndSeqs efficiently retrieves only UIDs and sequence numbers
-// for messages with the \Deleted flag, optimized for EXPUNGE operations.
-// This avoids fetching unnecessary columns like body_structure and recipients_json.
+// GetDeletedMessageUIDs returns the UIDs of the messages with the \Deleted flag, in
+// ascending order, for EXPUNGE. It returns no sequence numbers: they would cost reading
+// the UIDs of the whole mailbox, and the poll that reports the expunge finds its own.
 // A non-nil restrict limits the result to that UID set (UID EXPUNGE); nil means
 // every \Deleted message (EXPUNGE). Its wildcards use the highest live UID from the
 // same snapshot as the deleted messages, including an undeleted tail.
-func (db *Database) GetDeletedMessageUIDsAndSeqs(ctx context.Context, mailboxID int64, restrict *imap.UIDSet) ([]MessageUIDSeq, error) {
+func (db *Database) GetDeletedMessageUIDs(ctx context.Context, mailboxID int64, restrict *imap.UIDSet) ([]imap.UID, error) {
+	args := []any{mailboxID, FlagToBitwise(imap.FlagDeleted)}
 	var uidSet imap.UIDSet
+	var lastUIDCol, bounds string
+	dynamic := false
 	if restrict != nil {
 		uidSet = *restrict
 		if len(uidSet) == 0 {
 			return nil, nil
 		}
-	}
-	dynamic := uidSet.Dynamic()
-	lastUIDCol := ""
-	if dynamic {
-		lastUIDCol = `, (SELECT uid FROM messages
+		if dynamic = uidSet.Dynamic(); dynamic {
+			lastUIDCol = `, (SELECT uid FROM messages
 			WHERE mailbox_id = $1 AND expunged_at IS NULL
 			ORDER BY uid DESC LIMIT 1)`
+		} else {
+			// Read only the part of the mailbox the set spans. The set itself is applied
+			// below: it can have more ranges than a statement takes parameters.
+			lowest, highest := uidSetSpan(uidSet)
+			args = append(args, int64(lowest), int64(highest))
+			bounds = " AND m.uid BETWEEN $3 AND $4"
+		}
 	}
-	// Use unified ROW_NUMBER() CTE instead of a correlated subquery for sequence mapping
-	// to prevent massive O(N^2) timeouts if a user attempts to bulk-delete thousands of messages.
 	rows, err := db.GetReadPoolWithContext(ctx).Query(ctx, `
-		WITH numbered AS (
-			SELECT uid, ROW_NUMBER() OVER(ORDER BY uid) as seqnum
-			FROM messages
-			WHERE mailbox_id = $1 AND expunged_at IS NULL
-		)
-		SELECT m.uid, n.seqnum`+lastUIDCol+`
+		SELECT m.uid`+lastUIDCol+`
 		FROM messages m
-		JOIN numbered n ON m.uid = n.uid
 		LEFT JOIN message_state ms ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id
-		WHERE m.mailbox_id = $1 AND (ms.flags & $2) != 0 AND m.expunged_at IS NULL
+		WHERE m.mailbox_id = $1 AND (ms.flags & $2) != 0 AND m.expunged_at IS NULL`+bounds+`
 		ORDER BY m.uid
-	`, mailboxID, FlagToBitwise(imap.FlagDeleted))
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var results []MessageUIDSeq
+	var uids []imap.UID
 	resolved := false
 	for rows.Next() {
-		var entry MessageUIDSeq
+		var uid imap.UID
 		var err error
 		if dynamic {
 			var lastUID imap.UID
-			err = rows.Scan(&entry.UID, &entry.Seq, &lastUID)
+			err = rows.Scan(&uid, &lastUID)
 			if err == nil && !resolved {
 				uidSet = resolveUIDSetWildcards(uidSet, lastUID)
 				resolved = true
 			}
 		} else {
-			err = rows.Scan(&entry.UID, &entry.Seq)
+			err = rows.Scan(&uid)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if restrict != nil && !uidSet.Contains(entry.UID) {
+		if restrict != nil && !uidSet.Contains(uid) {
 			continue
 		}
-		results = append(results, entry)
+		uids = append(uids, uid)
 	}
 
-	return results, rows.Err()
+	return uids, rows.Err()
 }
 
 // WarmupObject is a body the cache warmup may fetch: the S3 object its message row points
@@ -962,24 +954,4 @@ func hydrateSequencesCore[T any](
 	}
 
 	return rows.Err()
-}
-
-// CountMessageIDsPresent returns how many of the given message ids currently exist in the
-// messages table. It backs the resolution of an ambiguous COPY commit: the copied rows
-// carry BIGSERIAL primary keys, which are present if and only if the inserting transaction
-// committed and are never reissued to a concurrent writer, so the count answers "did that
-// copy land?" exactly. Callers compare the count against len(ids): equal means committed,
-// zero means rolled back (the INSERT is atomic, so a partial count cannot occur for a
-// single copy operation).
-func (db *Database) CountMessageIDsPresent(ctx context.Context, ids []int64) (int, error) {
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	var count int
-	err := db.GetReadPoolWithContext(ctx).QueryRow(ctx,
-		`SELECT count(*) FROM messages WHERE id = ANY($1)`, ids).Scan(&count)
-	if err != nil {
-		return 0, fmt.Errorf("failed to count message ids: %w", err)
-	}
-	return count, nil
 }

@@ -897,8 +897,8 @@ type ConnectionInfo struct {
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	var req CreateAccountRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid JSON body")
 		return
 	}
 
@@ -1184,8 +1184,8 @@ func (s *Server) handleSetAccountQuota(w http.ResponseWriter, r *http.Request) {
 	email := r.PathValue("email")
 
 	var req StorageQuotaRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid JSON body: "+err.Error())
 		return
 	}
 	if !req.StorageQuota.Set {
@@ -1219,8 +1219,8 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	email := r.PathValue("email")
 
 	var req UpdateAccountRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid JSON body")
 		return
 	}
 
@@ -1342,8 +1342,8 @@ func (s *Server) handleAddCredential(w http.ResponseWriter, r *http.Request) {
 	primaryEmail := r.PathValue("email")
 
 	var req AddCredentialRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid JSON body")
 		return
 	}
 
@@ -1626,8 +1626,8 @@ func (s *Server) handleListConnections(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleKickConnections(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	var req KickConnectionsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid JSON body")
 		return
 	}
 
@@ -2278,8 +2278,8 @@ func (s *Server) handleRestoreMessages(w http.ResponseWriter, r *http.Request) {
 		Until       *string `json:"until,omitempty"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON body")
+	if err := decodeJSONBody(w, r, maxRestoreBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid JSON body")
 		return
 	}
 

@@ -158,6 +158,10 @@ func TestAuthCacheDoesNotRefillFromStaleReplica(t *testing.T) {
 	if _, epoch, err := rd.GetCredentialEpochWithRetry(ctx, address); err != nil || epoch.Year() != 2026 {
 		t.Fatalf("refresh epoch did not use primary: epoch=%v err=%v", epoch, err)
 	}
+	// A request's token check reads the replica, so it still sees the old epoch.
+	if got, epoch, err := rd.GetCredentialEpochFromReadPoolWithRetry(ctx, address); err != nil || got != id || epoch.Year() == 2026 {
+		t.Fatalf("request epoch did not use the replica: id=%d epoch=%v err=%v", got, epoch, err)
+	}
 	// The replica is deliberately still live with the old password/account.
 	if _, hash, err := rp.database.GetCredentialForAuth(ctx, address); err != nil || hash != oldHash {
 		t.Fatal("stale-replica control was not actually stale")

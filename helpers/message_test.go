@@ -167,7 +167,7 @@ func TestStripBase64DataURIs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := stripBase64DataURIs(tt.input)
+			result := withoutDataURIs(t, tt.input)
 			assert.Equal(t, tt.expected, result)
 		})
 	}
@@ -178,7 +178,7 @@ func TestStripBase64DataURIs_SizeReduction(t *testing.T) {
 	largeBase64 := strings.Repeat("A", 1000000) // 1 MB of base64
 	input := `<img src="data:image/png;base64,` + largeBase64 + `">`
 
-	result := stripBase64DataURIs(input)
+	result := withoutDataURIs(t, input)
 
 	// Original should be > 1MB, result should be < 100 bytes
 	assert.Greater(t, len(input), 1000000)
@@ -204,7 +204,7 @@ func TestStripBase64DataURIs_VariousFormats(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			base64Data := strings.Repeat("A", 200) // Long enough to match regex
 			input := tt.mimeType + base64Data
-			result := stripBase64DataURIs(input)
+			result := withoutDataURIs(t, input)
 
 			assert.NotContains(t, result, base64Data, "Base64 data should be stripped")
 			assert.Contains(t, result, "[embedded-image]")

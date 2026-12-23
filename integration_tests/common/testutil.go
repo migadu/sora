@@ -1937,6 +1937,7 @@ func SetupManageSieveServer(t *testing.T) (*TestServer, TestAccount) {
 	rdb := SetupTestDatabase(t)
 	account := CreateTestAccount(t, rdb)
 	address := GetRandomAddress(t)
+	gate := soraserver.NewMaintenanceGate(false)
 
 	server, err := managesieve.New(
 		context.Background(),
@@ -1948,6 +1949,7 @@ func SetupManageSieveServer(t *testing.T) (*TestServer, TestAccount) {
 			InsecureAuth: true, // Enable PLAIN auth for testing
 			// Test with a subset of supported extensions
 			SupportedExtensions: []string{"fileinto", "vacation", "envelope", "variables"},
+			MaintenanceGate:     gate,
 		},
 	)
 	if err != nil {
@@ -1975,10 +1977,11 @@ func SetupManageSieveServer(t *testing.T) (*TestServer, TestAccount) {
 	}
 
 	return &TestServer{
-		Address:     address,
-		Server:      server,
-		cleanup:     cleanup,
-		ResilientDB: rdb,
+		Address:         address,
+		Server:          server,
+		cleanup:         cleanup,
+		ResilientDB:     rdb,
+		MaintenanceGate: gate,
 	}, account
 }
 

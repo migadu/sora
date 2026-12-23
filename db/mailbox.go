@@ -646,12 +646,8 @@ func (db *Database) SoftDeleteMailbox(ctx context.Context, tx pgx.Tx, mailboxID 
 
 	// For shared mailboxes, enforce the ACL 'x' (delete) right, mirroring DeleteMailbox.
 	if isShared {
-		hasDeleteRight, err := db.CheckMailboxPermission(ctx, mailboxID, AccountID, ACLRightDelete)
-		if err != nil {
-			return fmt.Errorf("failed to check delete permission: %w", err)
-		}
-		if !hasDeleteRight {
-			return fmt.Errorf("%w: no delete right on shared mailbox %d", consts.ErrNotPermitted, mailboxID)
+		if err := db.requireSharedRightTx(ctx, tx, mailboxID, AccountID, ACLRightDelete); err != nil {
+			return err
 		}
 	}
 
@@ -796,12 +792,8 @@ func (db *Database) PurgeMailboxStep(ctx context.Context, tx pgx.Tx, mailboxID i
 
 	// If it's a shared mailbox, check ACL permissions
 	if isShared {
-		hasDeleteRight, err := db.CheckMailboxPermission(ctx, mailboxID, AccountID, ACLRightDelete)
-		if err != nil {
-			return false, fmt.Errorf("failed to check delete permission: %w", err)
-		}
-		if !hasDeleteRight {
-			return false, fmt.Errorf("permission denied: user does not have delete right on shared mailbox")
+		if err := db.requireSharedRightTx(ctx, tx, mailboxID, AccountID, ACLRightDelete); err != nil {
+			return false, err
 		}
 	}
 
@@ -1390,10 +1382,11 @@ func isInboxMailboxName(stored string) bool {
 }
 
 func (db *Database) RenameMailbox(ctx context.Context, tx pgx.Tx, mailboxID int64, AccountID int64, newName string, newParentID *int64) error {
-	return db.renameMailbox(ctx, tx, mailboxID, AccountID, newName, newParentID, nil)
+	return db.renameMailbox(ctx, tx, mailboxID, AccountID, AccountID, newName, newParentID, nil)
 }
 
-func (db *Database) renameMailbox(ctx context.Context, tx pgx.Tx, mailboxID int64, AccountID int64, newName string, newParentID *int64, capture *mailboxRenameCapture) error {
+// renameMailbox renames a mailbox of AccountID, its owner, for actorID.
+func (db *Database) renameMailbox(ctx context.Context, tx pgx.Tx, mailboxID, AccountID, actorID int64, newName string, newParentID *int64, capture *mailboxRenameCapture) error {
 	// The same names createMailbox refuses: control characters, empty levels and
 	// "." / ".." levels (maildir-export path traversal).
 	if !helpers.MailboxNameValid(newName) {
@@ -1401,7 +1394,6 @@ func (db *Database) renameMailbox(ctx context.Context, tx pgx.Tx, mailboxID int6
 		return consts.ErrMailboxInvalidName
 	}
 
-	// Check if user has admin permission (ACL 'a' right) for shared mailboxes
 	// For personal mailboxes, ownership is sufficient
 	var isShared bool
 	var currentName string
@@ -1432,14 +1424,12 @@ func (db *Database) renameMailbox(ctx context.Context, tx pgx.Tx, mailboxID int6
 		return consts.ErrMailboxSharedBoundary
 	}
 
-	// If it's a shared mailbox, check ACL permissions
+	// Renaming a shared mailbox takes the ACL 'x' (delete) right (RFC 4314 section 4), which
+	// the owner always has. The 'k' right on a new parent is the caller's to check: it can
+	// be needed on an ancestor the caller has created the parent below.
 	if isShared {
-		hasAdminRight, err := db.CheckMailboxPermission(ctx, mailboxID, AccountID, ACLRightAdmin)
-		if err != nil {
-			return fmt.Errorf("failed to check admin permission: %w", err)
-		}
-		if !hasAdminRight {
-			return fmt.Errorf("permission denied: user does not have admin right on shared mailbox")
+		if err := db.requireSharedRightTx(ctx, tx, mailboxID, actorID, ACLRightDelete); err != nil {
+			return err
 		}
 	}
 
@@ -1732,9 +1722,10 @@ func (db *Database) renameMailbox(ctx context.Context, tx pgx.Tx, mailboxID int6
 
 	// Move the subscription (and its descendants) in the SAME transaction as the
 	// rename, so a crash can't leave the mailbox renamed but the subscription
-	// orphaned under the old name. Scoped to this account — the common personal
-	// rename (owner == subscriber) is fully atomic; moving every accessing user's
-	// subscription for a shared-mailbox rename is a separate concern.
+	// orphaned under the old name. Scoped to the owner, whoever renames: the owner
+	// must not lose their subscription because a grantee renamed the mailbox. Moving
+	// every accessing user's subscription for a shared-mailbox rename is a separate
+	// concern.
 	if err := db.RenameSubscriptions(ctx, tx, AccountID, oldName, newName, string(consts.MailboxDelimiter)); err != nil {
 		return fmt.Errorf("failed to move subscriptions during rename of mailbox %d: %w", mailboxID, err)
 	}

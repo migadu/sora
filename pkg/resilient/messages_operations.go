@@ -2,6 +2,7 @@ package resilient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -139,9 +140,11 @@ func (rd *ResilientDatabase) GetMessageBodyStructureWithRetry(ctx context.Contex
 	return result.(*imap.BodyStructure), nil
 }
 
-func (rd *ResilientDatabase) SearchMessagesSortedWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, sortCriteria []imap.SortCriterion, limit, mailboxMessageCount int) ([]db.SearchMessageResult, error) {
+// SearchMessagesSortedWithRetry searches and sorts as db.SearchMessagesSorted does.
+// withSeqNums is whether the caller needs each message's sequence number.
+func (rd *ResilientDatabase) SearchMessagesSortedWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, sortCriteria []imap.SortCriterion, limit, mailboxMessageCount int, withSeqNums bool) ([]db.SearchMessageResult, error) {
 	op := func(ctx context.Context) (any, error) {
-		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesSorted(ctx, mailboxID, accountID, criteria, sortCriteria, limit, mailboxMessageCount)
+		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesSorted(ctx, mailboxID, accountID, criteria, sortCriteria, limit, mailboxMessageCount, withSeqNums)
 	}
 	result, err := rd.executeReadWithRetry(ctx, readRetryConfig, timeoutSearch, op)
 	if err != nil {
@@ -188,7 +191,12 @@ var destObjectKeepalive = 30 * time.Second
 // A fresh complete-source preflight under account-rekey guards refuses an
 // oversized cross-account command before destination locks or storage callbacks.
 // This also counts legacy rows already owned by the destination.
+//
+// When the acknowledgement of the COMMIT is lost, the new rows are looked for
+// (resolveLostCommit): a move that was applied is reported as done, with its UIDs.
 func (rd *ResilientDatabase) MoveMessagesWithRetry(ctx context.Context, ids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string, ensureDestObject func(ctx context.Context, contentHash string) error) (map[imap.UID]imap.UID, error) {
+	var movedUIDs map[imap.UID]imap.UID
+	var insertedRows *db.InsertedRows
 	op := func(opCtx context.Context, tx pgx.Tx) (any, error) {
 		if err := rd.getOperationalDatabaseForOperation(opCtx, true).CheckCopyMoveBodyBudget(opCtx, tx, srcMailboxID, destMailboxID, destAccountID, ids, destObjects); err != nil {
 			return nil, err
@@ -204,13 +212,18 @@ func (rd *ResilientDatabase) MoveMessagesWithRetry(ctx context.Context, ids *[]i
 			defer cancel()
 			opCtx = writeCtx
 		}
-		return rd.getOperationalDatabaseForOperation(opCtx, true).MoveMessages(opCtx, tx, ids, srcMailboxID, destMailboxID, destAccountID, destS3Domain, destS3Localpart, instanceID, sourceHashes, destObjects)
+		var err error
+		movedUIDs, insertedRows, err = rd.getOperationalDatabaseForOperation(opCtx, true).MoveMessagesReturningRows(opCtx, tx, ids, srcMailboxID, destMailboxID, destAccountID, destS3Domain, destS3Localpart, instanceID, sourceHashes, destObjects)
+		return nil, err
 	}
-	result, err := rd.executeWriteInTxWithRetry(ctx, writeRetryConfig, timeoutWrite, op, db.ErrCrossAccountBodyLimit)
+	_, err := rd.executeWriteInTxWithRetry(ctx, writeRetryConfig, timeoutWrite, op, db.ErrCrossAccountBodyLimit)
+	if errors.Is(err, ErrCommitOutcomeUnknown) {
+		err = rd.resolveLostCommit(ctx, "message move", err, insertedRows)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return result.(map[imap.UID]imap.UID), nil
+	return movedUIDs, nil
 }
 
 // ensureDestObjects runs ensure for every hash while tx holds their locks. The
@@ -326,9 +339,11 @@ func (rd *ResilientDatabase) ListMessagesForPOP3WithRetry(ctx context.Context, m
 	return result.([]db.POP3Message), nil
 }
 
-func (rd *ResilientDatabase) SearchMessagesWithCriteriaWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, limit, mailboxMessageCount int) ([]db.SearchMessageResult, error) {
+// SearchMessagesWithCriteriaWithRetry searches as db.SearchMessagesWithCriteria does.
+// withSeqNums is whether the caller needs each message's sequence number.
+func (rd *ResilientDatabase) SearchMessagesWithCriteriaWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, limit, mailboxMessageCount int, withSeqNums bool) ([]db.SearchMessageResult, error) {
 	op := func(ctx context.Context) (any, error) {
-		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesWithCriteria(ctx, mailboxID, accountID, criteria, limit, mailboxMessageCount)
+		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesWithCriteria(ctx, mailboxID, accountID, criteria, limit, mailboxMessageCount, withSeqNums)
 	}
 	result, err := rd.executeReadWithRetry(ctx, readRetryConfig, timeoutSearch, op)
 	if err != nil {

@@ -122,7 +122,8 @@ func (s *IMAPSession) MultiSearch(ctx context.Context, source *imap.SearchSource
 		if err != nil {
 			return nil, err
 		}
-		messages, err := s.server.rdb.SearchMessagesWithCriteriaWithRetry(searchCtx, mbox.ID, mbox.AccountID, mboxCriteria, 0, 0)
+		// The results are UIDs, so nothing needs the sequence numbers.
+		messages, err := s.server.rdb.SearchMessagesWithCriteriaWithRetry(searchCtx, mbox.ID, mbox.AccountID, mboxCriteria, 0, 0, false)
 		if errors.Is(err, db.ErrSearchTooManyResults) {
 			return nil, s.searchResultLimitError("MULTISEARCH", "mailbox", mbox.Name)
 		}

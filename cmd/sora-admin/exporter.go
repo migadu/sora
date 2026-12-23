@@ -736,6 +736,17 @@ func (exporter *Exporter) exportMailbox(ctx context.Context, mailbox *db.DBMailb
 	return nil
 }
 
+// openBody opens a message body as the servers do, so an encrypted object that is not the
+// message its key names fails instead of being exported (storage.GetBodyContext).
+func (exporter *Exporter) openBody(s3Key string) (io.ReadCloser, error) {
+	if s, ok := exporter.s3.(interface {
+		GetBodyContext(ctx context.Context, key string) (io.ReadCloser, error)
+	}); ok {
+		return s.GetBodyContext(exporter.ctx, s3Key)
+	}
+	return exporter.s3.Get(s3Key)
+}
+
 // exportMessage exports a single message to maildir
 func (exporter *Exporter) exportMessage(msg *db.Message, mailboxName string) error {
 	// Check if message was already exported
@@ -758,7 +769,7 @@ func (exporter *Exporter) exportMessage(msg *db.Message, mailboxName string) err
 	s3Key := helpers.NewS3Key(msg.S3Domain, msg.S3Localpart, msg.ContentHash)
 
 	// Download message content from S3
-	reader, err := exporter.s3.Get(s3Key)
+	reader, err := exporter.openBody(s3Key)
 	if err != nil {
 		return fmt.Errorf("failed to download message from S3: %w", err)
 	}

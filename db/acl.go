@@ -593,6 +593,22 @@ func (db *Database) CheckMailboxPermission(ctx context.Context, mailboxID, accou
 	return hasRight, nil
 }
 
+// requireSharedRightTx returns consts.ErrNotPermitted unless accountID holds right on the
+// shared mailbox. A write asks on its own transaction, not with CheckMailboxPermission: a
+// lagging replica could still grant a right that was revoked, and the second connection
+// could wait for the pool while tx holds its locks.
+func (db *Database) requireSharedRightTx(ctx context.Context, tx pgx.Tx, mailboxID, accountID int64, right ACLRight) error {
+	var allowed bool
+	if err := tx.QueryRow(ctx,
+		"SELECT "+db.rightSQL("$1", "$2", "$3"), mailboxID, accountID, string(right)).Scan(&allowed); err != nil {
+		return fmt.Errorf("failed to check the %q right on shared mailbox %d: %w", string(right), mailboxID, err)
+	}
+	if !allowed {
+		return fmt.Errorf("%w: no %q right on shared mailbox %d", consts.ErrNotPermitted, string(right), mailboxID)
+	}
+	return nil
+}
+
 // CheckMoveRights evaluates, in a single round trip, the ACL rights MOVE requires:
 // insert ('i') on the destination, plus delete-msg ('t') and expunge ('e') on the
 // source. has_mailbox_right() already short-circuits to TRUE for the mailbox owner

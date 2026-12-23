@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 
 	"github.com/migadu/go-imap"
@@ -177,58 +175,36 @@ func (s *IMAPSession) Rename(ctx context.Context, w *imapserver.RenameWriter, ex
 			destParentID = parentID
 		}
 
-		// 1. Create the destination mailbox, linked to its parent.
-		state, createErr := s.server.rdb.CreateMailboxReturningStateWithRetry(ctx, AccountID, AccountID, newName, destParentID, "")
-		err = createErr
-		if err != nil {
-			return s.internalError("failed to create destination mailbox '%s': %v", newName, err)
+		// A NOTIFY watch is told of both writes, into INBOX and into the new mailbox,
+		// before it can see them.
+		writeCtx, ownInboxDone := s.beginOwnStatus(ctx, oldMailbox.ID)
+		ownNewDone := func(bool) {}
+		mailbox, moved, err := s.server.rdb.RenameInboxWithRetry(writeCtx, oldMailbox.ID, AccountID, newName, destParentID, s.server.instanceID,
+			func(ctx context.Context, newMailboxID int64) context.Context {
+				ownNewDone(false) // the attempt before this one was rolled back
+				ctx, ownNewDone = s.beginOwnStatus(ctx, newMailboxID)
+				return ctx
+			})
+		if err == nil {
+			s.useMasterDB.Store(true)
 		}
-
-		own.created(*state)
-
-		// 2. Get the new mailbox ID
-		newMailbox, err := s.server.rdb.GetMailboxByNameWithRetry(ctx, AccountID, newName)
-		if err != nil {
-			return s.internalError("failed to get new mailbox '%s': %v", newName, err)
-		}
-
-		// 3. Get all message UIDs from INBOX
-		inboxMessages, err := s.server.rdb.ListMessagesWithRetry(ctx, oldMailbox.ID)
-		if err != nil {
-			return s.internalError("failed to list INBOX messages: %v", err)
-		}
-
-		if len(inboxMessages) > 0 {
-			uids := make([]imap.UID, len(inboxMessages))
-			for i, msg := range inboxMessages {
-				uids[i] = msg.UID
+		ownInboxDone(err == nil && moved > 0)
+		ownNewDone(err == nil && moved > 0)
+		if errors.Is(err, consts.ErrDBUniqueViolation) {
+			// Created by another session since the check above.
+			return &imap.Error{
+				Type: imap.StatusResponseTypeNo,
+				Code: imap.ResponseCodeAlreadyExists,
+				Text: fmt.Sprintf("mailbox '%s' already exists", newName),
 			}
-
-			// 4. Move all messages from INBOX to the new mailbox. This is a
-			// same-account move, so the S3 owner is the account itself; resolve it
-			// rather than swallowing the error (an empty domain/localpart would
-			// corrupt the moved messages' S3 paths).
-			domain, localpart, resolveErr := s.server.rdb.ResolveAccountS3Owner(ctx, AccountID)
-			if resolveErr != nil {
-				return s.internalError("failed to resolve S3 owner for INBOX rename: %v", resolveErr)
-			}
-			writeCtx, ownSrcDone := s.beginOwnStatus(ctx, oldMailbox.ID)
-			writeCtx, ownMessagesDone := s.beginOwnMessages(writeCtx, newMailbox.ID)
-			var moved map[imap.UID]imap.UID
-			moved, err = s.server.rdb.MoveMessagesWithRetry(writeCtx, &uids, oldMailbox.ID, newMailbox.ID, AccountID, domain, localpart, s.server.instanceID, nil, nil, nil)
-			if err == nil {
-				s.useMasterDB.Store(true)
-			}
-			ownSrcDone(err == nil && len(moved) > 0)
-			ownMessagesDone(slices.Collect(maps.Values(moved))...)
 		}
 		if err != nil {
-			return s.internalError("failed to move messages from INBOX to '%s': %v", newName, err)
+			return s.internalError("failed to rename INBOX to '%s': %v", newName, err)
 		}
+		own.created(*mailbox)
 
 		s.DebugLog("INBOX renamed (RFC 3501): messages moved to new mailbox, INBOX preserved empty",
-			"new_name", newName)
-		s.useMasterDB.Store(true) // Pin session to master DB for read-your-writes consistency
+			"new_name", newName, "messages", moved)
 
 		// RFC 9051 §6.3.6: RENAME INBOX is still a RENAME as far as the client is
 		// concerned — the SHOULD-send-OLDNAME applies so a rev2 client learns where
@@ -300,7 +276,7 @@ func (s *IMAPSession) Rename(ctx context.Context, w *imapserver.RenameWriter, ex
 	}
 	// If len(newParts) <= 1, newParentMailboxID remains nil, which is correct for a top-level mailbox.
 
-	// Rename using the mailbox owner's AccountID
+	// Rename using the mailbox owner's AccountID; the user's rights are checked again
 	names, renameErr := s.server.rdb.RenameMailboxReturningNamesWithRetry(ctx, oldMailbox.ID, ownerAccountID, AccountID, newName, newParentMailboxID)
 	err = renameErr
 	if err != nil {
@@ -312,6 +288,14 @@ func (s *IMAPSession) Rename(ctx context.Context, w *imapserver.RenameWriter, ex
 				Type: imap.StatusResponseTypeNo,
 				Code: imap.ResponseCodeAlreadyExists,
 				Text: "Mailbox already exists",
+			}
+		}
+		if errors.Is(err, consts.ErrNotPermitted) {
+			// The right was revoked since the check above, or a replica answered it.
+			return &imap.Error{
+				Type: imap.StatusResponseTypeNo,
+				Code: imap.ResponseCodeNoPerm,
+				Text: "You do not have permission to rename this mailbox",
 			}
 		}
 		return s.internalError("failed to rename mailbox '%s' to '%s': %v", existingName, newName, err)

@@ -245,6 +245,8 @@ func (rs *ResilientS3Storage) classifyRetryable(err error, retry404 bool) bool {
 	return false
 }
 
+// GetWithRetry reads a message body. With client-side encryption, an object that is not the
+// body its key names is storage.ErrCorruptObject (storage.GetBodyContext).
 func (rs *ResilientS3Storage) GetWithRetry(ctx context.Context, key string) (io.ReadCloser, error) {
 	config := retry.BackoffConfig{
 		InitialInterval: 500 * time.Millisecond,
@@ -259,7 +261,7 @@ func (rs *ResilientS3Storage) GetWithRetry(ctx context.Context, key string) (io.
 		// The caller's context reaches the HTTP request itself: an IMAP client that
 		// hangs up, or a deadline set by the reader, ends an attempt in flight instead
 		// of letting it run to the full operation timeout on a dead connection.
-		return rs.storage.GetContext(ctx, key)
+		return rs.storage.GetBodyContext(ctx, key)
 	}
 	result, err := rs.executeS3OperationWithRetry(ctx, rs.getBreaker, config, rs.isRetryableGetError, op, key, "GET")
 	if err != nil {

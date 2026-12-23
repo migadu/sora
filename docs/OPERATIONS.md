@@ -308,7 +308,7 @@ already open keep the settings they started with.
 | `lmtp_proxy` | `timeouts.absolute_session_timeout`, `max_message_size` |
 | `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
-| `user_api_proxy` | `jwt_secret`, `allowed_origins` |
+| `user_api_proxy` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
 | `metrics` | nothing; every change is listed as needing a restart |
 
 The list lives in `reloadableServerSettings` in
@@ -497,8 +497,8 @@ not look in `/var/spool/sora/uploads`: before rolling back to one, set the path 
 
 | What | Key | Default | Written when | Contents | Can it be lost? |
 |---|---|---|---|---|---|
-| Upload spool | `[uploader] path` | `/var/spool/sora/uploads` | The node has an `imap`, `pop3` or `lmtp` server | One file per message body not yet in S3, at `<path>/<account_id>/<content_hash>`. Written to a `.tmp` name, synced, then renamed. | **No.** Until a body is in S3, this file is its only copy. |
-| Local cache | `[local_cache] path` | `/var/cache/sora/cache` | Same | Bodies in `<path>/data/`, 256 SQLite index files `cache_index_00.db` to `cache_index_ff.db` (WAL mode), and one `.sora_warmup_state.<server hash>` per IMAP server (lowercase SHA-256 of its name), written when it stops with cache warmup on (the default). | Yes. Sora fetches bodies from S3 again. |
+| Upload spool | `[uploader] path` | `/var/spool/sora/uploads` | The node has an `imap`, `pop3` or `lmtp` server | One file per message body not yet in S3 (mode 0600, plain text), at `<path>/<account_id>/<content_hash>`. Written to a `.tmp` name, synced, then renamed. | **No.** Until a body is in S3, this file is its only copy. |
+| Local cache | `[local_cache] path` | `/var/cache/sora/cache` | Same | Bodies in `<path>/data/` (directory mode 0700, plain text), 256 SQLite index files `cache_index_00.db` to `cache_index_ff.db` (WAL mode), and one `.sora_warmup_state.<server hash>` per IMAP server (lowercase SHA-256 of its name), written when it stops with cache warmup on (the default). | Yes. Sora fetches bodies from S3 again. |
 | Auth cache | `[auth_cache] path` | `/var/cache/sora/auth_cache.db` | `[auth_cache] enabled = true` | SQLite file (mode 0600, WAL) with addresses, account IDs and password hashes. Its parent directory is created. | Yes. It refills from the database. Treat it as secret: it holds password hashes. |
 | Affinity cache | `[cluster.affinity] cache_path` | none (off) | Cluster and `[cluster.affinity]` enabled, and `cache_path` set | SQLite file (mode 0600, WAL) with user-to-backend affinity. | Yes. Users are routed afresh. |
 | Relay queue | `[relay.queue] path` | `/var/spool/sora/relay` | `[relay] type` is set | `pending/`, `processing/` and `failed/` directories with outgoing Sieve redirects and vacation replies. | Losing `pending/` loses those messages. |

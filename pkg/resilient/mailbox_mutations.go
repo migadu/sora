@@ -24,6 +24,23 @@ func (rd *ResilientDatabase) CreateMailboxReturningStateWithRetry(ctx context.Co
 	return r.(*db.CreatedMailbox), nil
 }
 
+// RenameInboxWithRetry moves the messages of an INBOX into a new mailbox it creates, in one
+// transaction (db.RenameInbox). announce is called again, with another ID, by each attempt.
+func (rd *ResilientDatabase) RenameInboxWithRetry(ctx context.Context, inboxID, accountID int64, newName string, parentID *int64, instanceID string, announce func(ctx context.Context, newMailboxID int64) context.Context) (*db.CreatedMailbox, int, error) {
+	var created *db.CreatedMailbox
+	var moved int
+	op := func(ctx context.Context, tx pgx.Tx) (any, error) {
+		var err error
+		created, moved, err = rd.getOperationalDatabaseForOperation(ctx, true).RenameInbox(ctx, tx, inboxID, accountID, newName, parentID, instanceID, announce)
+		return nil, err
+	}
+	_, err := rd.executeWriteInTxWithRetry(ctx, writeRetryConfig, timeoutWrite, op, consts.ErrDBUniqueViolation, consts.ErrMailboxInvalidName)
+	if err != nil {
+		return nil, 0, err
+	}
+	return created, moved, nil
+}
+
 func (rd *ResilientDatabase) RenameMailboxReturningNamesWithRetry(ctx context.Context, id, ownerID, viewerID int64, name string, parentID *int64) ([]db.MailboxNameMutation, error) {
 	op := func(ctx context.Context, tx pgx.Tx) (any, error) {
 		return rd.getOperationalDatabaseForOperation(ctx, true).RenameMailboxReturningNames(ctx, tx, id, ownerID, viewerID, name, parentID)

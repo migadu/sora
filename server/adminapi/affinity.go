@@ -38,8 +38,8 @@ type AffinityListEntry struct {
 // handleAffinitySet handles POST /admin/affinity - set affinity for a user
 func (s *Server) handleAffinitySet(w http.ResponseWriter, r *http.Request) {
 	var req AffinitySetRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeError(w, http.StatusBadRequest, "Invalid JSON")
+	if err := decodeJSONBody(w, r, maxJSONBody, &req); err != nil {
+		s.writeBodyError(w, err, "Invalid JSON")
 		return
 	}
 

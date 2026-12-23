@@ -80,6 +80,8 @@ type DatabaseEndpointConfig struct {
 	Password           string   `toml:"password" secret:"true"`
 	Name               string   `toml:"name"`
 	TLSMode            bool     `toml:"tls"`
+	TLSVerify          *bool    `toml:"tls_verify"`           // Verify the server's certificate and host name when tls = true (default: true)
+	TLSCAFile          string   `toml:"tls_ca_file"`          // PEM file with the CA certificates to verify against; empty = system roots
 	MaxConnections     int      `toml:"max_connections"`      // Maximum number of connections in the pool (per host; without [database.read] a write host has a second, read pool of the same size)
 	MinConnections     int      `toml:"min_connections"`      // Minimum number of connections in the pool (eagerly created on startup)
 	MinIdleConnections int      `toml:"min_idle_connections"` // Minimum number of idle connections (lazily maintained, superior to min_connections)
@@ -108,6 +110,12 @@ type DatabaseConfig struct {
 	ReadsShareWritePool bool `toml:"-"`
 }
 
+// VerifiesTLS reports whether the server's certificate and host name are checked on a
+// connection with tls = true (tls_verify, on unless the file turns it off).
+func (e *DatabaseEndpointConfig) VerifiesTLS() bool {
+	return e.TLSVerify == nil || *e.TLSVerify
+}
+
 // GetMaxConnLifetime parses the max connection lifetime duration for an endpoint
 func (e *DatabaseEndpointConfig) GetMaxConnLifetime() (time.Duration, error) {
 	if e.MaxConnLifetime == "" {
@@ -128,9 +136,13 @@ func (e *DatabaseEndpointConfig) GetMaxConnIdleTime() (time.Duration, error) {
 // max_conn_idle_time, parse, and that each host entry resolves to a host and port
 // (HostPort). A pool is not created without them: a write host is marked failed, so
 // start-up stops with "no healthy database pools available", and a read replica is
-// retried for good. query_timeout is not checked: an unparsable one falls back to the
-// [database] query_timeout with a warning.
+// retried for good. A tls_ca_file that no connection would check a certificate against
+// is refused: its presence says that one is expected to. query_timeout is not checked: an
+// unparsable one falls back to the [database] query_timeout with a warning.
 func (e *DatabaseEndpointConfig) Validate() error {
+	if e.TLSCAFile != "" && (!e.TLSMode || !e.VerifiesTLS()) {
+		return fmt.Errorf("tls_ca_file is set, but certificates are only verified with tls = true and without tls_verify = false")
+	}
 	if _, err := e.GetMaxConnLifetime(); err != nil {
 		return fmt.Errorf("invalid max_conn_lifetime %q: %w", e.MaxConnLifetime, err)
 	}
@@ -3490,13 +3502,13 @@ func (s *ServerConfig) WarnUnusedConfigOptions(logger func(format string, args .
 			logger("WARNING: Server %s (type: %s) has '%s' configured, but only %s servers apply it%s", s.Name, s.Type, k.name, strings.Join(k.appliedBy, ", "), note)
 		}
 	}
-	// Only these filter clients by address. Every other type, the User API proxy
-	// included, serves every client whatever the list says.
+	// Only these filter clients by address. Every other type serves every client
+	// whatever the list says.
 	if len(s.AllowedHosts) > 0 {
 		switch s.Type {
-		case "metrics", "http_admin_api", "http_user_api":
+		case "metrics", "http_admin_api", "http_user_api", "user_api_proxy":
 		default:
-			logger("WARNING: Server %s (type: %s) has 'allowed_hosts' configured, but this only applies to metrics, http_admin_api and http_user_api servers; it does not restrict which clients this server accepts", s.Name, s.Type)
+			logger("WARNING: Server %s (type: %s) has 'allowed_hosts' configured, but this only applies to metrics, http_admin_api, http_user_api and user_api_proxy servers; it does not restrict which clients this server accepts", s.Name, s.Type)
 		}
 	}
 	if s.TLSUseStartTLS {
@@ -3644,7 +3656,7 @@ var serverTypeKeys = []struct {
 	{"jwt_secret", func(s *ServerConfig) bool { return s.JWTSecret != "" }, []string{"http_user_api", "user_api_proxy"}},
 	{"allowed_origins", func(s *ServerConfig) bool { return len(s.AllowedOrigins) > 0 }, []string{"http_user_api", "user_api_proxy"}},
 	{"token_duration", func(s *ServerConfig) bool { return s.TokenDuration != "" }, []string{"http_user_api"}},
-	{"token_issuer", func(s *ServerConfig) bool { return s.TokenIssuer != "" }, []string{"http_user_api"}},
+	{"token_issuer", func(s *ServerConfig) bool { return s.TokenIssuer != "" }, []string{"http_user_api", "user_api_proxy"}},
 	// The metrics listener's path, and the collection settings only a metrics
 	// block applies (configureMetrics).
 	{"path", func(s *ServerConfig) bool { return s.Path != "" }, []string{"metrics"}},

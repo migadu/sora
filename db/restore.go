@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -499,7 +500,7 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 	}
 
 	// Restore each message as a new row in its target mailbox
-	var restoredCount int64
+	var restoredIDs []int64
 	var skippedCount int64
 	for _, msg := range messagesToRestore {
 		target := targets[msg.source]
@@ -584,7 +585,8 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 		// (FlagDeleted = 8, bit 3). A message whose state row is missing (its mailbox was
 		// purged by an older build, whose FK cascade deleted it) comes back unread and
 		// keyword-less: there is nothing left to recover.
-		result, err := tx.Exec(ctx, `
+		var restoredID int64
+		err = tx.QueryRow(ctx, `
 			WITH source AS (
 				UPDATE messages SET restored_at = now()
 				WHERE id = $1 AND expunged_at IS NOT NULL AND restored_at IS NULL
@@ -611,19 +613,55 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 			SELECT r.id, $2::bigint, COALESCE(ms.flags & ~8, 0), $5::jsonb, now(), nextval('messages_modseq')
 			FROM restored r
 			LEFT JOIN message_state ms ON ms.message_id = $1
-		`, msg.id, targetMailboxID, target.name, nextUID, customFlagsJSON)
+			RETURNING message_id
+		`, msg.id, targetMailboxID, target.name, nextUID, customFlagsJSON).Scan(&restoredID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // restored or purged since the check above
+		}
 		if err != nil {
 			return 0, fmt.Errorf("failed to restore message %d: %w", msg.id, err)
 		}
 
-		restoredCount += result.RowsAffected()
+		restoredIDs = append(restoredIDs, restoredID)
+	}
+
+	if err := stageMissingUploads(ctx, tx, restoredIDs); err != nil {
+		return 0, err
 	}
 
 	if skippedCount > 0 {
 		logger.Info("Database: skipped restoring messages that already exist in target mailboxes or were already restored or removed", "count", skippedCount)
 	}
 
-	return restoredCount, nil
+	return int64(len(restoredIDs)), nil
+}
+
+// stageMissingUploads gives each of the restored messages that is not uploaded a pending
+// upload, if it has none. Without one, readers take the body for lost and
+// CleanupFailedUploads deletes the message after the grace period. Upload rows outlive
+// an expunge (dropFinishedPendingUpload), but sora-admin verify marks a message whose
+// object S3 does not have as not uploaded without creating one.
+//
+// Nothing tells which node had the body, so the row goes to the uploader that was seen
+// last. That one finishes the upload if it has the file or S3 has the object, and gives up
+// after max_attempts otherwise. An instance that runs no uploader would never do either:
+// the row would count as alive, and the body as on its way, for ever. So without a known
+// uploader nothing is staged.
+func stageMissingUploads(ctx context.Context, tx pgx.Tx, messageIDs []int64) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO pending_uploads (instance_id, content_hash, size, created_at, account_id)
+		SELECT DISTINCT ON (m.content_hash, m.account_id) u.instance_id, m.content_hash, m.size, now(), m.account_id
+		FROM messages m
+		CROSS JOIN (SELECT instance_id FROM instance_heartbeats ORDER BY last_seen DESC LIMIT 1) u
+		WHERE m.id = ANY($1) AND m.uploaded = FALSE
+		ON CONFLICT (content_hash, account_id) DO NOTHING`, messageIDs)
+	if err != nil {
+		return fmt.Errorf("failed to stage uploads of restored messages: %w", err)
+	}
+	return nil
 }
 
 // canonicalizeRestoredCustomFlags folds raw JSON-encoded custom_flags onto canonical

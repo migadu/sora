@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -849,37 +848,30 @@ func (s *POP3Session) Top(ctx context.Context, msgNum int, lines int) (io.ReadCl
 	}, nil
 }
 
+// truncateToTop returns the part of a message that TOP sends (RFC 1939 section 7): the
+// header, the blank line that ends it, and the first lines lines of the body, or the whole
+// message if the body has no more. The part is a slice of bodyData, not a copy, and nothing
+// after it is read. Line endings are left as stored: the library sends CRLF for a bare LF.
 func truncateToTop(bodyData []byte, lines int) []byte {
-	messageStr := string(bodyData)
-	messageStr = strings.ReplaceAll(messageStr, "\r\n", "\n")
-
-	headerEndIndex := strings.Index(messageStr, "\n\n")
-	if headerEndIndex == -1 {
-		return []byte(messageStr)
+	end, inBody := 0, false
+	for end < len(bodyData) {
+		if inBody {
+			if lines <= 0 {
+				break
+			}
+			lines--
+		}
+		n := bytes.IndexByte(bodyData[end:], '\n')
+		if n < 0 {
+			return bodyData
+		}
+		line := bodyData[end : end+n]
+		if !inBody && (len(line) == 0 || string(line) == "\r") {
+			inBody = true
+		}
+		end += n + 1
 	}
-
-	headers := messageStr[:headerEndIndex]
-	if lines == 0 {
-		return []byte(headers + "\n\n")
-	}
-
-	bodyStart := headerEndIndex + 2
-	if bodyStart >= len(messageStr) {
-		return []byte(headers + "\n\n")
-	}
-
-	bodyPart := messageStr[bodyStart:]
-	bodyLines := strings.Split(bodyPart, "\n")
-
-	numLines := lines
-	if numLines > len(bodyLines) {
-		numLines = len(bodyLines)
-	}
-
-	selectedLines := bodyLines[:numLines]
-	bodySnippet := strings.Join(selectedLines, "\n")
-
-	return []byte(headers + "\n\n" + bodySnippet)
+	return bodyData[:end]
 }
 
 func (s *POP3Session) Dele(ctx context.Context, msg int) error {
@@ -1437,6 +1429,13 @@ func (s *POP3Session) fetchBodyFromS3(ctx context.Context, msg *db.POP3Message) 
 	}
 
 	s.DebugLog("successfully fetched from S3", "uid", msg.UID, "size", len(data))
+	if !bodySizeMatches(data, msg.Size) {
+		// S3 is the authority and there is no better copy, so the client gets what is
+		// there. It is not cached: the next read would only evict it again.
+		s.WarnLog("S3 body size disagrees with the message, not caching it",
+			"uid", msg.UID, "s3_key", s3Key, "fetched", len(data), "expected", msg.Size)
+		return data, nil
+	}
 	if s.server.cache != nil {
 		_ = s.server.cache.Put(msg.ContentHash, data)
 	}

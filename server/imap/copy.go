@@ -200,7 +200,10 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 	writeCtx, ownMessagesDone := s.beginOwnMessages(ctx, destMailbox.ID)
 	var copied []imap.UID
 	defer func() { ownMessagesDone(copied...) }()
-	uidMap, newMessageIDs, err := s.server.rdb.CopyMessagesWithRetry(writeCtx, &sourceUIDs, selectedMailboxID, destMailbox.ID, destMailbox.AccountID, destS3Domain, destS3Localpart, s.server.instanceID, sourceHashes, destHashes, ensureDestObject)
+	// RFC 4314 §4: a flag the user may not set in the destination is left out of the
+	// copies, and must not fail the COPY.
+	writeCtx = db.WithDestinationRights(writeCtx, destRights)
+	uidMap, copiedRows, err := s.server.rdb.CopyMessagesWithRetry(writeCtx, &sourceUIDs, selectedMailboxID, destMailbox.ID, destMailbox.AccountID, destS3Domain, destS3Localpart, s.server.instanceID, sourceHashes, destHashes, ensureDestObject)
 	if err != nil {
 		var destErr *resilient.DestObjectError
 		switch {
@@ -211,11 +214,11 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 			// Answering OK here on a copy that rolled back is the dangerous outcome — a
 			// client that implements move as COPY+STORE+EXPUNGE would then delete the
 			// source of messages that never reached the destination. Resolve it exactly:
-			// the copied rows carry BIGSERIAL ids that exist iff the transaction committed,
-			// so read them back. Only a confirmed commit yields OK; every other case
-			// (confirmed rollback, or a read-back that itself fails) yields a retryable NO,
-			// which is loss-safe because a rolled-back copy left the source intact.
-			committed, rbErr := s.server.rdb.CopiedMessagesCommittedWithRetry(ctx, newMessageIDs)
+			// the copied rows exist iff the transaction committed, so look for them. Only a
+			// confirmed commit yields OK; every other case (confirmed rollback, or a read-back
+			// that itself fails) yields a retryable NO, which is loss-safe because a
+			// rolled-back copy left the source intact.
+			committed, rbErr := s.server.rdb.CopiedMessagesCommittedWithRetry(ctx, copiedRows)
 			if rbErr != nil {
 				s.WarnLog("COPY commit outcome unknown and read-back failed; answering retryable NO",
 					"error", rbErr, "commit_error", err)
@@ -234,7 +237,7 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 			// Confirmed committed despite the lost acknowledgement: the captured uidMap is
 			// authoritative, so fall through to the normal success path.
 			s.WarnLog("COPY commit acknowledgement was lost but read-back confirms the copy committed; answering OK",
-				"messages", len(newMessageIDs))
+				"messages", len(copiedRows.IDs))
 		case errors.Is(err, consts.ErrMailboxNotFound):
 			return nil, deletedDestination()
 		case errors.Is(err, db.ErrCrossAccountBodyLimit):
@@ -266,39 +269,6 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 	// after copying into the currently-selected mailbox) reads the new messages
 	// from the master rather than a lagging read replica.
 	s.useMasterDB.Store(true)
-
-	// RFC 4314 §4: only flags the user has the right to set are stored on the newly
-	// created messages (\Seen↔'s', \Deleted↔'t', other flags↔'w'); a missing flag
-	// right must NOT fail the COPY. The owner holds every right, so this is a no-op
-	// for personal mailboxes. Copies preserve source flags, so we strip the ones the
-	// user may not set on the destination, grouped per flag for efficient batching.
-	if !(strings.ContainsRune(destRights, 's') && strings.ContainsRune(destRights, 't') && strings.ContainsRune(destRights, 'w')) {
-		stripUIDsByFlag := make(map[imap.Flag][]imap.UID)
-		for _, msg := range messages {
-			destUID, ok := uidMap[msg.UID]
-			if !ok {
-				continue
-			}
-			msgFlags := db.BitwiseToFlags(msg.BitwiseFlags)
-			for _, cf := range msg.CustomFlags {
-				msgFlags = append(msgFlags, imap.Flag(cf))
-			}
-			for _, f := range msgFlags {
-				if !flagRightHeld(f, destRights) {
-					stripUIDsByFlag[f] = append(stripUIDsByFlag[f], destUID)
-				}
-			}
-		}
-		for f, uids := range stripUIDsByFlag {
-			stripCtx, chainStrip := db.ChainModSeqWindow(writeCtx, destMailbox.ID)
-			if _, rmErr := s.server.rdb.RemoveMessageFlagsBatchWithRetry(stripCtx, uids, destMailbox.ID, []imap.Flag{f}); rmErr != nil {
-				// The copy already succeeded; log and continue rather than fail it.
-				s.WarnLog("failed to strip flag the user cannot set on COPY", "flag", string(f), "error", rmErr)
-			} else {
-				chainStrip()
-			}
-		}
-	}
 
 	copyData := &imap.CopyData{
 		UIDValidity: destMailbox.UIDValidity,

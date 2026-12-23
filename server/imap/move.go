@@ -109,6 +109,11 @@ func (s *IMAPSession) Move(ctx context.Context, w *imapserver.MoveWriter, numSet
 		}
 	}
 
+	destRights, err := s.userRightsForMailbox(ctx, destMailbox.ID, destMailbox.AccountID)
+	if err != nil {
+		return s.internalError("failed to read rights on destination mailbox: %v", err)
+	}
+
 	// Check if the context is still valid before proceeding
 	if ctx.Err() != nil {
 		s.DebugLog("request aborted before message retrieval")
@@ -221,9 +226,17 @@ func (s *IMAPSession) Move(ctx context.Context, w *imapserver.MoveWriter, numSet
 	}
 
 	writeCtx, ownMessagesDone := s.beginOwnMessages(ctx, destMailbox.ID)
+	// RFC 4314 §4, as for COPY, whose effect MOVE has (RFC 6851 §3.3): a flag the user may
+	// not set in the destination is left out, and must not fail the MOVE.
+	writeCtx = db.WithDestinationRights(writeCtx, destRights)
 	messageUIDMap, err := s.server.rdb.MoveMessagesWithRetry(writeCtx, &sourceUIDs, selectedMailboxID, destMailbox.ID, destMailbox.AccountID, destS3Domain, destS3Localpart, s.server.instanceID, sourceHashes, destHashes, ensureDestObject)
 	if err != nil {
 		ownMessagesDone()
+		if errors.Is(err, resilient.ErrCommitOutcomeUnknown) {
+			// It may have been applied after all: what this session reads next must
+			// not come from a replica that has yet to learn of it.
+			s.useMasterDB.Store(true)
+		}
 		var destErr *resilient.DestObjectError
 		if errors.As(err, &destErr) {
 			return s.crossAccountObjectError(destObjects[destErr.ContentHash].sourcePending, destErr.Err)

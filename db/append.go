@@ -167,12 +167,11 @@ func truncateHash(hash string) string {
 // CopyMessages copies multiple messages from a source mailbox to a destination mailbox within a given transaction.
 // It returns a map of old UIDs to new UIDs.
 // CopyMessages copies the given source UIDs into destMailboxID within the caller's
-// transaction. It returns the source→destination UID map AND the BIGSERIAL primary keys
-// of the newly inserted rows. Those ids are the copy's proof of commit: they exist if and
-// only if this transaction committed, and PostgreSQL never reissues a serial value, so a
-// caller that loses the COMMIT acknowledgement (ErrCommitOutcomeUnknown) can read them back
-// to learn — exactly, and immune to concurrency — whether the copy actually landed. See
-// server/imap/copy.go for that resolution.
+// transaction. It returns the source→destination UID map AND the identity of the
+// newly inserted rows (InsertedRows). Those are the copy's proof of commit: they exist if and
+// only if this transaction committed, so a caller that loses the COMMIT acknowledgement
+// (ErrCommitOutcomeUnknown) can look for them (CountInsertedRows) to learn whether the copy
+// actually landed. See server/imap/copy.go for that resolution.
 //
 // A copy of a row owned by another account than destAccountID is re-keyed to
 // destAccountID's S3 path, where the caller must first have made the body available (its
@@ -186,7 +185,7 @@ func truncateHash(hash string) string {
 // destObjects names the destination bodies made to exist in S3 while tx holds their
 // shared object locks. Only those re-keyed rows are uploaded; all other re-keyed rows
 // are staged for upload, even if their source's upload finished in the meantime.
-func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string) (map[imap.UID]imap.UID, []int64, error) {
+func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string) (map[imap.UID]imap.UID, *InsertedRows, error) {
 	messageUIDMap := make(map[imap.UID]imap.UID)
 	if destObjects == nil {
 		destObjects = []string{} // = ANY(NULL) would be NULL, not false.
@@ -283,13 +282,15 @@ func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UI
 	// Batch insert the copied messages and their state in one round trip. The
 	// message_state INSERT is a data-modifying CTE, which PostgreSQL executes to
 	// completion exactly once regardless of whether the primary query reads its
-	// output, so the top-level SELECT can return the new message ids while the state
-	// rows are still written. Those ids are the copy's commit proof (see the doc
-	// comment above).
+	// output, so the top-level SELECT can return the new message rows while the state
+	// rows are still written. Those are the copy's commit proof (see the doc comment
+	// above).
 	// RFC 3501 §2.3.2: \Recent is a session flag and must NOT be stored
 	// persistently.  Preserve only the source message's existing flags.
+	// Flags the user may not set in the destination are left out (WithDestinationRights).
 	// A source without a message_state row (left by an older build) has none, and its copy gets a row with none.
-	insRows, err := tx.Query(ctx, `
+	protectedSystem, protectedKeywords := protectedDestinationFlags(ctx)
+	inserted, err := queryInsertedRows(ctx, tx, `
 		WITH src_data AS (
 			SELECT
 				m.content_hash,
@@ -336,36 +337,23 @@ func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UI
 				nextval('messages_modseq'),
 				new_uid
 			FROM src_data
-			RETURNING id, uid
+			RETURNING id, uid, created_at
 		),
 		state_inserted AS (
 			INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
-			SELECT i.id, $1, COALESCE(ms.flags, 0), s.custom_flags_canon, NOW(), nextval('messages_modseq')
+			SELECT i.id, $1, COALESCE(ms.flags, 0) & ~$11::int, CASE WHEN $12 THEN '[]'::jsonb ELSE s.custom_flags_canon END, NOW(), nextval('messages_modseq')
 			FROM inserted i
 			JOIN src_data s ON s.new_uid = i.uid
 			LEFT JOIN message_state ms ON ms.message_id = s.original_id
 			RETURNING message_id
 		)
-		SELECT id FROM inserted ORDER BY uid
-	`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, expectedHashes, destObjects)
+		SELECT id, created_at FROM inserted ORDER BY uid
+	`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, expectedHashes, destObjects, protectedSystem, protectedKeywords)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to batch copy messages: %w", err)
 	}
-	var newMessageIDs []int64
-	for insRows.Next() {
-		var id int64
-		if err := insRows.Scan(&id); err != nil {
-			insRows.Close()
-			return nil, nil, fmt.Errorf("failed to scan new message id: %w", err)
-		}
-		newMessageIDs = append(newMessageIDs, id)
-	}
-	insRows.Close()
-	if err := insRows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("error iterating new message ids: %w", err)
-	}
-	if len(newMessageIDs) != len(messageIDs) {
-		return nil, nil, fmt.Errorf("%w: copied %d of %d messages", ErrCopySourceChanged, len(newMessageIDs), len(messageIDs))
+	if len(inserted.IDs) != len(messageIDs) {
+		return nil, nil, fmt.Errorf("%w: copied %d of %d messages", ErrCopySourceChanged, len(inserted.IDs), len(messageIDs))
 	}
 
 	// Re-stage uploads for any copied rows whose body is not yet in S3, so the
@@ -383,7 +371,7 @@ func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UI
 	if err := window.end(ctx, tx); err != nil {
 		return nil, nil, err
 	}
-	return messageUIDMap, newMessageIDs, nil
+	return messageUIDMap, inserted, nil
 }
 
 // restagePendingUploads ensures every just-inserted, not-yet-uploaded message in
@@ -525,6 +513,10 @@ type InsertMessageOptions struct {
 	PreservedUID         *uint32       // Optional: preserved UID from import
 	PreservedUIDValidity *uint32       // Optional: preserved UIDVALIDITY from import
 	FTSRetention         time.Duration // Optional: skip creating messages_fts_v2 entirely for messages older than this
+
+	// InsertedAt is set by InsertMessage: the created_at of the row it inserted, which
+	// identifies the row together with its id (InsertedRows).
+	InsertedAt time.Time
 }
 
 // shouldStageFTS reports whether a messages_fts_v2 row is worth creating. A zero
@@ -991,11 +983,11 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 				(account_id, mailbox_id, mailbox_path, uid, message_id, content_hash, delivery_hash, s3_domain, s3_localpart, internal_date, size, subject, sent_date, sent_utc_offset, sent_date_unknown, in_reply_to, "references", body_structure, recipients_json, created_modseq, subject_sort, from_name_sort, from_email_sort, to_name_sort, to_email_sort, cc_email_sort, extra_addresses, header_presence, message_id_raw)
 			VALUES
 				(@account_id, @mailbox_id, @mailbox_path, @uid, @message_id, @content_hash, @delivery_hash, @s3_domain, @s3_localpart, @internal_date, @size, @subject, @sent_date, @sent_utc_offset, @date_unknown, @in_reply_to, @references, @body_structure, @recipients_json, nextval('messages_modseq'), @subject_sort, @from_name_sort, @from_email_sort, @to_name_sort, @to_email_sort, @cc_email_sort, @extra_addresses, @header_presence, @message_id_raw)
-			RETURNING id
+			RETURNING id, created_at
 		)
 		INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
 		SELECT id, @mailbox_id, @flags, @custom_flags, NOW(), nextval('messages_modseq') FROM inserted
-		RETURNING message_id
+		RETURNING message_id, (SELECT created_at FROM inserted)
 	`, pgx.NamedArgs{
 		"account_id":      options.AccountID,
 		"mailbox_id":      options.MailboxID,
@@ -1027,7 +1019,7 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 		"extra_addresses": extraAddresses,
 		"header_presence": options.HeaderPresence,
 		"message_id_raw":  helpers.SanitizeMessageIDRaw(options.MessageIDRaw),
-	}).Scan(&messageRowId)
+	}).Scan(&messageRowId, &options.InsertedAt)
 
 	if err != nil {
 		// Check for a unique constraint violation
@@ -1037,15 +1029,6 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 			// may legitimately count as a duplicate and skip.
 			logger.Error("Database: uid conflict, returning error to caller", "message_id", saneMessageID, "mailbox_id", options.MailboxID)
 			return 0, 0, consts.ErrUIDConflict
-		}
-		if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23505" &&
-			(pgErr.ConstraintName == "messages_message_id_mailbox_id_key" ||
-				pgErr.ConstraintName == "messages_message_id_mailbox_id_active_idx") {
-			// Unique constraint violation on message_id - message already exists in this mailbox.
-			// The transaction is now in an aborted state and must be rolled back.
-			// We cannot query for the existing message within this transaction.
-			logger.Error("Database: unique constraint violation, returning error to caller", "message_id", saneMessageID, "mailbox_id", options.MailboxID)
-			return 0, 0, consts.ErrDBUniqueViolation
 		}
 		// Log the actual error details for debugging
 		var pgErr *pgconn.PgError
