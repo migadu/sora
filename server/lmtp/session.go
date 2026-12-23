@@ -1069,7 +1069,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 			continue
 		}
 		// Handle duplicate messages (acceptable in LMTP - return success)
-		if errors.Is(err, consts.ErrMessageExists) || errors.Is(err, consts.ErrDBUniqueViolation) {
+		if errors.Is(err, consts.ErrMessageExists) {
 			// For duplicates, NEVER delete the file. This prevents a race condition where:
 			// 1. Message A arrives, writes file, INSERT succeeds, creates pending_upload
 			// 2. Message B (duplicate) arrives, due to TOCTOU race also writes file
@@ -1371,8 +1371,8 @@ func (s *LMTPSession) saveMessageToMailbox(ctx context.Context, mailbox *db.DBMa
 		})
 
 	if err != nil {
-		// Handle duplicate messages (either pre-detected or from unique constraint violation)
-		if errors.Is(err, consts.ErrMessageExists) || errors.Is(err, consts.ErrDBUniqueViolation) {
+		// The mailbox already has this message.
+		if errors.Is(err, consts.ErrMessageExists) {
 			s.WarnLog("duplicate message detected, skipping delivery", "content_hash", contentHash, "message_id", messageID)
 			return fmt.Errorf("message already exists: %w", err)
 		}

@@ -427,7 +427,7 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		err := d.saveMessageToResolvedMailbox(ctx, recipient, c.Mailbox, messageBytes, messageEntity, plaintextBody, flags, contentHash, bodyStructure, c.target)
 		// A duplicate copy is an accepted delivery, as it is in LMTP: the copy is
 		// already in the mailbox, so a resubmission must not fail the delivery.
-		if err != nil && !errors.Is(err, consts.ErrMessageExists) && !errors.Is(err, consts.ErrDBUniqueViolation) {
+		if err != nil && !errors.Is(err, consts.ErrMessageExists) {
 			if errors.Is(err, errStageOwnerCopy) {
 				return result, stagingFailure(result, fmt.Sprintf("Failed to save Sieve copy to %s", c.Mailbox), err)
 			}
@@ -486,8 +486,8 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		})
 
 	if err != nil {
-		// Handle duplicate messages (either pre-detected or from unique constraint violation)
-		if errors.Is(err, consts.ErrMessageExists) || errors.Is(err, consts.ErrDBUniqueViolation) {
+		// The mailbox already has this message.
+		if errors.Is(err, consts.ErrMessageExists) {
 			// For duplicates, NEVER delete the file. This prevents a race condition where:
 			// 1. Message A arrives, writes file, INSERT succeeds, creates pending_upload
 			// 2. Message B (duplicate) arrives, due to TOCTOU race also writes file
@@ -505,11 +505,8 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 			}
 			// A duplicate is an accepted delivery, as it is in LMTP: the message is
 			// already in the mailbox, so a resubmission must not be reported as a
-			// delivery failure.
-			//
-			// InsertMessage returns the existing row's UID alongside the duplicate
-			// error, except on a unique-constraint violation: that aborts the
-			// transaction before the row can be looked up, leaving the UID at 0.
+			// delivery failure. InsertMessage returns the existing row's UID alongside
+			// the error.
 			result.Success = true
 			result.MailboxName = mailbox.Name
 			result.MessageUID = uint32(messageUID)

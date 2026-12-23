@@ -1038,15 +1038,6 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 			logger.Error("Database: uid conflict, returning error to caller", "message_id", saneMessageID, "mailbox_id", options.MailboxID)
 			return 0, 0, consts.ErrUIDConflict
 		}
-		if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23505" &&
-			(pgErr.ConstraintName == "messages_message_id_mailbox_id_key" ||
-				pgErr.ConstraintName == "messages_message_id_mailbox_id_active_idx") {
-			// Unique constraint violation on message_id - message already exists in this mailbox.
-			// The transaction is now in an aborted state and must be rolled back.
-			// We cannot query for the existing message within this transaction.
-			logger.Error("Database: unique constraint violation, returning error to caller", "message_id", saneMessageID, "mailbox_id", options.MailboxID)
-			return 0, 0, consts.ErrDBUniqueViolation
-		}
 		// Log the actual error details for debugging
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) {
