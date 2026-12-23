@@ -159,6 +159,10 @@ func (db *Database) setMessageFlagsBatch(ctx context.Context, tx pgx.Tx, message
 	if err := lockMailboxStats(ctx, tx, mailboxID); err != nil {
 		return nil, err
 	}
+	window := modSeqWindowFor(ctx, mailboxID)
+	if err := window.begin(ctx, tx); err != nil {
+		return nil, err
+	}
 
 	idToUID, messageIDs, prevModSeqs, err := db.resolveMessageIDsBatch(ctx, tx, mailboxID, messageUIDs, unchangedSince...)
 	if err != nil || len(messageIDs) == 0 {
@@ -253,6 +257,10 @@ func (db *Database) setMessageFlagsBatch(ctx context.Context, tx pgx.Tx, message
 		}
 	}
 
+	if err := window.end(ctx, tx); err != nil {
+		return nil, err
+	}
+
 	return results, nil
 }
 
@@ -266,6 +274,10 @@ func (db *Database) AddMessageFlagsBatch(ctx context.Context, tx pgx.Tx, message
 	// Serialize unseen_count maintenance per mailbox (see lockMailboxStats) so the
 	// flag-change trigger can't race a concurrent expunge/move trigger.
 	if err := lockMailboxStats(ctx, tx, mailboxID); err != nil {
+		return nil, err
+	}
+	window := modSeqWindowFor(ctx, mailboxID)
+	if err := window.begin(ctx, tx); err != nil {
 		return nil, err
 	}
 
@@ -377,6 +389,10 @@ func (db *Database) AddMessageFlagsBatch(ctx context.Context, tx pgx.Tx, message
 				PrevModSeq: prevModSeqs[id],
 			})
 		}
+	}
+
+	if err := window.end(ctx, tx); err != nil {
+		return nil, err
 	}
 
 	return results, nil

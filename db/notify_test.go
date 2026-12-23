@@ -129,10 +129,11 @@ func TestMailboxStatsPolling(t *testing.T) {
 	})
 }
 
-// TestModSeqWindowSpansOneWrite: InsertMessage, CopyMessages and MoveMessages
-// measure the destination's highest mod-sequence right before and right after
-// their own change to it, inside their transaction, when the context asks for
-// that mailbox, and leave a window for another mailbox alone.
+// TestModSeqWindowSpansOneWrite: InsertMessage, CopyMessages, MoveMessages and
+// the batch flag updates measure the destination's highest mod-sequence right
+// before and right after their own change to it, inside their transaction, when
+// the context asks for that mailbox, and leave a window for another mailbox
+// alone.
 func TestModSeqWindowSpansOneWrite(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping database integration test in short mode")
@@ -196,6 +197,18 @@ func TestModSeqWindowSpansOneWrite(t *testing.T) {
 		}},
 		{"MoveMessages", func(ctx context.Context, tx pgx.Tx) error {
 			_, err := db.MoveMessages(ctx, tx, &[]imap.UID{sources[1]}, inboxID, destID, accountID, "example.com", "modseqwindow", "test", nil, nil)
+			return err
+		}},
+		{"AddMessageFlagsBatch", func(ctx context.Context, tx pgx.Tx) error {
+			_, err := db.AddMessageFlagsBatch(ctx, tx, []imap.UID{1}, destID, []imap.Flag{imap.FlagSeen})
+			return err
+		}},
+		{"SetMessageFlagsBatch", func(ctx context.Context, tx pgx.Tx) error {
+			_, err := db.SetMessageFlagsBatch(ctx, tx, []imap.UID{1}, destID, []imap.Flag{imap.FlagFlagged})
+			return err
+		}},
+		{"RemoveMessageFlagsBatch", func(ctx context.Context, tx pgx.Tx) error {
+			_, err := db.RemoveMessageFlagsBatch(ctx, tx, []imap.UID{1}, destID, []imap.Flag{imap.FlagFlagged})
 			return err
 		}},
 	} {
