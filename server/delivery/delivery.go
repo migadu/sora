@@ -422,6 +422,16 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 	// The further copies Sieve asked for: save them now that the body is on disk, so
 	// their pending_uploads rows can never name a file that is not staged yet - the
 	// uploader treats a missing local file as permanently lost content.
+	//
+	// A stored copy stays stored if the delivery ends without storing the message itself
+	// (another copy or the insert below fails, or the mailbox already has it), so the
+	// uploader hears of it on every way out.
+	copyStored := false
+	defer func() {
+		if copyStored {
+			d.Uploader.NotifyUploadQueued()
+		}
+	}()
 	for _, c := range copies {
 		flags := db.WithClassifiedAttachmentKeyword(c.Flags, attachmentKeyword, attachmentKnown, true)
 		err := d.saveMessageToResolvedMailbox(ctx, recipient, c.Mailbox, messageBytes, messageEntity, plaintextBody, flags, contentHash, bodyStructure, c.target)
@@ -433,6 +443,9 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 			}
 			result.ErrorMessage = fmt.Sprintf("Failed to save Sieve copy to %s: %v", c.Mailbox, err)
 			return result, err
+		}
+		if err == nil {
+			copyStored = true
 		}
 	}
 
@@ -544,7 +557,8 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		return result, err
 	}
 
-	// Notify uploader
+	// Notify uploader, of the copies too
+	copyStored = false
 	d.Uploader.NotifyUploadQueued()
 
 	if relayAfterStore != nil {
