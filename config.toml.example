@@ -292,6 +292,13 @@ debug = false                                   # Log every S3 request and respo
                                                 # Existing objects are unaffected either way: these modes are transparent on read,
                                                 # and objects already in the bucket are re-encrypted only when renewal rewrites them.
 # server_side_encryption_kms_key_id = ""        # KMS key id, required by (and only used with) server_side_encryption = "aws:kms"
+# conditional_writes = true                     # Have the store refuse a write to a certificate that changed since it was read
+                                                # (If-Match, If-None-Match). Default: true.
+                                                # Set false for a store that refuses these headers, such as Backblaze B2 (501
+                                                # NotImplemented): it fails EVERY certificate write otherwise, and renewed
+                                                # certificates never reach the other nodes. Startup logs an error for such a store.
+                                                # With false, Sora reads the object before and after each write instead, which can
+                                                # miss a change made at the same moment (see docs/TLS.md, "Conditional writes").
 
 # EXAMPLE USAGE (Global TLS with Let's Encrypt):
 # [tls]

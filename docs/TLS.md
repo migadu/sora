@@ -268,8 +268,9 @@ they expire.
 - **Port 80**: open from the internet to every Sora node with this provider. Let's Encrypt checks
   that you control a name by fetching a token over HTTP on port 80 (the HTTP-01 challenge).
 - **An S3 bucket** that exists before Sora starts, with permission to check the bucket and to get,
-  put and delete objects. It can be any S3-compatible store and can be different from the bucket
-  in `[s3]`.
+  put and delete objects. It can be on any S3-compatible store and can be different from the bucket
+  in `[s3]`. A store that refuses conditional writes, such as Backblaze B2, needs
+  `conditional_writes = false` ([Conditional writes](#conditional-writes)).
 - **Outbound HTTPS** from Sora to `acme-v02.api.letsencrypt.org` and to the S3 endpoint.
 - **An email address** for the Let's Encrypt account.
 
@@ -374,12 +375,46 @@ the state, a node that still held a copy would put a deleted certificate straigh
 - Keep the barriers. Do not remove them with a bucket lifecycle rule, and do not restore old object
   versions over them.
 
+### Conditional writes
+
 Sora changes these objects with conditional requests: `If-Match` with the ETag it has just read
 when it replaces an object, and `If-None-Match: *` when it creates one. A node and `sora-admin`, or
 two nodes, therefore never overwrite each other's change unseen: the one that loses reads the
 object again and retries. The store must support both headers and return an ETag. When it returns
-no ETag, or refuses a conditional request, the write fails; Sora never falls back to an
-unconditional write. A store that silently ignores the headers gives none of this protection.
+no ETag, or refuses a conditional request, the write fails; Sora does not fall back to an
+unconditional write by itself. A store that silently ignores the headers gives none of this
+protection.
+
+Some stores refuse the headers. Backblaze B2 answers `501 NotImplemented: A header you provided
+implies functionality that is not implemented`. No certificate can then be stored in the bucket: a
+renewed one stays on the node that ordered it, and the other nodes serve the old one until it
+expires. At startup Sora asks the store to replace an object that does not exist, which changes
+nothing, and logs an error if the store does not support the condition, or a warning if it ignores
+it.
+
+For such a store, set this on every node and in the configuration `sora-admin` reads:
+
+```toml
+[tls.letsencrypt.s3]
+conditional_writes = false
+```
+
+Sora then checks for a change itself: it reads the object right before it writes, and again right
+after. If another writer was there, it starts over, as with a conditional request. A write that
+fails for the moment, such as with a `503`, is repeated only after reading the object again. This
+needs a store that returns an object as last written, and still an ETag. It is weaker, because a
+change can slip in between two requests:
+
+- **`tls clean` during a renewal** can empty the entry of the new certificate. The node that ordered
+  it stores it again at its next sync, from its local copy. This needs `enable_fallback` and
+  `sync_interval` on, as they are by default.
+- **`tls delete` during a renewal** can be lost: the certificate is in S3 again, or handshakes fail
+  with `legacy shared certificate has ambiguous deletion provenance`. Check with `sora-admin tls
+  list` after a deletion, and run it again if needed.
+- **Two nodes that store a certificate for one name at once** leave one of the two in S3. Both are
+  valid.
+
+Leave the setting at its default on a store that supports the headers, such as AWS S3.
 
 ### The local fallback directory
 
@@ -600,6 +635,7 @@ See [OPERATIONS.md](OPERATIONS.md) for what a reload does in general.
 | `secret_key` | string | none | Static credentials, with `access_key`. |
 | `server_side_encryption` | string | `"AES256"` | Encryption asked of the store on every write: `"AES256"`, `"aws:kms"` or `""` (no header). |
 | `server_side_encryption_kms_key_id` | string | none | KMS key ID. Required with `"aws:kms"`, refused with anything else. |
+| `conditional_writes` | bool | `true` | Have the store refuse a write to an object that changed since Sora read it. Set `false` for a store without `If-Match` and `If-None-Match` on PUT, such as Backblaze B2 ([section 7](#conditional-writes)). |
 | `debug` | bool | `false` | Log the S3 client's requests and responses. |
 
 ### Per-listener keys (in `[[server]]` blocks)
@@ -635,7 +671,8 @@ Sora holds in memory.
 
 Flags, output and the bucket permissions `clean` needs are in
 [ADMIN_CLI.md](ADMIN_CLI.md#21-tls). Both `delete` and `clean` change objects only with
-conditional requests (section 7), so they fail on a store that does not support them.
+conditional requests (section 7), so they fail on a store that does not support them unless
+`conditional_writes = false`.
 
 ### What a deletion reaches
 
@@ -708,7 +745,9 @@ Sora also makes TLS connections of its own. They are configured elsewhere:
 | An old certificate is still served after renewing the files | File certificates are read only at startup. | Restart Sora. |
 | Non-leader nodes serve an expiring certificate the leader has renewed | `sync_interval = "0"`, or S3 writes fail on the leader. | Set `sync_interval`; look on the leader for `S3 certificate cache unavailable - falling back to local filesystem` and `Background certificate sync failed - will retry`. |
 | Handshakes fail with `legacy shared certificate has ambiguous deletion provenance` | The certificate in S3 sits next to a deletion timestamp from an older version (section 12). | `sora-admin tls delete --domain <name>`, then get a new certificate as in section 12. |
-| Certificate writes, `tls delete` or `tls clean` fail with `certificate store returned no ETag; refusing unfenced ...`, or the store reports an error about the `If-Match` or `If-None-Match` header | The store does not support conditional writes (section 7). | Use a store that supports `If-Match` and `If-None-Match` on PUT. |
+| Startup logs `The certificate store does not support conditional writes (If-Match)`; or certificate writes, `tls delete` or `tls clean` fail with `501` and `NotImplemented`, or with an error about the `If-Match` or `If-None-Match` header | The store does not support conditional writes (section 7). Backblaze B2 does not. | Set `conditional_writes = false` in `[tls.letsencrypt.s3]`, or use a store that supports both headers on PUT. |
+| Startup logs `The certificate store does not support the configured server-side encryption` | The store refuses the encryption header (section 7). | Set `server_side_encryption` to a value the store supports, or to `""`. |
+| Certificate writes, `tls delete` or `tls clean` fail with `certificate store returned no ETag; refusing unfenced ...` | The store returns no ETag, so Sora cannot tell whether an object changed. `conditional_writes = false` needs one too. | Use a store that returns ETags. |
 | A local copy was moved to `.sora-quarantine-...` | It had no generation record and did not match the certificate in S3 (section 7). | Nothing, if S3's certificate is the right one. Delete the quarantined file once you no longer need it. |
 | `ERROR: Plain-text connection attempted on TLS port` | The client is set to plaintext or STARTTLS on an implicit-TLS port. | Change the client to SSL/TLS, or point it to the STARTTLS port. |
 
@@ -724,6 +763,7 @@ Sora also makes TLS connections of its own. They are configured elsewhere:
 | [tlsmanager/cluster_http_handler.go](../tlsmanager/cluster_http_handler.go) | The HTTP-01 handler wrapper. |
 | [tlsmanager/s3cache.go](../tlsmanager/s3cache.go) | S3 storage, key naming, server-side encryption. |
 | [tlsmanager/certificate_state.go](../tlsmanager/certificate_state.go) | The state block, generations, deletion barriers and conditional writes. |
+| [tlsmanager/conditional_write.go](../tlsmanager/conditional_write.go) | Writes with and without `conditional_writes`, and the check at startup. |
 | [tlsmanager/certificate_versions.go](../tlsmanager/certificate_versions.go) | Removal of expired old object versions for `tls clean`. |
 | [tlsmanager/fallback_cache.go](../tlsmanager/fallback_cache.go) | The local fallback directory in front of S3. |
 | [tlsmanager/local_cache.go](../tlsmanager/local_cache.go) | Local copies, generation records, locks and quarantine ([local_cache_unix.go](../tlsmanager/local_cache_unix.go)). |

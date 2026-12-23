@@ -760,6 +760,7 @@ certificate files of its own. See [TLS.md](TLS.md).
 | `access_key`, `secret_key` | string | none | Static credentials. Set both or neither: one alone stops startup (`letsencrypt.s3: access_key and secret_key must be set together; ...`). Without them, Sora uses the AWS default credential chain (environment variables, the shared AWS config, instance roles). |
 | `server_side_encryption` | string | `"AES256"` | `"AES256"`, `"aws:kms"`, or `""` to send no encryption header. |
 | `server_side_encryption_kms_key_id` | string | none | Key id, required with `"aws:kms"`. |
+| `conditional_writes` | bool | `true` | Write certificates with `If-Match` and `If-None-Match`. Set `false` for a store that refuses them, such as Backblaze B2 ([TLS.md](TLS.md#conditional-writes)). |
 
 ### 8.14 Cluster (`[cluster]`)
 

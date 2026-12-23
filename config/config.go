@@ -555,6 +555,17 @@ type TLSLetsEncryptS3Config struct {
 	ServerSideEncryption *string `toml:"server_side_encryption"`
 	// ServerSideEncryptionKMSKeyID is the key id required by "aws:kms".
 	ServerSideEncryptionKMSKeyID string `toml:"server_side_encryption_kms_key_id"`
+	// ConditionalWrites makes every change of a certificate object conditional on the
+	// object still being the one that was read (If-Match, If-None-Match). Pointer so an
+	// absent key keeps the default, true. Only an explicit false gives the protection up,
+	// for a store that refuses the headers, such as Backblaze B2.
+	ConditionalWrites *bool `toml:"conditional_writes"`
+}
+
+// CertificateConditionalWrites reports whether certificate writes are conditional:
+// conditional_writes, true when the key is absent.
+func (c TLSLetsEncryptS3Config) CertificateConditionalWrites() bool {
+	return c.ConditionalWrites == nil || *c.ConditionalWrites
 }
 
 // The server-side encryption a certificate write can ask of the [tls.letsencrypt.s3]
