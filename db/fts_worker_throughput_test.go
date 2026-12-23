@@ -76,7 +76,7 @@ func TestFTSBatchStatementsDoNotScaleWithBodies(t *testing.T) {
 
 	require.Equal(t, bodies, n, "every body in the batch must be indexed")
 	t.Logf("%d bodies indexed with %d statements", n, sent)
-	assert.LessOrEqual(t, sent, int64(20),
+	assert.LessOrEqual(t, sent, int64(1+3*(bodies/ftsTokenizeChunk)),
 		"a batch must index its bodies a chunk at a time; %d statements for %d bodies is a round trip per body", sent, n)
 }
 

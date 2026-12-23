@@ -200,13 +200,31 @@ func (db *Database) StreamMessagesByNumSet(ctx context.Context, mailboxID int64,
 }
 
 func StreamMessagesByNumSetWithRunner(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, numSet imap.NumSet, cb MessageStreamCallback, includeBodyStructure ...bool) error {
-	includeBS := len(includeBodyStructure) > 0 && includeBodyStructure[0]
+	fields := FetchFull
+	if len(includeBodyStructure) > 0 && includeBodyStructure[0] {
+		fields = FetchWithBodyStructure
+	}
+	return StreamFetchWithRunner(ctx, run, mailboxID, numSet, cb, fields)
+}
+
+// FetchFields selects the columns needed by an IMAP FETCH. All projections
+// retain size for throughput accounting and use the same sequence hydration.
+type FetchFields uint8
+
+const (
+	FetchFull FetchFields = iota
+	FetchWithBodyStructure
+	FetchBasic // UID, internal date and size
+	FetchState // basic fields plus flags and modseqs
+)
+
+func StreamFetchWithRunner(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, numSet imap.NumSet, cb MessageStreamCallback, fields FetchFields) error {
 	if uidSet, ok := numSet.(imap.UIDSet); ok {
-		return streamMessagesByUIDSet(ctx, run, mailboxID, uidSet, cb, includeBS)
+		return streamMessagesByUIDSet(ctx, run, mailboxID, uidSet, cb, fields)
 	}
 
 	if seqSet, ok := numSet.(imap.SeqSet); ok {
-		return streamMessagesBySeqSet(ctx, run, mailboxID, seqSet, cb, includeBS)
+		return streamMessagesBySeqSet(ctx, run, mailboxID, seqSet, cb, fields)
 	}
 
 	return fmt.Errorf("unsupported NumSet type: %T", numSet)
@@ -224,7 +242,7 @@ func (db *Database) GetMessagesByNumSet(ctx context.Context, mailboxID int64, nu
 	return allMessages, nil
 }
 
-func streamMessagesByUIDSet(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, uidSet imap.UIDSet, cb MessageStreamCallback, includeBodyStructure bool) error {
+func streamMessagesByUIDSet(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, uidSet imap.UIDSet, cb MessageStreamCallback, fields FetchFields) error {
 	if uidSet.Dynamic() {
 		var resolved imap.UIDSet
 		if err := run(ctx, func(stepCtx context.Context, db *Database) error {
@@ -244,28 +262,16 @@ func streamMessagesByUIDSet(ctx context.Context, run MessageStreamDBRunner, mail
 
 	// Large result sets are chunked to prevent RAM spikes. We do not cap max results for streams.
 	logger.Debug("Database: Streaming UID fetch", "mailbox_id", mailboxID)
-	return streamMessagesWhereChunked(ctx, run, "uid_set", mailboxID, whereClause, args, cb, includeBodyStructure)
+	return streamMessagesWhereChunked(ctx, run, "uid_set", mailboxID, whereClause, args, cb, fields)
 }
 
-func streamMessagesWhereChunked(ctx context.Context, run MessageStreamDBRunner, metricType string, mailboxID int64, whereClause string, args []any, cb MessageStreamCallback, includeBodyStructure bool) error {
-	bsColInner := ""
-	if includeBodyStructure {
-		bsColInner = "m.body_structure, "
-	}
-
-	query := fmt.Sprintf(`
-		SELECT
-			m.id, m.account_id, m.uid, m.mailbox_id, m.content_hash, m.s3_domain, m.s3_localpart, m.uploaded, COALESCE(ms.flags, 0) as flags, COALESCE(ms.custom_flags, '[]'::jsonb) as custom_flags,
-			m.internal_date, m.size, %sm.created_modseq, ms.updated_modseq, m.expunged_modseq,
-			0 as seqnum,
-			ms.flags_changed_at, m.subject, m.sent_date, m.sent_utc_offset, m.sent_date_unknown IS TRUE, m.message_id, m.in_reply_to, m.recipients_json
-		FROM messages m
-		LEFT JOIN message_state ms ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id
+func streamMessagesWhereChunked(ctx context.Context, run MessageStreamDBRunner, metricType string, mailboxID int64, whereClause string, args []any, cb MessageStreamCallback, fields FetchFields) error {
+	query := fields.selectSQL() + fmt.Sprintf(`
 		WHERE m.mailbox_id = $1 AND m.expunged_at IS NULL
 		  AND (%s)
 		  AND m.uid > $%d
 		ORDER BY m.uid ASC
-		LIMIT $%d`, bsColInner, whereClause, len(args)+1, len(args)+2)
+		LIMIT $%d`, whereClause, len(args)+1, len(args)+2)
 
 	return StreamMessageChunksWithRunner(ctx, run, metricType, func(stepCtx context.Context, db *Database, afterUID imap.UID, afterSeq uint32) ([]Message, int, error) {
 		chunkSize := db.effectiveFetchChunkSize()
@@ -278,7 +284,7 @@ func streamMessagesWhereChunked(ctx context.Context, run MessageStreamDBRunner, 
 			return nil, 0, fmt.Errorf("failed to query messages chunk after uid %d: %w", afterUID, err)
 		}
 
-		messages, err := scanMessages(rows, includeBodyStructure)
+		messages, err := fields.scan(rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -378,7 +384,7 @@ func uidSetCondition(mailboxID int64, uidSet imap.UIDSet) (string, []any) {
 	return strings.Join(conditions, " OR "), args
 }
 
-func streamMessagesBySeqSet(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, seqSet imap.SeqSet, cb MessageStreamCallback, includeBodyStructure bool) error {
+func streamMessagesBySeqSet(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, seqSet imap.SeqSet, cb MessageStreamCallback, fields FetchFields) error {
 	if len(seqSet) == 0 {
 		return nil
 	}
@@ -387,7 +393,7 @@ func streamMessagesBySeqSet(ctx context.Context, run MessageStreamDBRunner, mail
 	// message, so the set goes through uidsBySeqNum. (A session never sends "*".)
 	if len(seqSet) == 1 && seqSet[0].Start == 1 && (seqSet[0].Stop == 0) && seqViewOf(ctx) == 0 {
 		logger.Debug("Database: Streaming SeqSet 1:* fetch", "mailbox_id", mailboxID)
-		return streamAllActiveMessagesRawChunked(ctx, run, mailboxID, cb, includeBodyStructure)
+		return streamAllActiveMessagesRawChunked(ctx, run, mailboxID, cb, fields)
 	}
 
 	// Map the set to the UIDs it names now, every sequence number in one statement
@@ -421,27 +427,16 @@ func streamMessagesBySeqSet(ctx context.Context, run MessageStreamDBRunner, mail
 
 	// Large result sets are chunked to prevent RAM spikes. We do not cap max results for streams.
 	logger.Debug("Database: Streaming Seq fetch", "mailbox_id", mailboxID)
-	return streamMessagesWhereChunked(ctx, run, "seq_set", mailboxID, whereClause, args, cb, includeBodyStructure)
+	return streamMessagesWhereChunked(ctx, run, "seq_set", mailboxID, whereClause, args, cb, fields)
 }
 
-func streamAllActiveMessagesRawChunked(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, cb MessageStreamCallback, includeBodyStructure bool) error {
-	bsCol := ""
-	if includeBodyStructure {
-		bsCol = "m.body_structure, "
-	}
-
-	query := fmt.Sprintf(`
-		SELECT
-			m.id, m.account_id, m.uid, m.mailbox_id, m.content_hash, m.s3_domain, m.s3_localpart, m.uploaded, COALESCE(ms.flags, 0) as flags, COALESCE(ms.custom_flags, '[]'::jsonb) as custom_flags,
-			m.internal_date, m.size, %sm.created_modseq, ms.updated_modseq, m.expunged_modseq, 0 as seqnum,
-			ms.flags_changed_at, m.subject, m.sent_date, m.sent_utc_offset, m.sent_date_unknown IS TRUE, m.message_id, m.in_reply_to, m.recipients_json
-		FROM messages m
-		LEFT JOIN message_state ms ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id
+func streamAllActiveMessagesRawChunked(ctx context.Context, run MessageStreamDBRunner, mailboxID int64, cb MessageStreamCallback, fields FetchFields) error {
+	query := fields.selectSQL() + `
 		WHERE m.mailbox_id = $1 AND m.expunged_at IS NULL
 		  AND m.uid > $2
 		ORDER BY m.uid ASC
 		LIMIT $3
-	`, bsCol)
+	`
 
 	return StreamMessageChunksWithRunner(ctx, run, "all_messages", func(stepCtx context.Context, db *Database, afterUID imap.UID, afterSeq uint32) ([]Message, int, error) {
 		chunkSize := db.effectiveFetchChunkSize()
@@ -450,7 +445,7 @@ func streamAllActiveMessagesRawChunked(ctx context.Context, run MessageStreamDBR
 			return nil, 0, fmt.Errorf("fetchAllActiveMessagesRaw: failed to query chunk after uid %d: %w", afterUID, err)
 		}
 
-		messages, err := scanMessages(rows, includeBodyStructure)
+		messages, err := fields.scan(rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -462,6 +457,58 @@ func streamAllActiveMessagesRawChunked(ctx context.Context, run MessageStreamDBR
 		}
 		return messages, chunkSize, nil
 	}, cb)
+}
+
+func (fields FetchFields) selectSQL() string {
+	switch fields {
+	case FetchBasic:
+		return "SELECT m.uid, m.internal_date, m.size FROM messages m"
+	case FetchState:
+		return `SELECT m.uid, m.internal_date, m.size, COALESCE(ms.flags, 0),
+			COALESCE(ms.custom_flags, '[]'::jsonb), m.created_modseq, ms.updated_modseq, m.expunged_modseq
+			FROM messages m LEFT JOIN message_state ms ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id`
+	}
+	body := ""
+	if fields == FetchWithBodyStructure {
+		body = "m.body_structure, "
+	}
+	return fmt.Sprintf(`
+		SELECT
+			m.id, m.account_id, m.uid, m.mailbox_id, m.content_hash, m.s3_domain, m.s3_localpart, m.uploaded, COALESCE(ms.flags, 0) as flags, COALESCE(ms.custom_flags, '[]'::jsonb) as custom_flags,
+			m.internal_date, m.size, %sm.created_modseq, ms.updated_modseq, m.expunged_modseq,
+			0 as seqnum,
+			ms.flags_changed_at, m.subject, m.sent_date, m.sent_utc_offset, m.sent_date_unknown IS TRUE, m.message_id, m.in_reply_to, m.recipients_json
+		FROM messages m
+		LEFT JOIN message_state ms ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id
+	`, body)
+}
+
+func (fields FetchFields) scan(rows pgx.Rows) ([]Message, error) {
+	if fields != FetchBasic && fields != FetchState {
+		return scanMessages(rows, fields == FetchWithBodyStructure)
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Message, error) {
+		var m Message
+		if fields == FetchBasic {
+			err := row.Scan(&m.UID, &m.InternalDate, &m.Size)
+			return m, err
+		}
+		var raw []byte
+		if err := row.Scan(&m.UID, &m.InternalDate, &m.Size, &m.BitwiseFlags,
+			&raw, &m.CreatedModSeq, &m.UpdatedModSeq, &m.ExpungedModSeq); err != nil {
+			return m, err
+		}
+		m.decodeFetchFlags(raw)
+		return m, nil
+	})
+}
+
+// A malformed keyword list must not abort the rest of a FETCH chunk.
+func (m *Message) decodeFetchFlags(raw []byte) {
+	if err := json.Unmarshal(raw, &m.CustomFlags); err != nil {
+		m.CustomFlags = nil
+		logger.Error("Database: failed to unmarshal custom_flags", "uid", m.UID, "err", err)
+	}
 }
 
 func scanMessages(rows pgx.Rows, includeBodyStructure bool) ([]Message, error) {
@@ -502,9 +549,7 @@ func scanMessages(rows pgx.Rows, includeBodyStructure bool) ([]Message, error) {
 		// When !includeBodyStructure, msg.BodyStructure remains nil.
 		// Callers that need it (e.g. FETCH BODYSTRUCTURE) will lazy-fetch via GetMessageBodyStructure.
 
-		if err := json.Unmarshal(customFlagsJSON, &msg.CustomFlags); err != nil {
-			logger.Error("Database: failed to unmarshal custom_flags", "uid", msg.UID, "mailbox_id", msg.MailboxID, "err", err, "json", string(customFlagsJSON))
-		}
+		msg.decodeFetchFlags(customFlagsJSON)
 		msg.RecipientsJSON = recipientsJSON
 		messages = append(messages, msg)
 	}

@@ -192,3 +192,47 @@ func TestGetMailboxSummaryFirstUnseen(t *testing.T) {
 		require.NoError(t, tx.Commit(ctx))
 	})
 }
+
+func TestFirstUnseenImportedUIDOrder(t *testing.T) {
+	d, account, mailbox := setupSearchTestDatabase(t)
+	defer d.Close()
+	ctx := context.Background()
+	tx, err := d.GetWritePool().Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx)
+	insertTestMessageWithUID(t, d, ctx, tx, account, mailbox, "INBOX", 10, []imap.Flag{imap.FlagSeen})
+	insertTestMessageWithUID(t, d, ctx, tx, account, mailbox, "INBOX", 30, nil)
+	insertTestMessageWithUID(t, d, ctx, tx, account, mailbox, "INBOX", 20, nil)
+	require.NoError(t, tx.Commit(ctx))
+	seq, err := d.GetFirstUnseenSeqNum(ctx, mailbox)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), seq)
+}
+
+func TestFirstUnseenCacheVersionFlagSwap(t *testing.T) {
+	d, account, _ := setupSearchTestDatabase(t)
+	defer d.Close()
+	ctx := context.Background()
+	mailbox := seedDenseMailbox(t, d, account, "SwapSeen", 2)
+	// Swap Seen without advancing updated_modseq, simulating a change
+	// committed behind the current high-water mark.
+	swap := func(uid int) MailboxSummary {
+		t.Helper()
+		_, err := d.GetWritePool().Exec(ctx, `
+			UPDATE message_state s SET flags = (m.uid = $2)::int
+			FROM messages m WHERE s.message_id = m.id AND m.mailbox_id = $1`, mailbox, uid)
+		require.NoError(t, err)
+		s, err := d.GetMailboxSummary(ctx, mailbox)
+		require.NoError(t, err)
+		seq, err := d.GetFirstUnseenSeqNum(ctx, mailbox)
+		require.NoError(t, err)
+		require.Equal(t, uint32(3-uid), seq)
+		return *s
+	}
+	before := swap(1)
+	after := swap(2)
+	require.NotZero(t, before.StatsVersion)
+	require.NotEqual(t, before.StatsVersion, after.StatsVersion)
+	before.StatsVersion = after.StatsVersion
+	require.Equal(t, before, after, "only the cache version should change")
+}

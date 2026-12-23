@@ -1037,6 +1037,9 @@ func (db *Database) CreateDefaultMailboxes(ctx context.Context, tx pgx.Tx, Accou
 }
 
 type MailboxSummary struct {
+	// StatsVersion distinguishes updates that leave the counts and maximum
+	// modseq unchanged, including writes committed out of modseq order.
+	StatsVersion      uint32
 	UIDNext           int64
 	NumMessages       int
 	TotalSize         int64
@@ -1070,7 +1073,7 @@ func (d *Database) GetMailboxSummary(ctx context.Context, mailboxID int64) (*Mai
 			COALESCE(ms.message_count, 0),
 			COALESCE(ms.total_size, 0),
 			COALESCE(ms.highest_modseq, 1),
-			COALESCE(ms.unseen_count, 0)
+			COALESCE(ms.unseen_count, 0), COALESCE(ms.xmin, '0'::xid)
 		FROM mailboxes mb
 		LEFT JOIN mailbox_stats ms ON mb.id = ms.mailbox_id
 		WHERE mb.id = $1
@@ -1078,7 +1081,7 @@ func (d *Database) GetMailboxSummary(ctx context.Context, mailboxID int64) (*Mai
 	row := d.readQuerier(ctx).QueryRow(ctx, summaryQuery, mailboxID)
 
 	var s MailboxSummary
-	err = row.Scan(&s.UIDNext, &s.NumMessages, &s.TotalSize, &s.HighestModSeq, &s.UnseenCount)
+	err = row.Scan(&s.UIDNext, &s.NumMessages, &s.TotalSize, &s.HighestModSeq, &s.UnseenCount, &s.StatsVersion)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			// Mailbox doesn't exist. Return a specific error so the caller can handle it.
@@ -1095,65 +1098,70 @@ func (d *Database) GetMailboxSummary(ctx context.Context, mailboxID int64) (*Mai
 	return &s, nil
 }
 
-// GetFirstUnseenSeqNum performs the expensive O(N) count translation of the first unseen UID into a sequence number.
-// This must only be called for IMAP SELECT/EXAMINE where the IMAP protocol mandates [UNSEEN <seq>].
-//
-// In a view (WithSeqView) the first unseen message is looked for among the view's
-// messages and numbered in the view, so that it is a message of the EXISTS the SELECT
-// sends for that view.
-//
-// A message without a message_state row (left by older builds) has no flags, so it is
-// unseen, as for SEARCH UNSEEN and unseen_count (#1949). The unseen state rows are found
-// through the partial index idx_message_state_first_unseen; a message without a row
-// can only be found by walking the mailbox, so that walk stops at the first unseen
-// state row's UID, the same range the sequence-number count below reads.
+// GetFirstUnseenSeqNum checks a short UID-ordered prefix before doing
+// any aggregate work. Legacy mailboxes may have no state rows at all.
+// Always cap individual probes. With an indexed candidate, check its
+// prefix for earlier unseen or stateless messages. Otherwise an anti-join
+// finds the first missing state without fetching flags for each message.
 func (d *Database) GetFirstUnseenSeqNum(ctx context.Context, mailboxID int64) (uint32, error) {
-	var firstUnseenUID int64
-	view := seqViewOf(ctx)
 	inMailbox := "m.expunged_at IS NULL"
 	args := []any{mailboxID}
-	if view > 0 {
+	if view := seqViewOf(ctx); view > 0 {
 		inMailbox = "m.created_modseq <= $2 AND (m.expunged_at IS NULL OR m.expunged_modseq > $2)"
 		args = append(args, int64(view))
 	}
 	query := fmt.Sprintf(`
-		WITH first_unseen_state AS (
+		WITH candidate AS (
 			SELECT m.uid FROM message_state ms
-			JOIN messages m ON ms.message_id = m.id
-			WHERE ms.mailbox_id = $1 AND (ms.flags & %d) = 0 AND %s
-			ORDER BY ms.message_id ASC LIMIT 1
+			JOIN messages m ON m.id = ms.message_id AND m.mailbox_id = ms.mailbox_id
+			WHERE ms.mailbox_id = $1 AND (ms.flags & %[1]d) = 0 AND %[2]s
+			ORDER BY ms.message_id LIMIT 1
+		), early AS (
+			SELECT m.id, m.uid, row_number() OVER (ORDER BY m.uid) AS seq
+			FROM messages m WHERE m.mailbox_id = $1 AND %[2]s
+			ORDER BY m.uid
+			LIMIT 16
+		), prefix AS (
+			SELECT count(*) AS total, min(m.uid) FILTER (WHERE ms.message_id IS NULL) AS earlier
+			FROM messages m LEFT JOIN message_state ms
+			  ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id AND (ms.flags & %[1]d) <> 0
+			WHERE m.mailbox_id = $1 AND %[2]s
+			  AND m.uid < (SELECT uid FROM candidate)
+		), fallback AS (
+			SELECT earlier, total + 1 AS candidate_seq FROM prefix
+			WHERE EXISTS (SELECT 1 FROM candidate)
+			UNION ALL
+			-- No recorded unseen message: only a missing state can be unseen.
+			SELECT (
+				SELECT m.uid FROM messages m
+				WHERE m.mailbox_id = $1 AND %[2]s AND NOT EXISTS (
+					SELECT 1 FROM message_state ms
+					WHERE ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id
+				)
+				ORDER BY m.uid LIMIT 1
+			), 0 WHERE NOT EXISTS (SELECT 1 FROM candidate)
 		)
-		SELECT COALESCE(
-			(SELECT m.uid FROM messages m
-			 WHERE m.mailbox_id = $1 AND %s
-			   AND m.uid < COALESCE((SELECT uid FROM first_unseen_state), 9223372036854775807)
-			   AND NOT EXISTS (SELECT 1 FROM message_state ms WHERE ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id)
-			 ORDER BY m.uid LIMIT 1),
-			(SELECT uid FROM first_unseen_state))
-	`, FlagSeen, inMailbox, inMailbox)
-	var uid *int64
-	err := d.readQuerier(ctx).QueryRow(ctx, query, args...).Scan(&uid)
+		SELECT COALESCE((
+			SELECT e.seq FROM early e
+			WHERE (COALESCE((SELECT ms.flags FROM message_state ms
+				WHERE ms.message_id = e.id AND ms.mailbox_id = $1), 0) & %[1]d) = 0
+			ORDER BY e.uid LIMIT 1
+		), (
+			SELECT CASE
+				WHEN earlier IS NOT NULL THEN (
+					SELECT count(*) + 1 FROM messages m
+					WHERE m.mailbox_id = $1 AND %[2]s AND m.uid < earlier
+				)
+				ELSE candidate_seq
+			END FROM fallback
+		))
+	`, FlagSeen, inMailbox)
+	var seq uint32
+	err := d.readQuerier(ctx).QueryRow(ctx, query, args...).Scan(&seq)
 	if err != nil {
-		return 0, fmt.Errorf("failed to fetch first unseen UID: %w", err)
+		return 0, fmt.Errorf("failed to fetch first unseen sequence: %w", err)
 	}
-	if uid == nil {
-		return 0, nil
-	}
-	firstUnseenUID = *uid
-
-	var seqNum uint32
-	args = []any{mailboxID, firstUnseenUID}
-	viewParam := ""
-	if view > 0 {
-		args = append(args, int64(view))
-		viewParam = "$3"
-	}
-	err = d.readQuerier(ctx).QueryRow(ctx,
-		`SELECT COUNT(*) + 1 FROM `+seqCountedRows("$1", viewParam, "uid < $2", "", "")+` counted`, args...).Scan(&seqNum)
-	if err != nil {
-		return 0, fmt.Errorf("failed to compute sequence number for UID %d: %w", firstUnseenUID, err)
-	}
-	return seqNum, nil
+	return seq, nil
 }
 
 func (d *Database) GetMailboxSummariesBatch(ctx context.Context, mailboxIDs []int64) (map[int64]*MailboxSummary, error) {
