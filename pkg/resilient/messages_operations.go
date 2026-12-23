@@ -140,9 +140,11 @@ func (rd *ResilientDatabase) GetMessageBodyStructureWithRetry(ctx context.Contex
 	return result.(*imap.BodyStructure), nil
 }
 
-func (rd *ResilientDatabase) SearchMessagesSortedWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, sortCriteria []imap.SortCriterion, limit, mailboxMessageCount int) ([]db.SearchMessageResult, error) {
+// SearchMessagesSortedWithRetry searches and sorts as db.SearchMessagesSorted does.
+// withSeqNums is whether the caller needs each message's sequence number.
+func (rd *ResilientDatabase) SearchMessagesSortedWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, sortCriteria []imap.SortCriterion, limit, mailboxMessageCount int, withSeqNums bool) ([]db.SearchMessageResult, error) {
 	op := func(ctx context.Context) (any, error) {
-		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesSorted(ctx, mailboxID, accountID, criteria, sortCriteria, limit, mailboxMessageCount)
+		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesSorted(ctx, mailboxID, accountID, criteria, sortCriteria, limit, mailboxMessageCount, withSeqNums)
 	}
 	result, err := rd.executeReadWithRetry(ctx, readRetryConfig, timeoutSearch, op)
 	if err != nil {
@@ -337,9 +339,11 @@ func (rd *ResilientDatabase) ListMessagesForPOP3WithRetry(ctx context.Context, m
 	return result.([]db.POP3Message), nil
 }
 
-func (rd *ResilientDatabase) SearchMessagesWithCriteriaWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, limit, mailboxMessageCount int) ([]db.SearchMessageResult, error) {
+// SearchMessagesWithCriteriaWithRetry searches as db.SearchMessagesWithCriteria does.
+// withSeqNums is whether the caller needs each message's sequence number.
+func (rd *ResilientDatabase) SearchMessagesWithCriteriaWithRetry(ctx context.Context, mailboxID, accountID int64, criteria *imap.SearchCriteria, limit, mailboxMessageCount int, withSeqNums bool) ([]db.SearchMessageResult, error) {
 	op := func(ctx context.Context) (any, error) {
-		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesWithCriteria(ctx, mailboxID, accountID, criteria, limit, mailboxMessageCount)
+		return rd.getOperationalDatabaseForOperation(ctx, false).SearchMessagesWithCriteria(ctx, mailboxID, accountID, criteria, limit, mailboxMessageCount, withSeqNums)
 	}
 	result, err := rd.executeReadWithRetry(ctx, readRetryConfig, timeoutSearch, op)
 	if err != nil {

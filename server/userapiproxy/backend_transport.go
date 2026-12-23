@@ -55,6 +55,10 @@ func (s *Server) transportFor(route backendRoute, bound *proxy.BackendRoute) (ht
 	tr := s.poolTransports[key]
 	if tr == nil {
 		tr = s.newTransport(route.tlsVerify)
+		// A PROXY header names one client and is read once per connection: the backend
+		// takes every request on that connection for that client's. So a connection that
+		// starts with one serves the one request it was dialed for.
+		tr.DisableKeepAlives = route.proxyProtocol
 		s.poolTransports[key] = tr
 	}
 	s.transportMu.Unlock()

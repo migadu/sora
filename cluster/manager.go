@@ -4,6 +4,7 @@ package cluster
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/gob"
@@ -1141,8 +1142,21 @@ func (m *Manager) snapshotStateProviders() map[string]stateProvider {
 	return providers
 }
 
+// stateEntryOverhead is more than gob adds to an entry's own bytes, and to the message.
+const stateEntryOverhead = 256
+
+// maxStateBytes bounds the subsystems' state in one push/pull exchange, sent and
+// received. memberlist has a limit of its own, 20 MiB for the state and for the message
+// (compressed and encrypted), and refuses the whole exchange past it, member list
+// included: a node with more state than that could not join a cluster. This one is lower,
+// to leave room for the member list. A user connected to a proxy takes 90 to 140 bytes,
+// and compresses to about half of that, so it is reached with over 100000 users
+// connected to one node.
+const maxStateBytes = 16 << 20
+
 // localState collects the full state of every registered subsystem for a
-// push/pull exchange with a peer
+// push/pull exchange with a peer. State that would take it past maxStateBytes is
+// left out, the largest first: the peers then learn of it by gossip only.
 func (m *Manager) localState() []byte {
 	providers := m.snapshotStateProviders()
 	if len(providers) == 0 {
@@ -1150,10 +1164,25 @@ func (m *Manager) localState() []byte {
 	}
 
 	state := make(map[string]stateEntry, len(providers))
+	names := make([]string, 0, len(providers))
 	for name, provider := range providers {
 		if data := provider.local(); len(data) > 0 {
 			state[name] = stateEntry{Kind: provider.kind, Data: data}
+			names = append(names, name)
 		}
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(state[a].Data), len(state[b].Data)), cmp.Compare(a, b))
+	})
+	total := 0
+	for _, name := range names {
+		size := len(name) + len(state[name].Kind) + len(state[name].Data) + stateEntryOverhead
+		if total+size > maxStateBytes-stateEntryOverhead {
+			logger.Error("Cluster: State is too large to exchange with peers - leaving it out", "name", name, "bytes", len(state[name].Data), "limit", maxStateBytes)
+			delete(state, name)
+			continue
+		}
+		total += size
 	}
 	if len(state) == 0 {
 		return nil
@@ -1172,6 +1201,10 @@ func (m *Manager) localState() []byte {
 // mergeRemoteState hands a peer's push/pull state to the matching subsystems
 func (m *Manager) mergeRemoteState(buf []byte) {
 	if len(buf) == 0 {
+		return
+	}
+	if len(buf) > maxStateBytes {
+		logger.Error("Cluster: Refusing a peer's state, it is too large", "bytes", len(buf), "limit", maxStateBytes)
 		return
 	}
 

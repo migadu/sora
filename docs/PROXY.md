@@ -211,7 +211,7 @@ carries its own copy and these server keys are not used for pool members (except
 | `max_connections_per_ip` | `0` (unlimited) | Per proxy listener. The LMTP proxy ignores it with a warning. With `[cluster]` enabled, the IMAP, POP3 and ManageSieve proxies count an address's connections on every node; see [CLUSTER.md](CLUSTER.md#65-per-ip-connection-counts-imap-pop3-and-managesieve-proxies). With `proxy_protocol`, the address counted is the client the header names ([SECURITY.md](SECURITY.md#4-connection-limits)). |
 | `max_connections_per_user`, `max_connections_per_user_per_ip` | `0` | IMAP, POP3 and ManageSieve proxies only, and only with `[cluster]` enabled; see [CLUSTER.md](CLUSTER.md). The LMTP and User API proxies ignore them with a warning. |
 | `limits.max_auth_errors` | `2` | Protocol errors before login (unknown or malformed commands, logins refused without TLS) before the connection is closed. Wrong passwords do not count. |
-| `auth_rate_limit` | off | See [AUTHENTICATION.md](AUTHENTICATION.md#10-authentication-rate-limiting). The User API proxy limits every login that passes it. With `[cluster]` enabled, the IMAP, POP3 and ManageSieve proxies share it; see [CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-imap-pop3-and-managesieve-proxies). |
+| `auth_rate_limit` | off | See [AUTHENTICATION.md](AUTHENTICATION.md#10-authentication-rate-limiting). The User API proxy limits every login that passes it. With `[cluster]` enabled, the proxies of one protocol share it; see [CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-of-the-proxies). |
 | `max_message_size` | `50mb` | LMTP proxy: announced as `SIZE` in `LHLO`; a larger `SIZE=` on `MAIL` gets `552 5.3.4`. `0` means the default. |
 | `additional_caps`, `id_name`, `id_version`, `id_vendor`, `id_support_url` | none | IMAP proxy: its own pre-login capabilities and `ID` reply ([section 1.1](#11-before-login)). |
 | `listen_backlog` | `1024` (mail proxies) | TCP accept backlog. |
@@ -999,7 +999,7 @@ Every proxy with database access re-reads the list every `[backend_maintenance] 
 - An LMTP session that holds a connection to the backend drops it at its next transaction, before
   any recipient is accepted, and routes again.
 - POP3 and ManageSieve sessions are left to end on their own: closing a POP3 session before `QUIT`
-  would lose its deletions.
+  would lose its deletions. `--wait` waits for them.
 
 Names and addresses match both ways: a host given by name also matches the addresses it resolves
 to, and the addresses the backend node reports for itself. Every connection is also checked at the
@@ -1017,8 +1017,8 @@ maintenance; it logs `Backend maintenance is not honored on this node` at startu
 
 Once the backend has been in maintenance for `[backend_maintenance] refuse_after` (default `30s`),
 it refuses new sessions itself, however they reach it: IMAP logins with `NO [UNAVAILABLE]`, POP3
-logins with `-ERR [SYS/TEMP]`, LMTP transactions with `451 4.3.2` at `MAIL`, Admin API deliveries
-with `503`. Sessions already open continue. The backend reads its maintenance state from its own
+logins with `-ERR [SYS/TEMP]`, ManageSieve logins with `NO (TRYLATER)`, LMTP transactions with
+`451 4.3.2` at `MAIL`, Admin API deliveries with `503`. Sessions already open continue. The backend reads its maintenance state from its own
 database when it starts (refusing until it knows) and every 10 seconds after.
 
 ### 9.4 Settings

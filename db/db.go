@@ -126,8 +126,9 @@ type Database struct {
 	uidValidityMismatchLoggedMap sync.Map         // Tracks mailbox IDs that have already logged UIDVALIDITY mismatch (mailboxID -> bool)
 	preservedUIDTakenLoggedMap   sync.Map         // Tracks mailbox IDs that have already logged a preserved UID that was taken (mailboxID -> bool)
 	AccountDomainCache           sync.Map         // Cache for account_id -> domain string
-	// Striped locks preventing connection starvation, indexed by mailbox ID (see LockMailbox).
-	mailboxMutexes [mailboxLockStripes]sync.Mutex
+	// Locks preventing connection starvation, by mailbox ID (see LockMailbox).
+	mailboxLocksMu sync.Mutex
+	mailboxLocks   map[int64]*mailboxLock
 	fetchChunkSize int // Number of messages to fetch per chunk for large result sets
 	// The open AdvisoryLockTx on WritePool, which a failover fences (FenceAdvisoryLocks).
 	advisoryLocks advisoryLockFence
@@ -136,10 +137,11 @@ type Database struct {
 	sharedAccessOff atomic.Bool
 }
 
-// mailboxLockStripes is the size of the per-mailbox mutex table. A mailbox always
-// maps to the same stripe, so per-mailbox exclusion holds; unrelated mailboxes
-// sharing a stripe only serialize with each other, which the lock tolerates.
-const mailboxLockStripes = 1024
+// mailboxLock is the lock of one mailbox while anyone holds it or waits for it.
+type mailboxLock struct {
+	sync.Mutex
+	users int // holder and waiters, guarded by Database.mailboxLocksMu
+}
 
 var mailboxLockWaitDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 	Name:    "sora_go_mailbox_lock_wait_seconds",
@@ -147,22 +149,42 @@ var mailboxLockWaitDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 	Buckets: []float64{0.001, 0.01, 0.1, 0.5, 1, 5},
 })
 
-func (db *Database) mailboxMutex(mailboxID int64) *sync.Mutex {
-	return &db.mailboxMutexes[uint64(mailboxID)%mailboxLockStripes]
-}
-
 // LockMailbox acquires an in-memory mutex for a specific mailbox.
 // This prevents connection pool starvation during mass concurrent inserts to the same mailbox,
 // by serializing the workers in Go memory BEFORE they acquire a database connection.
-// Callers must not hold a second mailbox lock while calling this: two mailboxes can
-// share a stripe.
+// Callers hold it while a failed insert waits to be tried again, for seconds, so each
+// mailbox has its own mutex: other mailboxes never wait for it. It is dropped with its
+// last user, so the table holds no more entries than there are inserts under way.
+// Callers must not hold a second mailbox lock while calling this: two that take the same
+// two locks in opposite order would wait for each other forever.
 // Returns an unlock function to be called in a defer statement.
 func (db *Database) LockMailbox(mailboxID int64) func() {
 	start := time.Now()
-	mu := db.mailboxMutex(mailboxID)
-	mu.Lock()
+
+	db.mailboxLocksMu.Lock()
+	lock := db.mailboxLocks[mailboxID]
+	if lock == nil {
+		if db.mailboxLocks == nil {
+			db.mailboxLocks = make(map[int64]*mailboxLock)
+		}
+		lock = &mailboxLock{}
+		db.mailboxLocks[mailboxID] = lock
+	}
+	lock.users++
+	db.mailboxLocksMu.Unlock()
+
+	lock.Lock()
 	mailboxLockWaitDuration.Observe(time.Since(start).Seconds())
-	return func() { mu.Unlock() }
+
+	return func() {
+		lock.Unlock()
+		db.mailboxLocksMu.Lock()
+		defer db.mailboxLocksMu.Unlock()
+		lock.users--
+		if lock.users == 0 {
+			delete(db.mailboxLocks, mailboxID)
+		}
+	}
 }
 
 // GetAccountDomain retrieves the domain for an account, using an in-memory cache
@@ -783,7 +805,7 @@ func createPoolFromEndpointWithFailover(ctx context.Context, endpoint *config.Da
 
 		if err := dbPool.Ping(ctx); err != nil {
 			dbPool.Close()
-			lastErr = fmt.Errorf("failed to connect to the database: %w", err)
+			lastErr = fmt.Errorf("failed to connect to the database: %w", withTLSHint(err))
 			failoverManager.MarkHostUnhealthy(selectedHost, lastErr)
 			continue
 		}

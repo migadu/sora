@@ -93,6 +93,20 @@ const IndexDB = "cache_index.db"
 const PurgeBatchSize = 1000
 const NumShards = 256
 
+// shardConnParams are the settings of each connection to a shard index: a locked index is
+// waited for up to 5 seconds, and commits sync at NORMAL, which WAL mode is safe from
+// corruption with. A power loss can then take the last commits of an index; the stale-entry
+// and file sweeps already repair what a crash between a file and its row leaves. They go in
+// the DSN, which the driver applies to every connection the pool opens; a PRAGMA run with
+// Exec on the pool sets them on one pooled connection only.
+const shardConnParams = "_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+
+// shardMaxConns is how many connections one shard index needs: one for whoever holds the
+// shard lock, and one for a cleanup that reads the index without it. With a single one, a
+// write would hold the shard lock and wait until the cleanup has looked at every file of
+// the shard.
+const shardMaxConns = 2
+
 // tmpInfix marks the temporary file a write puts next to its final path:
 // <path>.tmp.<suffix>. Final names are hex and never hold it.
 const tmpInfix = ".tmp."
@@ -181,8 +195,16 @@ func New(basePath string, maxSizeBytes int64, maxObjectSize int64, purgeInterval
 	}
 	basePath = filepath.Clean(basePath)
 	dataDir := filepath.Join(basePath, DataDir)
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create cache data path %s: %w", dataDir, err)
+	}
+	// Earlier versions made this directory 0755 and the bodies in it 0644. Closing the
+	// directory closes them all. A filesystem that has no modes to change is no reason
+	// to refuse to start.
+	if info, err := os.Stat(dataDir); err == nil && info.Mode().Perm()&0077 != 0 {
+		if err := os.Chmod(dataDir, 0700); err != nil {
+			logger.Warn("Cache: Failed to make the data directory private; other local users may read cached messages", "path", dataDir, "error", err)
+		}
 	}
 
 	c := &Cache{
@@ -197,12 +219,16 @@ func New(basePath string, maxSizeBytes int64, maxObjectSize int64, purgeInterval
 		stopChan:         make(chan struct{}),
 	}
 
+	prepareWarned := false
 	for i := 0; i < NumShards; i++ {
 		shardHex := fmt.Sprintf("%02x", i)
-		// busy_timeout is a setting of each connection, so it goes in the DSN, which the
-		// driver applies to every connection the pool opens; a PRAGMA run with Exec on
-		// the pool sets it on one pooled connection only.
-		dsn, err := sqlitefile.DSN(shardIndexPath(basePath, i), "_pragma=busy_timeout(5000)")
+		// The index lists the content hash of every cached body. When the file cannot be
+		// made private but can be opened, the cache still works.
+		if err := sqlitefile.Prepare(shardIndexPath(basePath, i), ""); err != nil && !prepareWarned {
+			prepareWarned = true
+			logger.Warn("Cache: Failed to make a cache index DB private", "shard", shardHex, "error", err)
+		}
+		dsn, err := sqlitefile.DSN(shardIndexPath(basePath, i), shardConnParams)
 		if err != nil {
 			return nil, err
 		}
@@ -210,6 +236,7 @@ func New(basePath string, maxSizeBytes int64, maxObjectSize int64, purgeInterval
 		if err != nil {
 			return nil, fmt.Errorf("failed to open cache index DB for shard %s: %w", shardHex, err)
 		}
+		db.SetMaxOpenConns(shardMaxConns)
 
 		if _, err := db.Exec(`PRAGMA journal_mode = WAL;`); err != nil {
 			logger.Warn("Cache: Failed to enable WAL mode on cache index DB", "error", err)
@@ -435,7 +462,7 @@ func (c *Cache) MoveIn(sourcePath string, contentHash string) error {
 		return c.trackPlaced(shard, targetPath)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
 		return fmt.Errorf("failed to create target directory: %w", err)
 	}
 
@@ -464,7 +491,7 @@ func (c *Cache) copyAndRemove(src, dst string) error {
 	// is already marked uploaded, so a reader may open dst at any moment and must
 	// never see it half-written.
 	tmp := dst + tmpInfix + fmt.Sprintf("%d", time.Now().UnixNano())
-	destFile, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	destFile, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create destination file for copy: %w", err)
 	}
@@ -527,7 +554,7 @@ func (c *Cache) Put(contentHash string, data []byte) error {
 
 	path := c.GetPathForContentHash(contentHash)
 
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return fmt.Errorf("failed to create cache directory structure: %w", err)
 	}
 
@@ -535,7 +562,7 @@ func (c *Cache) Put(contentHash string, data []byte) error {
 	b := make([]byte, 4)
 	rand.Read(b)
 	tempPath := path + tmpInfix + fmt.Sprintf("%d_%x", time.Now().UnixNano(), b)
-	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create cache file: %w", err)
 	}

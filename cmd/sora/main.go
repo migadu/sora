@@ -1221,15 +1221,7 @@ func startServers(ctx context.Context, deps *serverDependencies) chan error {
 		if handler != nil {
 			go func() {
 				logger.Info("Starting HTTP-01 challenge server on :80 for Let's Encrypt")
-				httpServer := &http.Server{
-					Addr:    ":80",
-					Handler: handler,
-					// Internet-facing (HTTP-01) — bound slow clients (slowloris).
-					ReadHeaderTimeout: 10 * time.Second,
-					ReadTimeout:       30 * time.Second,
-					WriteTimeout:      30 * time.Second,
-					IdleTimeout:       120 * time.Second,
-				}
+				httpServer := newChallengeServer(":80", handler)
 
 				// Graceful shutdown handler
 				go func() {
@@ -1241,7 +1233,7 @@ func startServers(ctx context.Context, deps *serverDependencies) chan error {
 					}
 				}()
 
-				if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				if err := listenAndServeLimited(ctx, httpServer, maxChallengeConnections); err != nil {
 					logger.Error("HTTP-01 challenge server error", "error", err)
 					errChan <- fmt.Errorf("HTTP-01 challenge server failed: %w", err)
 				}
@@ -1833,6 +1825,7 @@ func startDynamicManageSieveServer(ctx context.Context, deps *serverDependencies
 		AbsoluteSessionTimeout:    absoluteSessionTimeout,
 		MinBytesPerMinute:         serverConfig.GetMinBytesPerMinute(),
 		Config:                    &deps.config,
+		MaintenanceGate:           deps.maintenanceGate,
 	})
 
 	if err != nil {
@@ -1881,15 +1874,7 @@ func startDynamicMetricsServer(ctx context.Context, deps *serverDependencies, se
 	mux := http.NewServeMux()
 	mux.Handle(serverConfig.MetricsPath(), metricsAccessGuard(serverConfig.AllowedHosts, serverConfig.APIKey, promhttp.Handler()))
 
-	server := &http.Server{
-		Addr:    serverConfig.Addr,
-		Handler: mux,
-		// Bound slow clients (slowloris).
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	server := newMetricsServer(serverConfig.Addr, mux)
 
 	go func() {
 		<-ctx.Done()
@@ -1901,7 +1886,7 @@ func startDynamicMetricsServer(ctx context.Context, deps *serverDependencies, se
 		}
 	}()
 
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := listenAndServeLimited(ctx, server, maxMetricsConnections); err != nil {
 		errChan <- fmt.Errorf("metrics server failed: %w", err)
 	}
 }
@@ -2673,7 +2658,9 @@ func startDynamicUserAPIProxyServer(ctx context.Context, deps *serverDependencie
 		Pools:                    proxy.PoolSpecsFromConfig(deps.config.Pools, config.PoolProtocol(serverConfig.Type)),
 		RemotePort:               remotePort,
 		JWTSecret:                serverConfig.JWTSecret,
+		TokenIssuer:              serverConfig.TokenIssuer,
 		AllowedOrigins:           serverConfig.AllowedOrigins,
+		AllowedHosts:             serverConfig.AllowedHosts,
 		TLS:                      serverConfig.TLS,
 		TLSCertFile:              serverConfig.TLSCertFile,
 		TLSKeyFile:               serverConfig.TLSKeyFile,
@@ -2693,6 +2680,8 @@ func startDynamicUserAPIProxyServer(ctx context.Context, deps *serverDependencie
 		LookupCache:              serverConfig.LookupCache,
 		AffinityManager:          userAPIProxyAffinity,
 		AuthRateLimit:            authRateLimit,
+		ClusterManager:           deps.clusterManager,
+		ClusterRateLimitSync:     deps.config.Cluster.RateLimitSync,
 		ProxyProtocol:            serverConfig.ProxyProtocol,
 		ProxyProtocolTimeout:     serverConfig.GetProxyProtocolTimeoutWithDefault(),
 		RemoteUseProxyProtocol:   serverConfig.RemoteUseProxyProtocol,

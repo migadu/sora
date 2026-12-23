@@ -115,7 +115,7 @@ func TestTOCTOU_DuplicateDoesNotDeleteFile(t *testing.T) {
 	// This simulates the scenario where both goroutines checked os.Stat before either wrote
 
 	// Now simulate what happens in DeliverMessage when a duplicate is detected:
-	// The error handling code path when err is ErrMessageExists or ErrDBUniqueViolation
+	// The error handling code path when err is ErrMessageExists
 
 	// OLD BEHAVIOR (before fix): would call RemoveLocalFile
 	// NEW BEHAVIOR (after fix): does NOT call RemoveLocalFile

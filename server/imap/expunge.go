@@ -70,17 +70,12 @@ func (s *IMAPSession) Expunge(ctx context.Context, w *imapserver.ExpungeWriter, 
 	// Middle phase: Get the \Deleted messages to expunge (outside lock).
 	// Only the UIDs are needed — sequence numbers for the EXPUNGE notifications
 	// are computed by the post-command poll (see the notification note below).
-	deletedMessages, err := s.server.rdb.GetDeletedMessageUIDsAndSeqsWithRetry(ctx, mailboxID, uidSet)
+	uidsToDelete, err := s.server.rdb.GetDeletedMessageUIDsWithRetry(ctx, mailboxID, uidSet)
 	if err != nil {
 		return s.internalError("failed to fetch deleted messages: %v", err)
 	}
-	if len(deletedMessages) == 0 {
+	if len(uidsToDelete) == 0 {
 		return nil
-	}
-
-	uidsToDelete := make([]imap.UID, len(deletedMessages))
-	for i, msg := range deletedMessages {
-		uidsToDelete[i] = msg.UID
 	}
 
 	// Database operation - no lock needed

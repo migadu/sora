@@ -94,6 +94,9 @@ user = "postgres"             # Database username for authentication.
 password = ""                 # Database user password. Leave empty for no password.
 name = "sora_mail_db"         # Database name to connect to.
 tls = false                   # Enable TLS/SSL for database connection. Recommended for remote connections.
+                              # The server's certificate and host name are verified.
+# tls_ca_file = "/etc/sora/db-ca.pem" # PEM file of the CA that signed it (private CA, self-signed). Default: system roots.
+# tls_verify = false          # Encrypt only and accept any certificate. Default: true.
 
 # --- WRITE DATABASE CONNECTION POOL SETTINGS ---
 # Fine-tune write database connection management for optimal performance.
@@ -123,7 +126,7 @@ port = 5432                   # Database port for read operations.
 user = "postgres"             # Database username for read operations.
 password = ""                 # Database user password for read operations.
 name = "sora_mail_db"         # Database name for read operations (typically same as write).
-tls = false                   # Enable TLS/SSL for read database connections.
+tls = false                   # Enable TLS/SSL for read database connections. tls_ca_file and tls_verify as above.
 
 # --- READ DATABASE CONNECTION POOL SETTINGS ---
 # Fine-tune read database connection management for optimal performance.
@@ -477,11 +480,11 @@ max_event_queue_size = 50000                    # Max events per protocol queue 
 # Synchronize authentication rate limiting across cluster nodes via gossip protocol.
 # When enabled, failed authentication attempts on one node immediately block the IP
 # on all other nodes, providing cluster-wide brute-force protection.
-# Applies to the IMAP, POP3 and ManageSieve proxies, each sharing with the proxies of
-# the same protocol. In cluster mode their max_connections_per_ip is cluster-wide as
-# well, whatever this section says: it caps an address across all proxy nodes, not
-# on each. Backend servers, the LMTP proxy, the User API and the User API proxy keep
-# per-node limits.
+# Applies to the IMAP, POP3, ManageSieve and User API proxies, each sharing with the
+# proxies of the same protocol. In cluster mode max_connections_per_ip of the IMAP, POP3
+# and ManageSieve proxies is cluster-wide as well, whatever this section says: it caps
+# an address across all proxy nodes, not on each. The User API proxy counts it per node.
+# Backend servers, the LMTP proxy and the User API keep per-node limits.
 [cluster.rate_limit_sync]
 enabled = true                                  # Enable cluster-wide rate limiting (default: true if cluster enabled)
 sync_blocks = true                              # Synchronize IP blocks across nodes (default: true)
@@ -2487,10 +2490,9 @@ name = "user-api"
 addr = ":8081"
 jwt_secret = "your-secret-jwt-signing-key-here"  # REQUIRED: Secret key for signing JWT tokens. KEEP SECRET!
 token_duration = "24h"        # JWT token validity duration (e.g., "24h", "7d", "12h").
-                              # Tokens are validated statelessly and cannot be revoked before they expire,
-                              # so this is clamped to a maximum of 7d (168h); larger values are reduced with
-                              # a startup warning. A password change or account deletion stops token *renewal*
-                              # at /user/auth/refresh, so a leaked token survives at most one token_duration.
+                              # Clamped to a maximum of 7d (168h); larger values are reduced with a startup
+                              # warning. A password change or account deletion stops a token at its next
+                              # request (once a read replica has the change); single tokens cannot be revoked.
 token_issuer = "sora-mail-api" # JWT issuer field (optional, for token validation).
 allowed_origins = ["*"]       # CORS allowed origins for web clients. Use specific origins in production: ["https://mail.example.com"]
 allowed_hosts = []            # IP/CIDR allow-list; host names are not resolved and match no client. Empty = all hosts.
@@ -2520,6 +2522,9 @@ tls_verify = false
 #allowed_origins = ["https://mail.example.com"]  # Same list as the backends' allowed_origins. CORS headers for the errors the proxy
                                     # answers itself (401 for a refused token or login, 502/503 when no backend answers), so a browser client
                                     # can read them; responses a backend answers carry the backend's own. Empty = none.
+#allowed_hosts = []                  # IP/CIDR allow-list of clients; host names match no client. Empty = all hosts.
+#token_issuer = "sora-mail-api"      # [OPTIONAL] Refuse tokens of another issuer at the proxy already: the backends' token_issuer.
+                                    # Unset = only the backends check it (needed when pools use different issuers).
 #max_connections = 10000             # Maximum total concurrent connections (0 = unlimited)
 #max_connections_per_ip = 100        # Maximum connections per client IP (0 = unlimited)
 #connect_timeout = "10s"             # Timeout for establishing backend connections

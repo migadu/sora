@@ -245,8 +245,8 @@ func TestExpungeMessageUIDs(t *testing.T) {
 	t.Logf("Successfully tested ExpungeMessageUIDs with accountID: %d, mailboxID: %d, messageUID: %d", accountID, srcMailboxID, messageUID)
 }
 
-// TestGetDeletedMessageUIDsAndSeqs tests the optimized query used by the EXPUNGE command.
-func TestGetDeletedMessageUIDsAndSeqs(t *testing.T) {
+// TestGetDeletedMessageUIDs tests the optimized query used by the EXPUNGE command.
+func TestGetDeletedMessageUIDs(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping database integration test in short mode")
 	}
@@ -293,7 +293,7 @@ func TestGetDeletedMessageUIDsAndSeqs(t *testing.T) {
 	require.NoError(t, err)
 
 	// Test 1: No deleted messages initially
-	results, err := db.GetDeletedMessageUIDsAndSeqs(ctx, mailboxID, nil)
+	results, err := db.GetDeletedMessageUIDs(ctx, mailboxID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, results, "Expected no deleted messages before any flags are set")
 
@@ -306,11 +306,9 @@ func TestGetDeletedMessageUIDsAndSeqs(t *testing.T) {
 	err = tx2.Commit(ctx)
 	require.NoError(t, err)
 
-	results, err = db.GetDeletedMessageUIDsAndSeqs(ctx, mailboxID, nil)
+	results, err = db.GetDeletedMessageUIDs(ctx, mailboxID, nil)
 	require.NoError(t, err)
-	require.Len(t, results, 1, "Expected exactly one deleted message")
-	assert.Equal(t, firstUID, results[0].UID)
-	assert.Greater(t, results[0].Seq, uint32(0), "Sequence number should be positive")
+	require.Equal(t, []imap.UID{firstUID}, results, "Expected exactly one deleted message")
 
 	// Test 3: Expunge the deleted message; it must no longer appear in results
 	tx3, err := db.GetWritePool().Begin(ctx)
@@ -321,7 +319,7 @@ func TestGetDeletedMessageUIDsAndSeqs(t *testing.T) {
 	err = tx3.Commit(ctx)
 	require.NoError(t, err)
 
-	results, err = db.GetDeletedMessageUIDsAndSeqs(ctx, mailboxID, nil)
+	results, err = db.GetDeletedMessageUIDs(ctx, mailboxID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, results, "Already-expunged message must not appear in deleted UIDs")
 
@@ -334,12 +332,11 @@ func TestGetDeletedMessageUIDsAndSeqs(t *testing.T) {
 	err = tx4.Commit(ctx)
 	require.NoError(t, err)
 
-	results, err = db.GetDeletedMessageUIDsAndSeqs(ctx, mailboxID, nil)
+	results, err = db.GetDeletedMessageUIDs(ctx, mailboxID, nil)
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	assert.Equal(t, imap.UID(secondUID), results[0].UID)
+	require.Equal(t, []imap.UID{imap.UID(secondUID)}, results)
 
-	t.Logf("Successfully tested GetDeletedMessageUIDsAndSeqs with accountID: %d, mailboxID: %d", accountID, mailboxID)
+	t.Logf("Successfully tested GetDeletedMessageUIDs with accountID: %d, mailboxID: %d", accountID, mailboxID)
 }
 
 // TestCopyMessagesAdvanced tests advanced message copying scenarios

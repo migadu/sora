@@ -83,6 +83,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/migadu/sora/config"
+	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/logger"
 	"github.com/migadu/sora/pkg/metrics"
 )
@@ -377,6 +378,37 @@ func (s *S3Storage) Get(key string) (io.ReadCloser, error) {
 // operation timeout, whichever ends first. The context stays attached to the streamed
 // body until the returned reader is closed.
 func (s *S3Storage) GetContext(ctx context.Context, key string) (io.ReadCloser, error) {
+	return s.get(ctx, key, false)
+}
+
+// GetBodyContext is GetContext for reading a message body to somebody. With client-side
+// encryption it also checks that the object is the body key names, and otherwise returns
+// ErrCorruptObject.
+//
+// Decryption alone does not show that. One key encrypts every object, and the format,
+// which is frozen (newGCM), does not authenticate the name an object is stored under. So
+// anyone who can write to the bucket could put one user's object in place of another's,
+// and it would decrypt. A body's key ends in the digest of its content, though, and the
+// key comes from the database, not from the bucket. The check compares the two.
+//
+// Without encryption the body streams and is not checked: whoever can write to such a
+// bucket can read and forge its objects anyway. The tools that inspect or move objects by
+// their digest (verify, import rekey) read with GetContext and compare it themselves.
+func (s *S3Storage) GetBodyContext(ctx context.Context, key string) (io.ReadCloser, error) {
+	return s.get(ctx, key, true)
+}
+
+// checkBodyKey returns ErrCorruptObject when body is not the content that key,
+// <domain>/<localpart>/<digest>, names.
+func checkBodyKey(key string, body []byte) error {
+	digest := key[strings.LastIndexByte(key, '/')+1:]
+	if helpers.ContentHasDigest(body, digest) {
+		return nil
+	}
+	return fmt.Errorf("%w: it decrypts to another message than its key names", ErrCorruptObject)
+}
+
+func (s *S3Storage) get(ctx context.Context, key string, checkKey bool) (io.ReadCloser, error) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.Timeout)
 
@@ -418,6 +450,13 @@ func (s *S3Storage) GetContext(ctx context.Context, key string) (io.ReadCloser, 
 			metrics.S3OperationDuration.WithLabelValues("GET").Observe(time.Since(start).Seconds())
 			logger.Error("Storage: Decryption failed", "key", key, "encrypted_size", len(encryptedData), "error", err)
 			return nil, fmt.Errorf("%w: failed to decrypt data: %v", ErrCorruptObject, err)
+		}
+		if checkKey {
+			if err := checkBodyKey(key, decryptedData); err != nil {
+				metrics.S3OperationDuration.WithLabelValues("GET").Observe(time.Since(start).Seconds())
+				logger.Error("Storage: Object refused, its content does not match its key", "key", key, "decrypted_size", len(decryptedData))
+				return nil, err
+			}
 		}
 
 		if len(decryptedData) == 0 {

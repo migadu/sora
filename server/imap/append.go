@@ -479,8 +479,10 @@ func (s *IMAPSession) Append(ctx context.Context, mboxName string, r imap.Litera
 			return nil, refusal
 		}
 
-		// Handle duplicate messages (either pre-detected or from unique constraint violation)
-		if errors.Is(err, consts.ErrMessageExists) || errors.Is(err, consts.ErrDBUniqueViolation) {
+		// The mailbox already has this very message. ErrMessageExists is the only error
+		// that comes with the UID of the stored message; APPENDUID cannot carry a 0
+		// (RFC 4315 section 4: uniqueid is an nz-number).
+		if errors.Is(err, consts.ErrMessageExists) {
 			// For duplicates, NEVER delete the file. This prevents a race condition where:
 			// 1. Message A arrives, writes file, INSERT succeeds, creates pending_upload
 			// 2. Message B (duplicate) arrives, due to TOCTOU race also writes file

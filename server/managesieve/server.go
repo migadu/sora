@@ -96,6 +96,7 @@ type ManageSieveServer struct {
 	// Connection counters
 	totalConnections         atomic.Int64
 	authenticatedConnections atomic.Int64
+	maintenanceGate          *serverPkg.MaintenanceGate // admits logins; refuses them while this backend is in maintenance
 
 	// Connection limiting
 	limiter *serverPkg.ConnectionLimiter
@@ -175,6 +176,10 @@ type ManageSieveServerOptions struct {
 	AbsoluteSessionTimeout      time.Duration             // Maximum total session duration (0 = no limit; go-managesieve enforces it)
 	MinBytesPerMinute           int64                     // Minimum throughput to prevent slowloris (0 = disabled)
 	Config                      *config.Config            // Full config for shared settings like connection tracking timeouts
+
+	// MaintenanceGate admits logins, and refuses them while this backend is in maintenance.
+	// nil admits every login.
+	MaintenanceGate *serverPkg.MaintenanceGate
 }
 
 func New(appCtx context.Context, name, hostname, addr string, rdb *resilient.ResilientDatabase, options ManageSieveServerOptions) (*ManageSieveServer, error) {
@@ -286,6 +291,7 @@ func New(appCtx context.Context, name, hostname, addr string, rdb *resilient.Res
 		authIdleTimeout:     options.AuthIdleTimeout,
 		commandTimeouts:     defaultCommandTimeouts(),
 		activeSessions:      make(map[*ManageSieveSession]struct{}),
+		maintenanceGate:     options.MaintenanceGate,
 	}
 	serverInstance.settings.Store(&reloadableSettings{
 		maxScriptSize:          maxScriptSize,
@@ -769,6 +775,15 @@ func (s *ManageSieveServer) GetTotalConnections() int64 {
 
 // GetAuthenticatedConnections returns the current authenticated connection count
 func (s *ManageSieveServer) GetAuthenticatedConnections() int64 {
+	return s.authenticatedConnections.Load()
+}
+
+// DrainSessions reports the sessions the node should let finish before it stops: a
+// logged-in session may be uploading or activating a script, and stopping under it cuts the
+// user off. Nothing saved would be lost, unlike under IMAP and POP3 sessions, but "safe to
+// stop" says no client session is open. How many are open; logins go through the
+// maintenance gate. See imap.IMAPServer.DrainSessions.
+func (s *ManageSieveServer) DrainSessions() int64 {
 	return s.authenticatedConnections.Load()
 }
 

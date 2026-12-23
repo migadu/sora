@@ -54,11 +54,17 @@ type IMAPSession struct {
 	announcedFlags     []imap.Flag
 	announcedMailboxID int64
 
-	// Client identification and capability filtering
+	// Client identification and capability filtering. clientInfoMu guards
+	// clientID and ja4Fingerprint, and is held from their change until the set
+	// filtered for them is in sessionCaps, so an older one cannot replace it:
+	// GetCapabilities, which both the command goroutine and the NOTIFY pump
+	// call, may set the fingerprint too. No other lock of the session is taken
+	// while it is held.
+	clientInfoMu   sync.Mutex
 	clientID       *imap.IDData
-	ja4Fingerprint string                                           // JA4 TLS fingerprint
-	ja4Conn        interface{ GetJA4Fingerprint() (string, error) } // Reference to JA4 conn if fingerprint not yet available
-	sessionCaps    atomic.Value                                     // imap.CapSet - per-session capabilities after filtering (lock-free access); never modified once stored
+	ja4Fingerprint string                    // JA4 TLS fingerprint
+	pendingJA4     atomic.Pointer[ja4Source] // The connection, while its fingerprint is not known
+	sessionCaps    atomic.Value              // imap.CapSet - per-session capabilities after filtering (lock-free access); never modified once stored
 
 	// Atomic counters for lock-free access
 	currentHighestModSeq atomic.Uint64
@@ -146,6 +152,12 @@ type IMAPSession struct {
 	messagesCopied   atomic.Uint32
 }
 
+// ja4Source is a connection that knows the JA4 fingerprint of its TLS client
+// once the handshake is done.
+type ja4Source interface {
+	GetJA4Fingerprint() (string, error)
+}
+
 func (s *IMAPSession) Context() context.Context {
 	return s.ctx
 }
@@ -155,28 +167,19 @@ func (s *IMAPSession) Context() context.Context {
 //
 // The set is returned as stored, not copied, like the server's set below, and
 // callers must not modify it. No set is modified once stored in sessionCaps
-// (NewSession, applyCapabilityFilters and the lazy JA4 path below each store a
-// newly built one), so concurrent readers need no copy. Callers use it for a
-// Has check, go-imap once per MODSEQ item it writes, and a copy allocated a
-// map of the whole set for each (#1206).
+// (NewSession and applyCapabilityFilters each store a newly built one), so
+// concurrent readers need no copy. Callers use it for a Has check, go-imap once
+// per MODSEQ item it writes, and a copy allocated a map of the whole set for
+// each (#1206).
 func (s *IMAPSession) GetCapabilities() imap.CapSet {
-
-	// If we have a pending JA4 connection, try to capture fingerprint now
-	// This is a fallback path for when fingerprint wasn't available during NewSession
-	if s.ja4Conn != nil && s.ja4Fingerprint == "" {
-		if fingerprint, err := s.ja4Conn.GetJA4Fingerprint(); err == nil && fingerprint != "" {
-			s.ja4Fingerprint = fingerprint
-			s.ja4Conn = nil
-			s.DebugLog("JA4 fingerprint captured during lazy evaluation", "fingerprint", s.ja4Fingerprint)
-
-			// Re-initialize capabilities from server defaults
-			caps := make(imap.CapSet)
-			for cap := range s.server.caps {
-				caps[cap] = struct{}{}
+	// If the fingerprint wasn't available during NewSession, look for it again.
+	// A connection without TLS never has one, so finding none takes no lock of
+	// the session.
+	if pending := s.pendingJA4.Load(); pending != nil {
+		if fingerprint, err := (*pending).GetJA4Fingerprint(); err == nil && fingerprint != "" {
+			if s.setJA4Fingerprint(fingerprint) {
+				s.DebugLog("JA4 fingerprint captured during lazy evaluation", "fingerprint", fingerprint)
 			}
-			s.sessionCaps.Store(caps)
-
-			s.applyCapabilityFilters()
 		}
 	}
 
@@ -255,11 +258,36 @@ func (s *IMAPSession) AppendLimit() uint32 {
 
 // SetClientID stores the client ID information and applies capability filtering
 func (s *IMAPSession) SetClientID(clientID *imap.IDData) {
+	s.clientInfoMu.Lock()
+	defer s.clientInfoMu.Unlock()
 	s.clientID = clientID
 	s.applyCapabilityFilters()
 }
 
-// applyCapabilityFilters applies client-specific capability filtering based on client ID and TLS fingerprint
+// setJA4Fingerprint stores the client's TLS fingerprint and applies capability
+// filtering. The first fingerprint of a session stays: it reports false, and
+// changes nothing, when there is one already.
+func (s *IMAPSession) setJA4Fingerprint(fingerprint string) bool {
+	s.clientInfoMu.Lock()
+	defer s.clientInfoMu.Unlock()
+	if s.ja4Fingerprint != "" {
+		return false
+	}
+	s.ja4Fingerprint = fingerprint
+	s.applyCapabilityFilters()
+	s.pendingJA4.Store(nil)
+	return true
+}
+
+// clientJA4 returns the client's TLS fingerprint, or "" when it is not known.
+func (s *IMAPSession) clientJA4() string {
+	s.clientInfoMu.Lock()
+	defer s.clientInfoMu.Unlock()
+	return s.ja4Fingerprint
+}
+
+// applyCapabilityFilters applies client-specific capability filtering based on client ID and TLS fingerprint.
+// The caller holds clientInfoMu.
 func (s *IMAPSession) applyCapabilityFilters() {
 	// Start with the server's full capability set
 	caps := make(imap.CapSet)

@@ -17,6 +17,7 @@ import (
 	"github.com/migadu/sora/server/adminapi"
 	"github.com/migadu/sora/server/imap"
 	"github.com/migadu/sora/server/lmtp"
+	"github.com/migadu/sora/server/managesieve"
 	"github.com/migadu/sora/server/pop3"
 	"github.com/migadu/sora/server/proxy"
 	"github.com/migadu/sora/server/uploader"
@@ -197,6 +198,7 @@ var (
 	_ drainSessionSource = (*lmtp.LMTPServerBackend)(nil)
 	_ drainSessionSource = (*adminapi.Server)(nil)
 	_ drainSessionSource = (*pop3.POP3Server)(nil)
+	_ drainSessionSource = (*managesieve.ManageSieveServer)(nil)
 )
 
 type fakeServer struct{}

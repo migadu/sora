@@ -42,8 +42,8 @@ import (
 //     an imap append_limit above the largest message Sora can store or above
 //     session_memory_limit, an imap command_timeout at or above go-imap's own read
 //     deadline, and imap capabilities disabled_caps or client_filters cannot withdraw;
-//     a User API token_duration above MaxTokenDuration; Admin and User API
-//     allowed_hosts entries that match no client; tls_cert_file or tls_key_file
+//     a User API token_duration above MaxTokenDuration; Admin API, User API and
+//     User API proxy allowed_hosts entries that match no client; tls_cert_file or tls_key_file
 //     beside an enabled [tls]; [tls.letsencrypt] enable_fallback = false; a [cluster]
 //     addr with a port beside the port key or on loopback, peers naming this node,
 //     and no peers to join; and [cleanup] intervals below their minimum.
@@ -141,8 +141,8 @@ func (c *Config) Warnings() []string {
 			}
 		}
 		switch s.Type {
-		case "http_admin_api", "http_user_api":
-			// The APIs log these as they install the list; the metrics endpoint's are
+		case "http_admin_api", "http_user_api", "user_api_proxy":
+			// These log these as they install the list; the metrics endpoint's are
 			// WarnUnusedConfigOptions'.
 			for _, entry := range helpers.InvalidNetworkEntries(s.AllowedHosts) {
 				warn("Server %s (type: %s) has 'allowed_hosts' entry %q, which is not an IP address or CIDR and matches no client", s.Name, s.Type, entry)

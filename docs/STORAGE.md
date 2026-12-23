@@ -155,7 +155,13 @@ encryption_key = "<64 hexadecimal characters>"   # generate with: openssl rand -
   then a 16-byte authentication tag, so it is 28 bytes larger than the message.
 - **Integrity.** Decryption checks the tag. An object that fails the check is treated as
   corrupt: it is not retried, it does not count against the circuit breaker, and readers
-  treat the body as lost.
+  treat the body as lost. An object that decrypts to another message than its key names is
+  refused the same way, with `Storage: Object refused, its content does not match its key` in
+  the log: a key ends in the digest of its body, so an object that someone with write access to
+  the bucket moved or copied over another one is not served in its place. The servers,
+  `sora-admin export maildir` and `import s3` check this. Bodies that an older `import maildir`
+  stored under their SHA-256 digest are accepted
+  ([IMPORT_EXPORT.md](IMPORT_EXPORT.md#14-import-rekey)).
 - **Memory.** Encrypted bodies are encrypted and decrypted whole, in memory. Without
   encryption, a read streams from S3.
 - **Copies.** A copy between two accounts' keys is a download, decrypt, encrypt and upload
@@ -268,8 +274,9 @@ LMTP delivery, Admin API delivery and IMAP APPEND write the body to:
 The write is atomic: Sora writes `<content hash>.tmp`, syncs it to disk, renames it into
 place, and syncs the directory. Only then does it insert the message. A crash during the
 write leaves at most a `.tmp` file, which the orphan sweep removes. Directories are created
-with mode `0755` and files with `0644`, so restrict access with the permissions of the parent
-directory.
+with mode `0700` and files with `0600`: a staged body is plain text, also when bodies are
+encrypted in S3. At startup, account directories that an earlier version made `0755` become
+`0700`. The mode of an existing `[uploader] path` itself is left as it is.
 
 If the file already exists with the right size (the same body is being delivered again, or
 is still being uploaded), Sora leaves it alone and only updates its modification time. A
@@ -532,6 +539,9 @@ Each cycle does this:
 
 The cache is safe to lose. If you delete the cache directory while `sora` is stopped, the
 next start recreates it and refills it from S3.
+
+A power loss can cost the index its last few seconds of changes. The files are not affected,
+and the tidying step puts the index right again.
 
 ### Warmup
 

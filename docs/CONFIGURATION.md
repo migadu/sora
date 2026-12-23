@@ -165,6 +165,7 @@ Things to know:
     `enable_domain_metrics` and `hash_usernames`, `[server.remote_lookup] remote_tls_verify`, and
     `[server.lookup_cache] enabled` on the server types that use the cache by default;
   - `[[pool]] remote_tls_verify`;
+  - `[database.write]` and `[database.read]` `tls_verify`;
   - `[relay] smtp_tls` and `smtp_tls_verify`;
   - `[tls.letsencrypt] enable_fallback`;
   - `[cluster.affinity] enabled`, and `enabled`, `sync_blocks` and `sync_failure_counts` in
@@ -222,7 +223,7 @@ that cannot be read or parsed has no `[logging]` to follow: that error goes to s
 | An IMAP, POP3 or LMTP server is configured, or an `http_user_api` server with any `[s3]` connection setting, and `[s3] bucket` or `endpoint` is empty, `timeout` is not a duration, only one of `access_key` and `secret_key` is set, or `encrypt = true` and `encryption_key` is missing or not the hex encoding of 32 bytes | `[s3]: bucket is required ...`, `[s3]: endpoint is required ...`, `[s3]: invalid timeout "<value>": ...`, `[s3]: access_key and secret_key must be set together; ...`, `[s3]: encryption_key is required when encrypt = true`, `[s3]: encryption_key must be 64 hex characters (a 32-byte key)` or `[s3]: encryption_key must be 32 bytes (64 hex characters), got <n> bytes` |
 | A server that needs the database is configured and there is no database endpoint (see [section 3](#3-defaults)) | `[database]: server "<name>" (<type>) needs the database, but it is not configured in [database.write] or [database.read]` |
 | A server that needs the database is configured and `[database.read]` has hosts but `[database.write]` has none | `[database.write]: server "<name>" (<type>) needs the database, but [database.write] has no hosts; ...` |
-| A server that needs the database is configured and `[database] migration_timeout` is not a duration, or a `[database.write]` or `[database.read]` endpoint with hosts has a `max_conn_lifetime` or `max_conn_idle_time` that is not a duration, a `port` that is not a number from 1 to 65535 (used by every host entry without a port of its own), or a host entry whose own port is not one | `[database]: invalid migration_timeout "<value>": ...`, `[database.write]: invalid max_conn_lifetime "<value>": ...` (likewise `max_conn_idle_time`, and `[database.read]`), `[database.write]: port number <n> is out of the valid range (1-65535)`, `[database.write]: invalid string for port: "<value>"` or `[database.write]: invalid port "<port>" in host "<host>" (must be 1-65535)` |
+| A server that needs the database is configured and `[database] migration_timeout` is not a duration, or a `[database.write]` or `[database.read]` endpoint with hosts has a `max_conn_lifetime` or `max_conn_idle_time` that is not a duration, a `port` that is not a number from 1 to 65535 (used by every host entry without a port of its own), or a host entry whose own port is not one, or a `tls_ca_file` without verified TLS | `[database]: invalid migration_timeout "<value>": ...`, `[database.write]: invalid max_conn_lifetime "<value>": ...` (likewise `max_conn_idle_time`, and `[database.read]`), `[database.write]: port number <n> is out of the valid range (1-65535)`, `[database.write]: invalid string for port: "<value>"` or `[database.write]: invalid port "<port>" in host "<host>" (must be 1-65535)` |
 | `[cluster] enabled = true` and `addr` is not an IP address other than `0.0.0.0` or `::`, the port (in `addr` or `port`) is above 65535 or negative, or `secret_key` is missing or not the base64 of 32 bytes (see [CLUSTER.md](CLUSTER.md)) | `[cluster]: cluster addr '<host>' must be a specific IP address reachable from other nodes, ...`, `[cluster]: cluster port <n> is not a valid port (0 to 65535)`, `[cluster]: cluster secret_key is required when cluster mode is enabled ...`, `[cluster]: failed to decode cluster secret_key: ...` or `[cluster]: cluster secret_key must be 32 bytes (got <n> bytes)` |
 | `[tls] enabled = true` and `provider` is neither `"file"` nor `"letsencrypt"`; `provider = "file"` without `cert_file` or `key_file`; or `provider = "letsencrypt"` without a `[tls.letsencrypt]` table, `email` or `domains`, with a `storage_provider` other than `"s3"`, a `renew_before` or `sync_interval` that is not a duration, only one of `[tls.letsencrypt.s3] access_key` and `secret_key`, or a `server_side_encryption` and `server_side_encryption_kms_key_id` the store cannot be asked for (see [TLS.md](TLS.md)) | `[tls]: unknown TLS provider: <value> (must be 'file' or 'letsencrypt')`, `[tls]: cert_file and key_file are required for provider='file'`, `[tls]: letsencrypt configuration is required for provider='letsencrypt'`, `[tls]: letsencrypt.email is required`, `[tls]: letsencrypt.domains is required and must not be empty`, `[tls]: only storage_provider='s3' is currently supported for Let's Encrypt`, `[tls]: invalid renew_before duration "<value>": ...` (likewise `sync_interval`) or `[tls]: letsencrypt.s3: ...` |
 | `[servers] trusted_networks` has an entry that is neither an IP address nor a CIDR block | names the invalid entry |
@@ -301,8 +302,8 @@ These conditions only log, and startup continues:
   (lowered to that) or above its `session_memory_limit` (which then is its `APPENDLIMIT`), its
   `command_timeout` is 35 minutes or more (the IMAP library closes idle sessions at 35 minutes), or
   `disabled_caps` or a `client_filters` entry names a capability it cannot withdraw; an
-  `http_user_api` server's `token_duration` is above 7 days (lowered to that); an `http_admin_api`
-  or `http_user_api` server's `allowed_hosts` has an entry that is not an IP address or CIDR; a
+  `http_user_api` server's `token_duration` is above 7 days (lowered to that); an `http_admin_api`,
+  `http_user_api` or `user_api_proxy` server's `allowed_hosts` has an entry that is not an IP address or CIDR; a
   server with `tls = true` sets `tls_cert_file` or `tls_key_file` while `[tls]` is enabled (the
   `[tls]` certificate is used); `[tls.letsencrypt]` has `enable_fallback = false`; `[cluster]`
   `addr` has a port and `port` is also set, `addr` is a loopback address, or `peers` names this node
@@ -416,7 +417,7 @@ Only the settings in this table reload:
 | `lmtp_proxy` | `timeouts.absolute_session_timeout`, `max_message_size` |
 | `http_admin_api` | `api_key`, `read_only_api_key`, `allowed_hosts` |
 | `http_user_api` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
-| `user_api_proxy` | `jwt_secret`, `allowed_origins` |
+| `user_api_proxy` | `jwt_secret`, `allowed_origins`, `allowed_hosts` |
 | `metrics` | nothing |
 
 A server that applied a change logs it, for example `IMAP config reloaded` with the list of updated
@@ -548,6 +549,8 @@ endpoint's value.
 | `password` | string | `""` | |
 | `name` | string | `"sora_mail_db"` | Database name. |
 | `tls` | bool | `false` | Connect with TLS. |
+| `tls_verify` | bool | `true` | With `tls`, check the server's certificate and host name. `false` only encrypts. See [DATABASE.md](DATABASE.md#tls). |
+| `tls_ca_file` | string | system roots | PEM file of CA certificates to verify the server against (private CA, self-signed certificate). Refused without `tls = true` or with `tls_verify = false`. |
 | `max_connections` | integer | `100` | Pool size. |
 | `min_connections` | integer | `0` | Connections opened at startup. |
 | `min_idle_connections` | integer | `5` / `10` | Idle connections kept open. |
@@ -781,8 +784,8 @@ See [CLUSTER.md](CLUSTER.md).
 | `cleanup_interval` | duration | `"1h"` | How often expired affinities are removed. `0` means `1h`; a negative value stops startup. |
 | `cache_path` | string | none | SQLite file that keeps affinities across restarts: a path or an SQLite `file:` URI; an in-memory database is refused. Unset keeps them in memory only. If the file cannot be opened, Sora logs an error and runs without it. |
 
-`[cluster.rate_limit_sync]`, for the `imap_proxy`, `pop3_proxy` and `managesieve_proxy` listeners with
-`auth_rate_limit` enabled ([CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-imap-pop3-and-managesieve-proxies)):
+`[cluster.rate_limit_sync]`, for the `imap_proxy`, `pop3_proxy`, `managesieve_proxy` and
+`user_api_proxy` listeners with `auth_rate_limit` enabled ([CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-of-the-proxies)):
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -1169,10 +1172,10 @@ names it.
 |---|---|---|---|---|
 | `api_key` | string | none | `http_admin_api`, `metrics` | Bearer token. Required for `http_admin_api` (without it the server is skipped). Optional for `metrics`. |
 | `read_only_api_key` | string | none | `http_admin_api` | Optional second key, accepted for `GET` requests only. Same rules as `api_key`; must differ from it. See [ADMIN_API.md](ADMIN_API.md#3-authentication-and-access-control). |
-| `allowed_hosts` | list of strings | empty (any host) | `http_admin_api`, `http_user_api`, `metrics` | IPs or CIDR blocks allowed to connect. |
+| `allowed_hosts` | list of strings | empty (any host) | `http_admin_api`, `http_user_api`, `user_api_proxy`, `metrics` | IPs or CIDR blocks allowed to connect. |
 | `jwt_secret` | string | none | `http_user_api`, `user_api_proxy` | Key that signs and checks JWTs. Without it the server is skipped. |
 | `token_duration` | duration | `"24h"` | `http_user_api` | Token lifetime. Must not be negative. |
-| `token_issuer` | string | `"sora-mail-api"` | `http_user_api` | JWT issuer. |
+| `token_issuer` | string | `"sora-mail-api"`; none on the proxy | `http_user_api`, `user_api_proxy` | JWT issuer. The proxy checks it only when it is set. |
 | `allowed_origins` | list of strings | none | `http_user_api`, `user_api_proxy` | CORS origins. The proxy uses them for the errors it answers itself. |
 
 ### 9.14 Metrics server keys

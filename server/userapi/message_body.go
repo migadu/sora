@@ -196,6 +196,13 @@ func (s *Server) fetchBodyFromS3(ctx context.Context, message *db.DBMessage) ([]
 	if len(data) == 0 {
 		return nil, fmt.Errorf("S3 object %s is empty", key)
 	}
+	if !bodySizeMatches(data, message.Size) {
+		// S3 is the authority and there is no better copy, so the client gets what is
+		// there. It is not cached: the next read would only evict it again.
+		logger.Warn("HTTP Mail API: S3 body size disagrees with the message, not caching it",
+			"name", s.name, "s3_key", key, "fetched", len(data), "expected", message.Size)
+		return data, nil
+	}
 	if s.cache != nil {
 		if err := s.cache.Put(message.ContentHash, data); errors.Is(err, cache.ErrObjectTooLarge) {
 			logger.Debug("HTTP Mail API: message body too large for the cache", "name", s.name, "size", len(data))

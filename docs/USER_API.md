@@ -168,7 +168,7 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 | No header | 401 | `{"error":"Authorization header required"}` |
 | Not `Bearer <token>` | 401 | `{"error":"Authorization header must be 'Bearer <token>'"}` |
 | Bad signature, expired, wrong issuer, not HS256 | 401 | `{"error":"Invalid or expired token"}` |
-| Address unknown, account deleted, or address now on another account | 401 | `{"error":"Invalid or expired token"}` |
+| Address unknown, account deleted, address now on another account, or password changed since the token was issued | 401 | `{"error":"Invalid or expired token"}` |
 | Database error or timeout while checking the account | 503 | `{"error":"Service unavailable"}` |
 
 Every `401` of the API carries the challenge `WWW-Authenticate: Bearer realm="user-api"`
@@ -182,19 +182,21 @@ and its issuer, and then binds the token to an account of its own database:
 
 1. The credential (the token's `email`) must exist, and its account must not be deleted.
 2. The credential must belong to the account in the token's `account_id`.
+3. The credential's password must not have changed since the token was issued: the token's
+   `auth_epoch` must not be older than the credential. A token without that claim is refused.
 
-An account ID means an account only in the database that issued it. Both checks are what keep
+An account ID means an account only in the database that issued it. The first two checks keep
 a token issued by another database (another pool, section 12, with the same `jwt_secret` and
 `token_issuer`) from acting on whichever local account has the same number: a user moved to
 another pool, or whose address was deleted or moved to another account, must log in again.
-The password is not checked here: a token keeps working until it expires even if the password
-is changed in the meantime (3.4).
+The third ends the sessions of whoever knew the old password as soon as it is changed.
 
 This check reads the read pool: a replica when `[database.read]` has one, otherwise the
 primary. Every request makes it, so requests keep working from the replica while the primary
 is down or saturated, as they did before tokens were bound. The price is replica lag: for the
-seconds a replica trails the primary, a token of an account just deleted, moved or given to
-another address is still accepted. That is small next to what the check closes, the rest of
+seconds a replica trails the primary, a token of an account just deleted, moved, or given
+another address or password is still accepted. A token issued with the new password works at
+once, since the server refuses only a token older than the version the replica shows. That is small next to what the check closes, the rest of
 the token's lifetime (up to `token_duration`), and refresh (3.3) makes the same checks on the
 primary. The lookup, retries included, is cut off after 10 seconds, so a database that does
 not answer is a `503` the client receives, well within the server's 30-second write timeout.
@@ -216,9 +218,9 @@ then checks the account, reading from the primary database:
 3. The credential's password must not have changed since the token was issued. A token
    without an `auth_epoch` claim is refused too.
 
-The first two are the checks every request makes (3.2), here read from the primary, since
-renewing a token extends it by a full `token_duration` and a replica may still show the account
-as it was before a revocation; the third is refresh's own.
+These are the checks every request makes (3.2), here read from the primary, since renewing a
+token extends it by a full `token_duration` and a replica may still show the account as it was
+before a revocation.
 
 If all three hold, the answer is a fresh token with a full `token_duration`, in the same shape
 as the login response. Otherwise it is `401 {"error":"Invalid or expired token"}` and the
@@ -238,12 +240,15 @@ Refresh before the token expires; an expired token cannot be refreshed.
 
 Tokens are stateless and cannot be revoked one by one. The limits are:
 
-- An account deletion, or moving the address to another account (or the user to another
-  pool), stops the token at its next request.
-- A password change stops the next refresh. A token already issued stays usable until it
-  expires, so for at most `token_duration` (at most 7 days).
+- An account deletion, moving the address to another account (or the user to another pool),
+  or a password change stops the token at its next request, or, when `[database.read]` has a
+  replica, as soon as the replica has the change (3.2). The client must log in again.
+- Making an address the account's primary one also counts as a new password version of that
+  address, and stops its tokens the same way.
 - Changing `jwt_secret` and reloading invalidates every token at once.
-- A shorter `token_duration` shortens the window, at the cost of more refreshes.
+- A leaked token of an account that nobody changes works until it expires, at most 7 days, and
+  whoever holds it can refresh it. A shorter `token_duration` shortens the life of a token that
+  is not refreshed, at the cost of more refreshes. Changing the password ends both.
 
 ### 3.5 Token contents
 
@@ -253,7 +258,7 @@ The token is a standard JWT signed with HS256. Its claims:
 |---|---|
 | `email` | The address used to sign in, in canonical form (3.1). |
 | `account_id` | The account. Every request acts on this account, once the server has checked that the `email` is its credential (3.2). |
-| `auth_epoch` | The credential's password version at issue time (Unix seconds); used by refresh. |
+| `auth_epoch` | The credential's password version at issue time (Unix seconds). Every request and every refresh compares it with the current version (3.2). |
 | `sub` | The address, again. |
 | `iss` | `token_issuer`. |
 | `iat`, `exp` | Issue and expiry times. |
@@ -264,7 +269,8 @@ from another database is refused, not run as another local account. The one exce
 database that has the same address under the same account ID, such as a clone of the issuing
 database: there the token names the same identity and is accepted. Giving each pool its own
 `token_issuer` closes even that, since a token is then refused by its `iss` before any account
-is looked up (the User API proxy does not check the issuer). Routing (section 12) still sends
+is looked up. (Leave `token_issuer` unset on a User API proxy in front of such pools: it takes
+one issuer, and leaves the check to the backends without it.) Routing (section 12) still sends
 each user to their own pool, where their token works.
 
 ---
@@ -518,9 +524,16 @@ Returns one message object (section 10), with `references`.
 
 Returns everything after the message's header block, with the message's own top-level
 `Content-Type` as the response's content type (`text/plain; charset=utf-8` when the message
-has none). For a simple text message that is the text. For a multipart message it is the whole
-MIME body, boundaries and all; the API does not pick out the text or HTML part. The transfer
-encoding is not undone. To work with parts, fetch `/raw` and parse it.
+has none). For a simple text or HTML message that is the text: a base64 or quoted-printable
+transfer encoding is undone. The character set is not changed; the `Content-Type` names it. A body
+in an unknown or broken encoding is returned as it is stored. For a multipart message it is the whole
+MIME body, boundaries and all, with the encodings of its parts; the API does not pick out the text or
+HTML part. To work with parts, fetch `/raw` and parse it.
+
+The sender chose this content. `/body` and `/raw` answer with
+`Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff`, so a
+browser that renders the response runs no scripts and loads nothing. That does not protect a client
+that puts the HTML into its own page: sanitize it, or show it in a sandboxed `iframe`.
 
 ### 7.4 Get the raw message
 
@@ -873,8 +886,8 @@ remote_use_proxy_protocol = true
    the lookup knows. See [AUTHENTICATION.md](AUTHENTICATION.md#10-authentication-rate-limiting).
 
 2. **Every other request** must carry a valid token, except a CORS preflight (12.3). The proxy
-   checks the signature with its own `jwt_secret` and the expiry (not the issuer; the backend
-   checks that), and routes by the token's `email`. A missing or bad token gets the same `401`
+   checks the signature with its own `jwt_secret` and the expiry, and the issuer when its block
+   sets `token_issuer` (the backend always checks it), and routes by the token's `email`. A missing or bad token gets the same `401`
    from the proxy that a backend would send (12.3).
 3. The backend is chosen by the lookup cache, then the remote lookup (which only routes here:
    it does not check passwords), then the user's pool, then affinity (with `enable_affinity =
@@ -909,6 +922,10 @@ proxy_protocol = true
 The proxy then writes a PROXY protocol v2 header with the client's address on each backend
 connection. With named pools, the pool's own `remote_use_proxy_protocol` decides.
 
+The backend takes every request on a connection for the client the header names, so with
+`remote_use_proxy_protocol` the proxy opens a new backend connection for each request, and
+`remote_tls` adds a TLS handshake to each. Without it, requests share kept-alive connections.
+
 ### 12.3 Errors from the proxy itself
 
 These come from the proxy as `application/json`, before any backend is involved.
@@ -917,7 +934,8 @@ Each body is `{"error":"message"}` with the message below. Set the proxy's
 
 | Status | Body | When |
 |---|---|---|
-| 401 | `Authorization header required`, `Authorization header must be 'Bearer <token>'`, `Invalid or expired token` | Missing, malformed, expired or wrongly signed bearer token. |
+| 403 | `Host not allowed` | The client address is not in the proxy's `allowed_hosts`. Checked first, on every path. |
+| 401 | `Authorization header required`, `Authorization header must be 'Bearer <token>'`, `Invalid or expired token` | Missing, malformed, expired or wrongly signed bearer token, or one of another issuer than `token_issuer`. |
 | 401 | `Invalid or expired token` | A refused refresh token, including one without usable account identity. |
 | 401 | `Invalid credentials` | A login the remote lookup refuses or does not know, or a login the proxy's rate limiter blocks, as described in 12.1. |
 | 413 | `Request body too large` | A login or refresh body over 64 KiB. |
@@ -941,6 +959,8 @@ call the API through the proxy.
 | `type`, `name`, `addr` | required | `user_api_proxy`, a name, the listen address. |
 | `jwt_secret` | none | Must equal the backends' `jwt_secret`. Empty: the proxy is skipped with `User API proxy server enabled but no JWT secret configured - skipping`. Under 32 bytes or the placeholder: Sora refuses to start. Reloaded on SIGHUP, with the same rules as on the backend. |
 | `allowed_origins` | `[]` | CORS origins of the errors the proxy answers itself (12.3); set it to the backends' list. Reloaded on SIGHUP. |
+| `allowed_hosts` | `[]` (everyone) | Client addresses the proxy serves: IP addresses and CIDR blocks. The address is the connecting host, or with `proxy_protocol` the client the header names; `X-Forwarded-For` is not read. Reloaded on SIGHUP. |
+| `token_issuer` | none | The `iss` a token must carry: the backends' `token_issuer` (`"sora-mail-api"` when they set none). Unset, only the backends check it. Leave it unset when the pools' backends have different issuers. |
 | `remote_addrs` | none | Backend `host:port` list. Either this or `[[pool]]` blocks are required. |
 | `remote_port` | none | Port for backends listed without one. |
 | `remote_tls` | `false` | Speak HTTPS to the backends. |
@@ -963,14 +983,12 @@ call the API through the proxy.
 | `[server.lookup_cache]` | off | Caches route lookup answers (a pin, a pool, or "not known") for `positive_ttl`, or `negative_ttl` for "not known". Without the table there is no cache; with it the cache is on unless it sets `enabled = false`. It is never used when the remote lookup URL contains `$ip`, since the answer then depends on the client. Keys and defaults are in [CONFIGURATION.md](CONFIGURATION.md#910-lookup-cache-serverlookup_cache). The proxy checks no passwords, so `positive_revalidation_window` does not apply and is reported with a startup warning. |
 | `[server.auth_rate_limit]` | off | Login rate limiting of every login through the proxy (12.1). The keys are in [AUTHENTICATION.md](AUTHENTICATION.md). Blocked clients show at `GET /admin/auth/blocked?protocol=userapi_proxy`. |
 
-`allowed_hosts`, `token_duration`, `token_issuer`, `max_connections_per_user`,
-`max_connections_per_user_per_ip` and `remote_tls_use_starttls` have no effect on this proxy
-(it speaks plain HTTP or HTTPS to its backends, with no STARTTLS); set in its block, each is
-reported with a startup warning. To restrict which clients reach the proxy, use a firewall or
-the load balancer in front of it. Affinity is
+`token_duration`, `max_connections_per_user`, `max_connections_per_user_per_ip` and
+`remote_tls_use_starttls` have no effect on this proxy (it speaks plain HTTP or HTTPS to its
+backends, with no STARTTLS); set in its block, each is reported with a startup warning. Affinity is
 used when the block sets `enable_affinity = true` and the cluster runs its affinity store
 (`[cluster.affinity] enabled = true`). The proxy's HTTP
-limits are fixed: 30 seconds to read a request and 30 seconds to write a response (from the end
+limits are fixed: 10 seconds for the request headers, 30 seconds to read a request and 30 seconds to write a response (from the end
 of the delay for a login the proxy's rate limit delays), 120 seconds for an idle connection,
 and 15 seconds to finish open requests at shutdown.
 

@@ -94,8 +94,8 @@ func (s *IMAPSession) Search(ctx context.Context, numKind imapserver.NumKind, cr
 	}
 
 	// The configured search_timeout is now automatically applied by the resilient DB layer.
-	// SEARCH only returns UIDs, so we can use a high limit (0 = use default MaxSearchResults)
-	messages, err := s.server.rdb.SearchMessagesWithCriteriaWithRetry(view.context(ctx), selectedMailboxID, selectedMailboxOwnerID, criteria, 0, int(currentNumMessages))
+	// SEARCH only returns UIDs or sequence numbers, so we can use a high limit (0 = use default MaxSearchResults)
+	messages, err := s.server.rdb.SearchMessagesWithCriteriaWithRetry(view.context(ctx), selectedMailboxID, selectedMailboxOwnerID, criteria, 0, int(currentNumMessages), numKind == imapserver.NumKindSeq)
 	if errors.Is(err, db.ErrSearchTooManyResults) {
 		return nil, s.searchResultLimitError("SEARCH", "mailbox", selectedMailboxName, "mailbox_messages", currentNumMessages)
 	}
@@ -158,11 +158,6 @@ func (s *IMAPSession) Search(ctx context.Context, numKind imapserver.NumKind, cr
 				searchData.Count = uint32(len(messages))
 			}
 
-			// Always initialize All as empty set for ESEARCH to work around go-imap encoder bug
-			// The encoder checks if All is nil/empty AFTER writing "ALL", causing parse errors
-			var uids imap.UIDSet
-			var seqNums imap.SeqSet
-
 			if len(messages) > 0 {
 				// Set fields for ESEARCH responses when we have results
 				// Messages are returned in DESC order (newest first) from database
@@ -186,20 +181,11 @@ func (s *IMAPSession) Search(ctx context.Context, numKind imapserver.NumKind, cr
 						searchData.Max = messages[0].Seq
 					}
 				}
-
-				// Populate ALL with actual results
-				for _, msg := range messages {
-					uids.AddNum(msg.UID)
-					seqNums.AddNum(msg.Seq)
-				}
 			}
 
-			// Always set All (even if empty) to ensure go-imap encoder works correctly
-			if numKind == imapserver.NumKindUID {
-				searchData.All = uids
-			} else {
-				searchData.All = seqNums
-			}
+			// Always set All (even if empty) to work around a go-imap encoder bug: it
+			// checks if All is nil/empty AFTER writing "ALL", causing parse errors
+			searchData.All = searchResultSet(messages, numKind)
 
 			// RFC 4731: For ESEARCH, COUNT should be included unless explicitly excluded
 			// The Count field is always set (line 59), but we need to ensure it's included in the response
@@ -217,17 +203,7 @@ func (s *IMAPSession) Search(ctx context.Context, numKind imapserver.NumKind, cr
 			// Note: When empty, we don't set All at all (not even empty sets)
 			// This ensures go-imap outputs "ESEARCH (TAG ...) UID" without the "ALL" keyword
 			if len(messages) > 0 {
-				var uids imap.UIDSet
-				var seqNums imap.SeqSet
-				for _, msg := range messages {
-					uids.AddNum(msg.UID)
-					seqNums.AddNum(msg.Seq)
-				}
-				if numKind == imapserver.NumKindUID {
-					searchData.All = uids
-				} else {
-					searchData.All = seqNums
-				}
+				searchData.All = searchResultSet(messages, numKind)
 			}
 		}
 	}
@@ -240,18 +216,7 @@ func (s *IMAPSession) Search(ctx context.Context, numKind imapserver.NumKind, cr
 		s.DebugLog("standard SEARCH command, preparing untagged SEARCH response")
 
 		if len(messages) > 0 {
-			var uids imap.UIDSet
-			var seqNums imap.SeqSet
-			for _, msg := range messages {
-				uids.AddNum(msg.UID)
-				seqNums.AddNum(msg.Seq)
-			}
-
-			if numKind == imapserver.NumKindUID {
-				searchData.All = uids
-			} else {
-				searchData.All = seqNums
-			}
+			searchData.All = searchResultSet(messages, numKind)
 		}
 	}
 
@@ -267,6 +232,23 @@ func (s *IMAPSession) Search(ctx context.Context, numKind imapserver.NumKind, cr
 	}
 
 	return searchData, nil
+}
+
+// searchResultSet is the set of the messages SEARCH answers with: UIDs for UID SEARCH,
+// for which the messages carry no sequence numbers, otherwise sequence numbers.
+func searchResultSet(messages []db.SearchMessageResult, numKind imapserver.NumKind) imap.NumSet {
+	if numKind == imapserver.NumKindUID {
+		var uids imap.UIDSet
+		for _, msg := range messages {
+			uids.AddNum(msg.UID)
+		}
+		return uids
+	}
+	var seqNums imap.SeqSet
+	for _, msg := range messages {
+		seqNums.AddNum(msg.Seq)
+	}
+	return seqNums
 }
 
 // savedSearchSet is the set a RETURN (SAVE) stores for "$", as UIDs so that it

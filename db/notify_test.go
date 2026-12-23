@@ -129,10 +129,11 @@ func TestMailboxStatsPolling(t *testing.T) {
 	})
 }
 
-// TestModSeqWindowSpansOneWrite: InsertMessage, CopyMessages and MoveMessages
-// measure the destination's highest mod-sequence right before and right after
-// their own change to it, inside their transaction, when the context asks for
-// that mailbox, and leave a window for another mailbox alone.
+// TestModSeqWindowSpansOneWrite: InsertMessage, CopyMessages, MoveMessages and
+// the batch flag updates measure the destination's highest mod-sequence right
+// before and right after their own change to it, inside their transaction, when
+// the context asks for that mailbox, and leave a window for another mailbox
+// alone.
 func TestModSeqWindowSpansOneWrite(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping database integration test in short mode")
@@ -198,6 +199,18 @@ func TestModSeqWindowSpansOneWrite(t *testing.T) {
 			_, err := db.MoveMessages(ctx, tx, &[]imap.UID{sources[1]}, inboxID, destID, accountID, "example.com", "modseqwindow", "test", nil, nil)
 			return err
 		}},
+		{"AddMessageFlagsBatch", func(ctx context.Context, tx pgx.Tx) error {
+			_, err := db.AddMessageFlagsBatch(ctx, tx, []imap.UID{1}, destID, []imap.Flag{imap.FlagSeen})
+			return err
+		}},
+		{"SetMessageFlagsBatch", func(ctx context.Context, tx pgx.Tx) error {
+			_, err := db.SetMessageFlagsBatch(ctx, tx, []imap.UID{1}, destID, []imap.Flag{imap.FlagFlagged})
+			return err
+		}},
+		{"RemoveMessageFlagsBatch", func(ctx context.Context, tx pgx.Tx) error {
+			_, err := db.RemoveMessageFlagsBatch(ctx, tx, []imap.UID{1}, destID, []imap.Flag{imap.FlagFlagged})
+			return err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := getHighestModSeq(t, db, ctx, destID)
@@ -242,41 +255,30 @@ func TestModSeqWindowSpansOneWrite(t *testing.T) {
 		assert.Greater(t, destWin.After, destWin.Before)
 	})
 
-	t.Run("RemoveMessageFlagsBatchChainsWindow", func(t *testing.T) {
-		parent := &ModSeqWindow{MailboxID: destID}
-		wctx := WithModSeqWindow(ctx, parent)
-		destBefore := getHighestModSeq(t, db, ctx, destID)
+	t.Run("RemoveMessageFlagsBatch", func(t *testing.T) {
+		window := &ModSeqWindow{MailboxID: inboxID}
+		wctx := WithModSeqWindow(ctx, window)
 
-		// Copy a message with \Seen into destID, then strip \Seen via ChainModSeqWindow.
-		tx1, err := db.GetWritePool().Begin(ctx)
+		tx, err := db.GetWritePool().Begin(ctx)
 		require.NoError(t, err)
-		defer tx1.Rollback(ctx)
-		srcUID, err := insert(ctx, tx1, inboxID, "INBOX")
+		defer tx.Rollback(ctx)
+		uid, err := insert(ctx, tx, inboxID, "INBOX")
 		require.NoError(t, err)
-		_, _, err = db.AddMessageFlags(ctx, tx1, srcUID, inboxID, []imap.Flag{imap.FlagSeen})
+		_, _, err = db.AddMessageFlags(ctx, tx, uid, inboxID, []imap.Flag{imap.FlagSeen})
 		require.NoError(t, err)
-		require.NoError(t, tx1.Commit(ctx))
+		require.NoError(t, tx.Commit(ctx))
+		before := getHighestModSeq(t, db, ctx, inboxID)
 
-		tx2, err := db.GetWritePool().Begin(ctx)
+		tx, err = db.GetWritePool().Begin(ctx)
 		require.NoError(t, err)
-		defer tx2.Rollback(ctx)
-		uidMap, _, err := db.CopyMessages(wctx, tx2, &[]imap.UID{srcUID}, inboxID, destID, accountID, "example.com", "modseqwindow", "test", nil, nil)
+		defer tx.Rollback(ctx)
+		_, err = db.RemoveMessageFlagsBatch(wctx, tx, []imap.UID{uid}, inboxID, []imap.Flag{imap.FlagSeen})
 		require.NoError(t, err)
-		require.NoError(t, tx2.Commit(ctx))
-		afterCopy := parent.After
-		assert.Greater(t, afterCopy, destBefore)
+		require.NoError(t, tx.Commit(ctx))
 
-		stripCtx, chain := ChainModSeqWindow(wctx, destID)
-		tx3, err := db.GetWritePool().Begin(ctx)
-		require.NoError(t, err)
-		defer tx3.Rollback(ctx)
-		_, err = db.RemoveMessageFlagsBatch(stripCtx, tx3, []imap.UID{uidMap[srcUID]}, destID, []imap.Flag{imap.FlagSeen})
-		require.NoError(t, err)
-		require.NoError(t, tx3.Commit(ctx))
-		chain()
-
-		assert.Equal(t, destBefore, parent.Before)
-		assert.Equal(t, getHighestModSeq(t, db, ctx, destID), parent.After)
-		assert.Greater(t, parent.After, afterCopy)
+		assert.True(t, window.Measured)
+		assert.Equal(t, before, window.Before)
+		assert.Equal(t, getHighestModSeq(t, db, ctx, inboxID), window.After)
+		assert.Greater(t, window.After, before)
 	})
 }

@@ -125,6 +125,23 @@ func (rd *ResilientDatabase) GetCredentialEpochWithRetry(ctx context.Context, ad
 	return res.ID, res.Epoch, nil
 }
 
+// GetCredentialEpochFromReadPoolWithRetry is GetCredentialEpochWithRetry on the read pool,
+// a replica when one is configured. The epoch may trail the primary by the replica's lag.
+func (rd *ResilientDatabase) GetCredentialEpochFromReadPoolWithRetry(ctx context.Context, address string) (accountID int64, epoch time.Time, err error) {
+	op := func(ctx context.Context) (any, error) {
+		id, ep, dbErr := rd.getOperationalDatabaseForOperation(ctx, false).GetCredentialEpoch(ctx, address)
+		if dbErr != nil {
+			return nil, dbErr
+		}
+		accountID, epoch = id, ep
+		return nil, nil
+	}
+	if _, err := rd.executeReadWithRetry(ctx, readRetryConfig, timeoutRead, op, consts.ErrUserNotFound); err != nil {
+		return 0, time.Time{}, err
+	}
+	return accountID, epoch, nil
+}
+
 // GetCredentialForTokenWithRetry retrieves, in one read, the account ID, password hash
 // and password epoch a User API login checks and issues its token with, requiring the
 // account to be active (see db.GetCredentialForToken).

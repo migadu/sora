@@ -386,7 +386,7 @@ func (b *syncBool) Load() bool {
 
 func New(ctx context.Context, path string, batchSize int, concurrency int, maxAttempts int, retryInterval time.Duration, maxStagingSize int64, instanceID string, rdb *resilient.ResilientDatabase, s3 *storage.S3Storage, cache *cache.Cache, errCh chan<- error) (*UploadWorker, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		if err := os.MkdirAll(path, 0755); err != nil {
+		if err := os.MkdirAll(path, 0700); err != nil {
 			return nil, fmt.Errorf("failed to create local path %s: %w", path, err)
 		}
 	}
@@ -407,7 +407,7 @@ func New(ctx context.Context, path string, batchSize int, concurrency int, maxAt
 // a no-op cache are needed.  The caller is responsible for any wrapping it requires.
 func NewWithS3Interface(path string, batchSize int, concurrency int, maxAttempts int, retryInterval time.Duration, maxStagingSize int64, instanceID string, rdb *resilient.ResilientDatabase, s3 UploaderS3, uploaderCache UploaderCache, errCh chan<- error) (*UploadWorker, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		if err := os.MkdirAll(path, 0755); err != nil {
+		if err := os.MkdirAll(path, 0700); err != nil {
 			return nil, fmt.Errorf("failed to create local path %s: %w", path, err)
 		}
 	}
@@ -471,6 +471,8 @@ func (w *UploadWorker) run(ctx context.Context) {
 
 	logger.Info("Uploader: worker processing every 10s, cleanup and monitoring every 5min")
 
+	w.makeStagingPrivate()
+
 	// Beat before the first upload: the spool files this instance is about to own
 	// may only be reaped once it is known to have stopped beating.
 	w.recordHeartbeat(ctx)
@@ -514,6 +516,36 @@ func (w *UploadWorker) run(ctx context.Context) {
 			logger.Debug("Uploader: worker notified")
 			_ = w.processQueue(ctx)
 		}
+	}
+}
+
+// makeStagingPrivate closes the account directories that earlier versions made 0755, with
+// 0644 bodies in them, to other local users. It touches only what Sora made: the
+// directories named by an account ID. The mode of the configured path is the operator's.
+func (w *UploadWorker) makeStagingPrivate() {
+	entries, err := os.ReadDir(w.path)
+	if err != nil {
+		logger.Warn("Uploader: Failed to list the staging directory", "path", w.path, "error", err)
+		return
+	}
+	var failed int
+	var firstErr error
+	for _, entry := range entries {
+		if _, err := strconv.ParseInt(entry.Name(), 10, 64); err != nil || !entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.Mode().Perm()&0077 == 0 {
+			continue
+		}
+		if err := os.Chmod(filepath.Join(w.path, entry.Name()), 0700); err != nil {
+			if failed++; firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if failed > 0 {
+		logger.Warn("Uploader: Failed to make staging directories private; other local users may read staged messages", "path", w.path, "directories", failed, "error", firstErr)
 	}
 }
 
@@ -1269,7 +1301,7 @@ func (w *UploadWorker) StoreLocally(contentHash string, accountID int64, data []
 	// the account's last staged file left, which could land between these two steps
 	// and fail the delivery with ENOENT. An empty directory left behind costs an inode,
 	// and on ext4 (without inline_data) also its one directory block.
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 	if err := w.stageFrom(path, bytes.NewReader(data)); err != nil {
@@ -1306,7 +1338,7 @@ func (w *UploadWorker) LinkStaged(contentHash string, srcAccountID, destAccountI
 		return nil
 	}
 	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0755); err != nil { // never removed once made, see StoreLocally
+	if err := os.MkdirAll(dir, 0700); err != nil { // never removed once made, see StoreLocally
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
@@ -1392,7 +1424,7 @@ func (w *UploadWorker) LinkStagedOrStore(contentHash string, srcAccountID, destA
 // and renames a complete file over <hash>.
 func (w *UploadWorker) stageFrom(path string, r io.Reader) error {
 	tmpPath := fmt.Sprintf("%s.%016x.tmp", path, rand.Uint64())
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create file %s: %w", tmpPath, err)
 	}

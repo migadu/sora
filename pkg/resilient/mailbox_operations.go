@@ -480,18 +480,18 @@ func (rd *ResilientDatabase) GetMessagesByFlagWithRetry(ctx context.Context, mai
 	return result.([]db.Message), nil
 }
 
-func (rd *ResilientDatabase) GetDeletedMessageUIDsAndSeqsWithRetry(ctx context.Context, mailboxID int64, restrict *imap.UIDSet) ([]db.MessageUIDSeq, error) {
+func (rd *ResilientDatabase) GetDeletedMessageUIDsWithRetry(ctx context.Context, mailboxID int64, restrict *imap.UIDSet) ([]imap.UID, error) {
 	op := func(ctx context.Context) (any, error) {
-		return rd.getOperationalDatabaseForOperation(ctx, false).GetDeletedMessageUIDsAndSeqs(ctx, mailboxID, restrict)
+		return rd.getOperationalDatabaseForOperation(ctx, false).GetDeletedMessageUIDs(ctx, mailboxID, restrict)
 	}
 	result, err := rd.executeReadWithRetry(ctx, readRetryConfig, timeoutRead, op)
 	if err != nil {
 		return nil, err
 	}
 	if result == nil {
-		return []db.MessageUIDSeq{}, nil
+		return []imap.UID{}, nil
 	}
-	return result.([]db.MessageUIDSeq), nil
+	return result.([]imap.UID), nil
 }
 
 func (rd *ResilientDatabase) ExpungeMessageUIDsWithRetry(ctx context.Context, mailboxID int64, uids ...imap.UID) (int64, error) {
