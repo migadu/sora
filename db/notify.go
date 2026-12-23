@@ -209,8 +209,9 @@ type modSeqWindowNode struct {
 }
 
 // WithModSeqWindow returns a context in which InsertMessage, CopyMessages,
-// MoveMessages and RemoveMessageFlagsBatch measure w for the changes they make
-// to w.MailboxID. Multiple windows for distinct mailboxes (e.g. a move's source
+// MoveMessages and the batch flag updates (SetMessageFlagsBatch,
+// AddMessageFlagsBatch, RemoveMessageFlagsBatch) measure w for the changes they
+// make to w.MailboxID. Multiple windows for distinct mailboxes (e.g. a move's source
 // and destination) may be attached; for the same mailbox, the innermost wins.
 func WithModSeqWindow(ctx context.Context, w *ModSeqWindow) context.Context {
 	if w == nil {
