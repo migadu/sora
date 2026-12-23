@@ -61,6 +61,9 @@ How access control works ([cmd/sora/metrics_access.go](../cmd/sora/metrics_acces
 The endpoint always speaks plain HTTP. A `tls = true` in the block is ignored with a startup
 warning. If the token has to cross a network you do not trust, put a TLS-terminating proxy in front.
 
+The listener serves at most 100 connections at a time, with at most 16 KiB of request headers;
+further connections wait until one closes. These limits are fixed.
+
 Treat the endpoint as sensitive. With domain metrics on, it shows which domains are active. With
 user metrics on, it can show user names, and with `hash_usernames = false` it shows them in clear
 text.

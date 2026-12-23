@@ -282,6 +282,8 @@ With this provider, Sora starts an HTTP server on `:80` (all addresses; the port
 changed). It answers Let's Encrypt's challenge requests under `/.well-known/acme-challenge/`. Any
 other `GET` or `HEAD` request is redirected to the same URL over `https://`; other methods get
 `400 Use HTTPS`. The log says `Starting HTTP-01 challenge server on :80 for Let's Encrypt`.
+It serves at most 1000 connections at a time, with at most 16 KiB of request headers, and closes a
+connection that is idle for 10 seconds; further connections wait. These limits are fixed.
 
 If Sora cannot bind port 80 (another program has it, or the process lacks the permission to bind a
 port below 1024), it stops with `HTTP-01 challenge server failed: ...`. The shipped systemd unit
