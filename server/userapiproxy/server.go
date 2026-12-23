@@ -23,6 +23,7 @@ import (
 	"github.com/migadu/sora/cluster"
 	"github.com/migadu/sora/config"
 	"github.com/migadu/sora/db"
+	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/logger"
 	"github.com/migadu/sora/pkg/lookupcache"
 	"github.com/migadu/sora/pkg/metrics"
@@ -51,6 +52,7 @@ type JWTClaims struct {
 type reloadableSettings struct {
 	jwtSecret      string   // JWT secret for token validation
 	allowedOrigins []string // CORS policy of the responses the proxy writes itself (writeError)
+	allowedHosts   []string // client addresses served (IPs and CIDRs); empty = every client
 }
 
 // Server represents a User API proxy server
@@ -58,6 +60,7 @@ type Server struct {
 	name                   string
 	hostname               string // labels the metrics, like every other server's hostname
 	addr                   string
+	tokenIssuer            string // required iss claim of a token (token_issuer); empty = left to the backend
 	connManager            *proxy.ConnectionManager
 	remoteUseProxyProtocol bool                     // the server's own PROXY-header setting; a named pool's setting overrides it per route
 	remoteTLS              bool                     // the server's own backend TLS setting; a named pool's setting overrides it per route
@@ -110,7 +113,9 @@ type ServerOptions struct {
 	Pools                    []proxy.PoolSpec // Named backend pools ([[pool]] blocks); when set, RemoteAddrs is unused and each pool brings its own backend-leg settings
 	RemotePort               int              // Default port for backends if not in address
 	JWTSecret                string           // JWT secret for token validation
+	TokenIssuer              string           // Required iss claim of a token (token_issuer); empty = the backend alone checks it
 	AllowedOrigins           []string         // CORS allowed origins (allowed_origins) of the responses the proxy writes itself
+	AllowedHosts             []string         // Client IPs and CIDRs the proxy serves (allowed_hosts); empty = every client
 	TLS                      bool
 	TLSCertFile              string
 	TLSKeyFile               string
@@ -390,6 +395,7 @@ func New(appCtx context.Context, opts ServerOptions) (*Server, error) {
 		name:                   opts.Name,
 		hostname:               hostname,
 		addr:                   opts.Addr,
+		tokenIssuer:            opts.TokenIssuer,
 		connManager:            connManager,
 		remoteUseProxyProtocol: opts.RemoteUseProxyProtocol,
 		remoteTLS:              opts.RemoteTLS,
@@ -415,7 +421,12 @@ func New(appCtx context.Context, opts ServerOptions) (*Server, error) {
 		connReleases:           make(map[net.Conn]func()),
 	}
 	connManager.OnMaintenanceChange(s.closeBackendIdleConnections)
-	s.settings.Store(&reloadableSettings{jwtSecret: opts.JWTSecret, allowedOrigins: opts.AllowedOrigins})
+	s.settings.Store(&reloadableSettings{
+		jwtSecret:      opts.JWTSecret,
+		allowedOrigins: opts.AllowedOrigins,
+		allowedHosts:   opts.AllowedHosts,
+	})
+	warnUnusableAllowedHosts(opts.Name, opts.AllowedHosts)
 	return s, nil
 }
 
@@ -430,12 +441,13 @@ func (s *Server) Start() error {
 
 	// Create HTTP server
 	httpServer := &http.Server{
-		Addr:         s.addr,
-		Handler:      handler,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: writeTimeout,
-		IdleTimeout:  120 * time.Second,
-		ConnState:    s.connStateHandler,
+		Addr:              s.addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second, // slowloris-on-headers defense, as on the User API
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       120 * time.Second,
+		ConnState:         s.connStateHandler,
 	}
 
 	// Note: PROXY protocol is handled by wrapping the listener in Start(),
@@ -537,12 +549,21 @@ func (s *Server) setupHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The client's IP travels with the request: routeUser fills the remote lookup's
 		// $ip with it.
-		r = r.WithContext(context.WithValue(r.Context(), clientIPKey, s.getRealClientIP(r)))
+		clientIP := s.getRealClientIP(r)
+		r = r.WithContext(context.WithValue(r.Context(), clientIPKey, clientIP))
 
 		// Track metrics
 		metrics.ConnectionsTotal.WithLabelValues("userapi_proxy", s.name, s.hostname).Inc()
 		metrics.ConnectionsCurrent.WithLabelValues("userapi_proxy", s.name, s.hostname).Inc()
 		defer metrics.ConnectionsCurrent.WithLabelValues("userapi_proxy", s.name, s.hostname).Dec()
+
+		// allowed_hosts comes before anything else is done for the client, as on the
+		// User API: before its token is looked at, a login counted or a lookup made.
+		if !s.clientAllowed(clientIP) {
+			logger.Debug("User API Proxy: Client not in allowed_hosts", "name", s.name, "ip", clientIP)
+			s.writeError(w, r, "Host not allowed", http.StatusForbidden)
+			return
+		}
 
 		// Fail closed until the backend maintenance list has been read: any backend
 		// might be in maintenance (proxy.Maintenance.Loaded).
@@ -1221,16 +1242,20 @@ func (s *Server) proxyRequest(w http.ResponseWriter, r *http.Request, route back
 
 // validateToken validates a JWT token and returns the claims
 func (s *Server) validateToken(tokenString string) (*JWTClaims, error) {
-	// Pin the algorithm to HS256 and require an exp claim. Issuer validation is left
-	// to the backend (authoritative), which has the configured issuer; the proxy only
-	// validates enough to route.
+	// Pin the algorithm to HS256 and require an exp claim. The backend's issuer check is
+	// the authoritative one, and pools may each have their own issuer, so the proxy
+	// checks it only when its block sets token_issuer.
+	opts := []jwt.ParserOption{jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired()}
+	if s.tokenIssuer != "" {
+		opts = append(opts, jwt.WithIssuer(s.tokenIssuer))
+	}
 	token, err := jwt.ParseWithClaims(tokenString, &JWTClaims{}, func(token *jwt.Token) (any, error) {
 		// Verify signing method
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
 		return []byte(s.settings.Load().jwtSecret), nil
-	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
+	}, opts...)
 
 	if err != nil {
 		return nil, fmt.Errorf("token validation failed: %w", err)
@@ -1304,6 +1329,22 @@ func (s *Server) getRealClientIP(r *http.Request) string {
 	return host
 }
 
+// clientAllowed reports whether allowed_hosts lets clientIP use the proxy: an empty list
+// allows everyone, otherwise an IP or CIDR entry must match. clientIP is the TCP peer, or
+// the client a trusted PROXY header names; no HTTP header is consulted.
+func (s *Server) clientAllowed(clientIP string) bool {
+	allowedHosts := s.settings.Load().allowedHosts
+	return len(allowedHosts) == 0 || helpers.IPInNetworks(net.ParseIP(clientIP), allowedHosts)
+}
+
+// warnUnusableAllowedHosts logs the allowed_hosts entries that are not an IP address
+// or CIDR, when a list is configured (startup) or replaced (reload).
+func warnUnusableAllowedHosts(name string, allowedHosts []string) {
+	for _, entry := range helpers.InvalidNetworkEntries(allowedHosts) {
+		logger.Warn("User API Proxy: allowed_hosts entry is not an IP address or CIDR and matches no client", "name", name, "entry", entry)
+	}
+}
+
 // connStateHandler handles connection state changes for tracking
 func (s *Server) connStateHandler(conn net.Conn, state http.ConnState) {
 	switch state {
@@ -1360,10 +1401,15 @@ func (s *Server) ReloadConfig(cfg config.ServerConfig) error {
 		}
 	}
 	// Reload receives the complete config, so an empty or removed list means what it does
-	// at startup: the proxy's own responses authorize no origin.
+	// at startup: the proxy's own responses authorize no origin, and every host is allowed.
 	if !slices.Equal(cfg.AllowedOrigins, next.allowedOrigins) {
 		next.allowedOrigins = slices.Clone(cfg.AllowedOrigins)
 		reloaded = append(reloaded, "allowed_origins")
+	}
+	if !slices.Equal(cfg.AllowedHosts, next.allowedHosts) {
+		next.allowedHosts = slices.Clone(cfg.AllowedHosts)
+		warnUnusableAllowedHosts(s.name, next.allowedHosts)
+		reloaded = append(reloaded, "allowed_hosts")
 	}
 
 	if len(reloaded) > 0 {

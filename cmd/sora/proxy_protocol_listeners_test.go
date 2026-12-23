@@ -66,6 +66,7 @@ var proxyProtocolListeners = map[string]proxyProtocolListener{
 		configure: func(sc *config.ServerConfig) {
 			withRemoteAddrs(sc)
 			sc.JWTSecret = "test-jwt-secret-0123456789abcdef"
+			sc.AllowedHosts = []string{proxiedClientIP + "/32"}
 		},
 		probe: httpProbe("/user/mailboxes", http.StatusUnauthorized),
 	},
