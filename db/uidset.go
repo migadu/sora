@@ -52,3 +52,13 @@ func resolveUIDSetWildcards(set imap.UIDSet, lastUID imap.UID) imap.UIDSet {
 	}
 	return resolved
 }
+
+// uidSetSpan returns the lowest and highest UID of a non-empty set without wildcards.
+func uidSetSpan(set imap.UIDSet) (lowest, highest imap.UID) {
+	lowest, highest = set[0].Start, set[0].Start
+	for _, r := range set {
+		lowest = min(lowest, r.Start, r.Stop)
+		highest = max(highest, r.Start, r.Stop)
+	}
+	return lowest, highest
+}
