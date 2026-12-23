@@ -987,10 +987,10 @@ func (s *IMAPServer) newSession(conn *imapserver.Conn) (imapserver.Session, *ima
 	// Extract JA4 fingerprint if this is a JA4-enabled TLS connection.
 	// Every wrapper in the chain implements Unwrap(), so a plain walk finds
 	// the SoraConn underneath.
-	var ja4Conn interface{ GetJA4Fingerprint() (string, error) }
+	var ja4Conn ja4Source
 	currentConn := netConn
 	for currentConn != nil {
-		if jc, ok := currentConn.(interface{ GetJA4Fingerprint() (string, error) }); ok {
+		if jc, ok := currentConn.(ja4Source); ok {
 			ja4Conn = jc
 			break
 		}
@@ -1003,10 +1003,9 @@ func (s *IMAPServer) newSession(conn *imapserver.Conn) (imapserver.Session, *ima
 
 	// Priority order for JA4 fingerprint: PROXY v2 TLV > Direct connection unwrapping > ID command
 	if proxyJA4Fingerprint != "" {
-		// Use JA4 from PROXY v2 TLV (highest priority)
-		session.ja4Fingerprint = proxyJA4Fingerprint
-		// Apply filters to sessionCaps BEFORE greeting is sent
-		session.applyCapabilityFilters()
+		// Use JA4 from PROXY v2 TLV (highest priority). This applies filters
+		// to sessionCaps BEFORE greeting is sent
+		session.setJA4Fingerprint(proxyJA4Fingerprint)
 	} else if ja4Conn != nil {
 		// Try to perform TLS handshake explicitly if the method is available
 		// (Some connection types may have already completed the handshake)
@@ -1024,13 +1023,12 @@ func (s *IMAPServer) newSession(conn *imapserver.Conn) (imapserver.Session, *ima
 		fingerprint, err := ja4Conn.GetJA4Fingerprint()
 
 		if err == nil && fingerprint != "" {
-			session.ja4Fingerprint = fingerprint
-			// Apply filters to sessionCaps BEFORE greeting is sent
-			session.applyCapabilityFilters()
+			// Applies filters to sessionCaps BEFORE greeting is sent
+			session.setJA4Fingerprint(fingerprint)
 		} else {
-			// Fingerprint not yet available - store ja4Conn for lazy capture
+			// Fingerprint not yet available - keep ja4Conn for lazy capture
 			// This should be rare since handshake typically completes during accept
-			session.ja4Conn = ja4Conn
+			session.pendingJA4.Store(&ja4Conn)
 		}
 	}
 
