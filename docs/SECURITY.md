@@ -621,8 +621,8 @@ same key on every node. Details are in [STORAGE.md](STORAGE.md).
 | `max_connections_per_ip` on IMAP, POP3 and ManageSieve proxies | Across the cluster, through gossip. Per listener without `[cluster]`. |
 | `max_connections_per_user`, `..._per_user_per_ip` on proxies | Across the cluster, through gossip. Not enforced without `[cluster]`. |
 | `max_connections_per_user`, `..._per_user_per_ip` on backends | Per listener. |
-| Authentication rate limits on IMAP, POP3 and ManageSieve proxies | Tier 2 blocks, Tier 2 counts and the name statistics across the cluster, through gossip, as `[cluster.rate_limit_sync]` says; Tier 1 blocks per listener. Per listener without `[cluster]`. |
-| Authentication rate limits on backends, the User API and the User API proxy | Per listener. |
+| Authentication rate limits on IMAP, POP3, ManageSieve and User API proxies | Tier 2 blocks, Tier 2 counts and the name statistics across the cluster, through gossip, as `[cluster.rate_limit_sync]` says; Tier 1 blocks per listener. Per listener without `[cluster]`. |
+| Authentication rate limits on backends and the User API | Per listener. |
 | Search rate limit | Per account in each IMAP listener of each node. |
 | Session memory, error counts, timeouts | Per connection. |
 | Lookup caches | Per listener. An account's entries are dropped on every node within about 5 seconds of a change to its password, credentials or status, and after a kick ([AUTHENTICATION.md](AUTHENTICATION.md#12-cached-logins-and-password-changes)). |

@@ -2693,6 +2693,8 @@ func startDynamicUserAPIProxyServer(ctx context.Context, deps *serverDependencie
 		LookupCache:              serverConfig.LookupCache,
 		AffinityManager:          userAPIProxyAffinity,
 		AuthRateLimit:            authRateLimit,
+		ClusterManager:           deps.clusterManager,
+		ClusterRateLimitSync:     deps.config.Cluster.RateLimitSync,
 		ProxyProtocol:            serverConfig.ProxyProtocol,
 		ProxyProtocolTimeout:     serverConfig.GetProxyProtocolTimeoutWithDefault(),
 		RemoteUseProxyProtocol:   serverConfig.RemoteUseProxyProtocol,

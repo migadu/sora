@@ -19,15 +19,15 @@ import (
 	"github.com/migadu/sora/server/adminapi"
 )
 
-// limitsTestNode is one cluster node running an IMAP proxy started the way main
-// starts it, from the node's own dependencies.
+// limitsTestNode is one cluster node running a proxy started the way main starts it,
+// from the node's own dependencies.
 type limitsTestNode struct {
 	cluster *cluster.Manager
 	addr    string
 }
 
-// startLimitsTestCluster starts two cluster members on loopback, each running an
-// IMAP proxy (configured by cfgA and cfgB), and waits until both see each other.
+// startLimitsTestCluster starts two cluster members on loopback, each running the
+// proxy cfgA and cfgB describe, and waits until both see each other.
 func startLimitsTestCluster(t *testing.T, cfgA, cfgB config.ServerConfig) (a, b limitsTestNode) {
 	t.Helper()
 
@@ -73,7 +73,8 @@ func limitsTestGossipAddr(t *testing.T, mgr *cluster.Manager) string {
 	return ""
 }
 
-// startLimitsTestProxy runs startDynamicIMAPProxyServer for one node. The node's
+// startLimitsTestProxy runs main's start function for serverCfg's type (imap_proxy or
+// user_api_proxy) for one node. The node's
 // configuration is the server default with [cluster] enabled and nothing else
 // said about rate_limit_sync, which is how most cluster configs read.
 func startLimitsTestProxy(t *testing.T, mgr *cluster.Manager, serverCfg config.ServerConfig) string {
@@ -104,7 +105,11 @@ func startLimitsTestProxy(t *testing.T, mgr *cluster.Manager, serverCfg config.S
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errChan := make(chan error, 1)
-	deps.serverManager.Go(func() { startDynamicIMAPProxyServer(ctx, deps, serverCfg, errChan) })
+	start := startDynamicIMAPProxyServer
+	if serverCfg.Type == "user_api_proxy" {
+		start = startDynamicUserAPIProxyServer
+	}
+	deps.serverManager.Go(func() { start(ctx, deps, serverCfg, errChan) })
 	t.Cleanup(func() {
 		cancel()
 		deps.serverManager.Wait()
@@ -114,7 +119,7 @@ func startLimitsTestProxy(t *testing.T, mgr *cluster.Manager, serverCfg config.S
 	for {
 		select {
 		case err := <-errChan:
-			t.Fatalf("IMAP proxy on %s: %v", mgr.GetNodeID(), err)
+			t.Fatalf("%s on %s: %v", serverCfg.Type, mgr.GetNodeID(), err)
 		default:
 		}
 		if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
@@ -124,7 +129,7 @@ func startLimitsTestProxy(t *testing.T, mgr *cluster.Manager, serverCfg config.S
 			return addr
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("IMAP proxy on %s did not start listening on %s", mgr.GetNodeID(), addr)
+			t.Fatalf("%s on %s did not start listening on %s", serverCfg.Type, mgr.GetNodeID(), addr)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -264,6 +269,67 @@ func TestClusterProxyAuthBlockIsClusterWide(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("node B still lets the address node A blocked log in (last attempt %s)", user)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// TestClusterUserAPIProxyAuthBlockIsClusterWide is the same for the User API proxy, whose
+// limiter stayed on its own node: an attacker had max_attempts_per_ip on each of them.
+func TestClusterUserAPIProxyAuthBlockIsClusterWide(t *testing.T) {
+	var looked sync.Map
+	lookup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		looked.Store(r.URL.Query().Get("email"), true)
+		http.NotFound(w, r)
+	}))
+	defer lookup.Close()
+
+	rateLimit := server.DefaultAuthRateLimiterConfig()
+	rateLimit.Enabled = true
+	rateLimit.MaxAttemptsPerIPUsername = 0
+	rateLimit.MaxAttemptsPerIP = 2
+	rateLimit.DelayStartThreshold = 100
+	cfgA := limitsTestProxyConfig()
+	cfgA.Type, cfgA.Name = "user_api_proxy", "user-api-proxy"
+	cfgA.JWTSecret = "cluster-user-api-proxy-test-secret"
+	cfgA.AuthRateLimit = &rateLimit
+	cfgA.RemoteLookup = &config.RemoteLookupConfig{Enabled: true, URL: lookup.URL + "/lookup?email=$email"}
+	rateLimitB := rateLimit
+	rateLimitB.MaxAttemptsPerIP = 1000 // only node A's block can refuse the address on node B
+	cfgB := cfgA
+	cfgB.AuthRateLimit = &rateLimitB
+	a, b := startLimitsTestCluster(t, cfgA, cfgB)
+
+	attempt := 0
+	login := func(addr string) (reachedLookup bool) {
+		t.Helper()
+		attempt++
+		user := fmt.Sprintf("user%d@example.com", attempt)
+		body := fmt.Sprintf(`{"email":%q,"password":"wrong-password"}`, user)
+		resp, err := http.Post("http://"+addr+"/user/auth/login", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("login at %s: %v", addr, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("login at %s: status %d, want 401", addr, resp.StatusCode)
+		}
+		_, reachedLookup = looked.Load(user)
+		return reachedLookup
+	}
+
+	for range rateLimit.MaxAttemptsPerIP {
+		if !login(a.addr) {
+			t.Fatal("node A refused a login before the address had failed")
+		}
+	}
+	if login(a.addr) {
+		t.Fatalf("node A let a login through after %d failures from the address", rateLimit.MaxAttemptsPerIP)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for login(b.addr) {
+		if time.Now().After(deadline) {
+			t.Fatal("node B still lets the address node A blocked log in")
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
