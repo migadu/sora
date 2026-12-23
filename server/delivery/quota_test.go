@@ -29,7 +29,7 @@ func TestAdmitSieveCopiesWithoutQuery(t *testing.T) {
 		"node without its database": {nil, 5000, twoCopies},
 	} {
 		t.Run(name, func(t *testing.T) {
-			admitted, err := AdmitSieveCopies(context.Background(), tt.rdb, config.SharedMailboxesConfig{}, 1, tt.size, 100, tt.result)
+			admitted, err := AdmitSieveCopies(context.Background(), tt.rdb, config.SharedMailboxesConfig{}, 1, tt.size, 100, tt.result, false)
 			if err != nil || admitted != 100 {
 				t.Errorf("got %d, %v, want 100 admitted as before", admitted, err)
 			}

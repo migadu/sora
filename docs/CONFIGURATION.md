@@ -877,7 +877,8 @@ With `enforce = true`:
 
 A delivery needs room for everything it stores: every copy the recipient's Sieve script files, and
 the header fields it adds. If there is none, no copy is stored, and no vacation reply or redirect is
-sent.
+sent. A message that is only redirected needs no room, unless the redirect fails: it is kept in INBOX
+then.
 
 What counts is the quota of the account that owns the mailbox. COPY and MOVE between an account's
 own mailboxes always work, because many clients delete a message by copying it to Trash. Imports

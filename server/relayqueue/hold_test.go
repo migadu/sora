@@ -155,7 +155,7 @@ func TestHoldCommitFailureRemovesMessage(t *testing.T) {
 
 // TestHoldCommitFailsWhenBodyMissing: if pending/<id>.msg was unlinked while the hold was
 // open, commit must fail and clean up pending/<id>.held instead of renaming it to a
-// bodiless pending/<id>.json (which would make a RedirectOnly delivery skip its INBOX
+// bodiless pending/<id>.json (which would make a redirect-only delivery skip its INBOX
 // fallback and return 250 OK for a message AcquireNext can never read).
 func TestHoldCommitFailsWhenBodyMissing(t *testing.T) {
 	q, err := NewDiskQueue(t.TempDir(), 10, nil)

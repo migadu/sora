@@ -233,6 +233,80 @@ func TestLMTP_StorageQuotaRefusesBeforeVacationReply(t *testing.T) {
 	}
 }
 
+// A redirect that fails keeps the message in INBOX, which takes room as any other copy does,
+// with the header fields the script added. A refusal sends no vacation reply.
+func TestLMTP_StorageQuotaCountsFailedRedirect(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+	rdb := common.SetupTestDatabase(t)
+	ctx := context.Background()
+	rdb.SetQuotaEnforcement(true)
+	const target = "fwd@example.org"
+	script := `require ["editheader","vacation"]; vacation :days 1 "I am away."; ` +
+		strings.Repeat(`addheader "X-Quota" "`+strings.Repeat("x", 700)+`"; `, 4) + `redirect "` + target + `";`
+
+	for _, tt := range []struct {
+		name   string
+		refuse string // when the relay queue refuses the redirect
+		limit  int64
+		want   string
+		relay  string // what goes to the relay
+		stored bool
+	}{
+		{"refused at hold without room", "hold", 4096, "452 4.2.2", "", false},
+		{"refused at commit without room", "commit", 4096, "452 4.2.2", "", false},
+		{"refused at hold with room", "hold", 16384, "250", "vacation", true},
+		{"refused at commit with room", "commit", 16384, "250", "vacation", true},
+		{"relayed without room", "", 4096, "250", "redirect vacation", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			account := common.CreateTestAccount(t, rdb)
+			accountID, err := rdb.GetAccountIDByAddressWithRetry(ctx, account.Email)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rdb.SetAccountStorageQuotaWithRetry(ctx, account.Email, &tt.limit); err != nil {
+				t.Fatal(err)
+			}
+			setActiveSieveScript(t, rdb, accountID, script)
+			captured := &captureRelayQueue{}
+			opts := lmtpserver.LMTPServerOptions{RelayQueue: captured,
+				SieveExtensions: sieveengine.EffectiveExtensions(append(slices.Clone(sieveengine.DefaultSieveExtensions), "editheader"))}
+			switch tt.refuse {
+			case "hold":
+				refusing := &refusingRelayQueue{refuse: target}
+				captured, opts.RelayQueue = &refusing.captureRelayQueue, refusing
+			case "commit":
+				refusing := &commitRefusingRelayQueue{refuse: target}
+				captured, opts.RelayQueue = &refusing.captureRelayQueue, refusing
+			}
+			addr, _ := startTestLMTPServerWithOptions(t, rdb, opts)
+
+			const sender = "sender@example.com"
+			reply := deliverLMTPRaw(t, addr, sender, account.Email, strings.Join([]string{
+				"From: " + sender, "To: " + account.Email, "Subject: quota",
+				fmt.Sprintf("Message-ID: <%d@example.com>", common.GetTimestamp()), "", strings.Repeat("x", 2500)}, "\r\n"))
+			if !strings.HasPrefix(reply, tt.want) {
+				t.Errorf("reply %q, want %s", reply, tt.want)
+			}
+			var relayed []string
+			for _, item := range captured.items() {
+				relayed = append(relayed, item.msgType)
+			}
+			slices.Sort(relayed)
+			if got := strings.Join(relayed, " "); got != tt.relay {
+				t.Errorf("sent to the relay: %q, want %q", got, tt.relay)
+			}
+			quota, err := rdb.GetAccountQuotaByEmailWithRetry(ctx, account.Email)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored := quota.StorageUsed > 0; stored != tt.stored {
+				t.Errorf("%d bytes stored, want stored=%v", quota.StorageUsed, tt.stored)
+			}
+		})
+	}
+}
+
 // Two shared mailboxes of one owner, who has room for one copy only: the second copy is kept
 // in the recipient's INBOX, and counts towards their quota.
 func TestLMTP_FileintoTwoSharedMailboxesOfOneOwner(t *testing.T) {

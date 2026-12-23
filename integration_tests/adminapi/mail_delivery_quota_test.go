@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/migadu/sora/integration_tests/common"
+	"github.com/migadu/sora/server/adminapi"
 	"github.com/migadu/sora/server/sieveengine"
 )
 
@@ -102,5 +103,84 @@ func TestAdminAPI_DeliverMail_StorageQuotaCountsWhatSieveStores(t *testing.T) {
 				t.Errorf("%s, limit %d: quota %+v, %v", name, tt.limit, quota, err)
 			}
 		}
+	}
+}
+
+// failingRedirectQueue takes a vacation reply, but refuses a redirect when it is to be held
+// ("hold") or, as the disk queue does when its rename fails, only on commit ("commit").
+type failingRedirectQueue struct {
+	captureRelayQueue
+	refuse string
+}
+
+func (q *failingRedirectQueue) Hold(from, to, messageType string, messageBytes []byte) (func() error, func(), error) {
+	err := fmt.Errorf("relay queue refused %s", to)
+	switch q.refuse {
+	case "hold":
+		return nil, nil, err
+	case "commit":
+		return func() error { return err }, func() {}, nil
+	}
+	return q.captureRelayQueue.Hold(from, to, messageType, messageBytes)
+}
+
+// A redirect that fails keeps the message in INBOX, which takes room as any other copy does,
+// with the header fields the script added. A refusal sends no vacation reply.
+func TestAdminAPI_DeliverMail_StorageQuotaCountsFailedRedirect(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+	ctx := context.Background()
+	script := `require ["editheader","vacation"]; vacation :days 1 "I am away."; ` +
+		strings.Repeat(`addheader "X-Quota" "`+strings.Repeat("x", 700)+`"; `, 4) + `redirect "fwd@example.org";`
+
+	for _, tt := range []struct {
+		name   string
+		refuse string // when the relay queue refuses the redirect
+		limit  int64
+		want   int
+		relay  string // what goes to the relay
+		stored bool
+	}{
+		{"refused at hold without room", "hold", 4096, http.StatusServiceUnavailable, "", false},
+		{"refused at commit without room", "commit", 4096, http.StatusServiceUnavailable, "", false},
+		{"refused at hold with room", "hold", 16384, http.StatusOK, "vacation", true},
+		{"refused at commit with room", "commit", 16384, http.StatusOK, "vacation", true},
+		{"relayed without room", "", 4096, http.StatusOK, "redirect vacation", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			queue := &failingRedirectQueue{refuse: tt.refuse}
+			server, _ := setupHTTPAPIServerWithOptions(t, func(o *adminapi.ServerOptions) {
+				o.RelayQueue = queue
+				o.SieveExtensions = append(slices.Clone(sieveengine.DefaultSieveExtensions), "editheader")
+			})
+			defer server.Close()
+			server.rdb.SetQuotaEnforcement(true)
+			email := fmt.Sprintf("apiquota-redirect-%d@example.com", time.Now().UnixNano())
+			createDeliveryAccount(t, server, email)
+			if err := server.rdb.SetAccountStorageQuotaWithRetry(ctx, email, &tt.limit); err != nil {
+				t.Fatal(err)
+			}
+			setActiveScript(t, server, email, script)
+
+			resp, body := server.makeRequest(t, "POST", "/admin/mail/deliver", map[string]any{
+				"recipients": []string{email},
+				"from":       "sender@example.com",
+				"message":    "From: sender@example.com\r\nTo: " + email + "\r\nSubject: quota\r\n\r\n" + strings.Repeat("x", 2500) + "\r\n",
+			})
+			if resp.StatusCode != tt.want {
+				t.Errorf("%d %s, want %d", resp.StatusCode, body, tt.want)
+			}
+			relayed := queue.enqueued()
+			slices.Sort(relayed)
+			if got := strings.Join(relayed, " "); got != tt.relay {
+				t.Errorf("sent to the relay: %q, want %q", got, tt.relay)
+			}
+			quota, err := server.rdb.GetAccountQuotaByEmailWithRetry(ctx, email)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored := quota.StorageUsed > 0; stored != tt.stored {
+				t.Errorf("%d bytes stored, want stored=%v", quota.StorageUsed, tt.stored)
+			}
+		})
 	}
 }

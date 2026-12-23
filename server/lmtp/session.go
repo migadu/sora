@@ -855,17 +855,14 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 		}
 	}
 
-	// Room for every copy the script stores, with its header edits.
-	admittedSize, quotaErr := delivery.AdmitSieveCopies(readCtx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(),
-		int64(len(fullMessageBytes)), admittedSize, result)
-	if quotaErr != nil {
-		return quotaRefusal(quotaErr)
-	}
-
 	// The vacation reply goes out whatever happens to the message (RFC 5230 §4.7),
 	// a discarded one included, and after the header edits, which it has to see
-	// (RFC 5293 §7).
-	if result.Vacation != nil {
+	// (RFC 5293 §7). It waits until the storage quota has room for what is stored: a
+	// refused message comes back, and the script runs again.
+	sendVacation := func() {
+		if result.Vacation == nil {
+			return
+		}
 		if err := s.handleVacationResponse(readCtx, *result.Vacation, messageContent); err != nil {
 			s.DebugLog("error handling vacation response", "error", err)
 			// Continue processing even if vacation response fails
@@ -876,6 +873,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	// it before the body is staged for upload, where the abandoned file would sit
 	// until the orphan sweep and count against the staging limit.
 	if result.Action == sieveengine.ActionDiscard {
+		sendVacation()
 		s.InfoLog("sieve message discarded")
 		recordMetrics("success")
 		return nil
@@ -909,18 +907,26 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	}.Hold(ctx, result)
 	defer abortRedirects()
 	redirectFailed := !allHeld
-	destinations := result.Destinations(redirectFailed)
-	if len(destinations) == 0 {
+	if len(result.Destinations(redirectFailed)) == 0 {
 		// A redirect without :copy, every target held: there is nothing to store.
 		if commitRedirects() {
+			sendVacation()
 			s.DebugLog("redirect without :copy - skipping local delivery")
 			recordMetrics("success")
 			return nil
 		}
 		// A target the queue did not take after all: keep the message.
 		redirectFailed = true
-		destinations = result.Destinations(true)
 	}
+
+	// Room for every copy this delivery stores, with the script's header edits, now that
+	// a failed redirect is known.
+	admittedSize, quotaErr := delivery.AdmitSieveCopies(readCtx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(),
+		int64(len(fullMessageBytes)), admittedSize, result, redirectFailed)
+	if quotaErr != nil {
+		return quotaRefusal(quotaErr)
+	}
+	sendVacation()
 
 	// The trace headers and header edits above can take a message read at
 	// max_message_size past what the database stores: refuse it as too large here

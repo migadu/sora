@@ -64,15 +64,19 @@ func (b *copyBudget) admit(ctx context.Context, admitted int64) (int64, error) {
 
 // AdmitSieveCopies returns consts.ErrQuotaExceeded if the recipient accountID has no room for
 // all the copies that result stores of a message of size bytes, header edits included.
-// Delivery calls it before anything leaves, such as a vacation reply, and before any copy is
-// stored: the sender tries a refused message again.
+// Delivery calls it before the vacation reply goes out and before any copy is stored: the
+// sender tries a refused message again.
+//
+// redirectFailed is that of sieveengine.Result.Destinations: a message that could not be
+// redirected may be kept in INBOX. Delivery must know it by then, so it holds the redirects
+// first, and hands them over first when nothing else is to be stored.
 //
 // admitted is what the recipient is known to have room for: the size the message arrived
 // with, which is checked before the script runs. The amount returned replaces it, for
 // ResolveSieveDestinations. A delivery that stores no more than that costs no query, nor does
 // any when quotas are not enforced. No mailbox is created here.
-func AdmitSieveCopies(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID, size, admitted int64, result sieveengine.Result) (int64, error) {
-	destinations := result.Destinations(false)
+func AdmitSieveCopies(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID, size, admitted int64, result sieveengine.Result, redirectFailed bool) (int64, error) {
+	destinations := result.Destinations(redirectFailed)
 	if !rdb.QuotaEnforced() || int64(len(destinations))*size <= admitted {
 		return admitted, nil
 	}

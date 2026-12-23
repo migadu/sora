@@ -297,6 +297,11 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		)
 		if outcome != nil {
 			defer d.freeMemory(outcome.memoryCharged)
+			if outcome.AbortRedirect != nil {
+				// A delivery that fails is retried by its caller, which holds the
+				// redirects again: drop the ones this attempt has not handed over.
+				defer outcome.AbortRedirect()
+			}
 		}
 		if err != nil {
 			result.ErrorMessage = fmt.Sprintf("Sieve execution error: %v", err)
@@ -315,21 +320,7 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 			return result, nil
 		}
 
-		if outcome.AbortRedirect != nil {
-			// A delivery that fails is retried by its caller, which holds the
-			// redirects again: drop the ones this attempt has not handed over.
-			defer outcome.AbortRedirect()
-		}
-		if outcome.RedirectOnly {
-			if outcome.Redirect() {
-				result.Discarded = true
-				result.Success = true
-				return result, nil
-			}
-		} else {
-			relayAfterStore = outcome.Redirect
-		}
-
+		relayAfterStore = outcome.Redirect
 		mailboxName = outcome.MailboxName
 		copies = outcome.Copies
 		resolveDestinations = outcome.resolveDestinations
