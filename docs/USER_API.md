@@ -524,9 +524,16 @@ Returns one message object (section 10), with `references`.
 
 Returns everything after the message's header block, with the message's own top-level
 `Content-Type` as the response's content type (`text/plain; charset=utf-8` when the message
-has none). For a simple text message that is the text. For a multipart message it is the whole
-MIME body, boundaries and all; the API does not pick out the text or HTML part. The transfer
-encoding is not undone. To work with parts, fetch `/raw` and parse it.
+has none). For a simple text or HTML message that is the text: a base64 or quoted-printable
+transfer encoding is undone. The character set is not changed; the `Content-Type` names it. A body
+in an unknown or broken encoding is returned as it is stored. For a multipart message it is the whole
+MIME body, boundaries and all, with the encodings of its parts; the API does not pick out the text or
+HTML part. To work with parts, fetch `/raw` and parse it.
+
+The sender chose this content. `/body` and `/raw` answer with
+`Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff`, so a
+browser that renders the response runs no scripts and loads nothing. That does not protect a client
+that puts the HTML into its own page: sanitize it, or show it in a sandboxed `iframe`.
 
 ### 7.4 Get the raw message
 
