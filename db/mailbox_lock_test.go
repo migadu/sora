@@ -3,6 +3,7 @@ package db
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -30,19 +31,74 @@ func TestLockMailboxMetricCardinalityIsBounded(t *testing.T) {
 	}
 }
 
-// TestLockMailboxStripesAreReused ensures the mutex table has a fixed size:
-// mailbox IDs one full stripe span apart must share a mutex.
-func TestLockMailboxStripesAreReused(t *testing.T) {
+// TestLockMailboxKeepsNoUnusedLocks ensures the lock table does not grow with the
+// number of mailboxes: a lock goes with its last user, and not before.
+func TestLockMailboxKeepsNoUnusedLocks(t *testing.T) {
 	db := &Database{}
 
-	if a, b := db.mailboxMutex(7), db.mailboxMutex(7+mailboxLockStripes); a != b {
-		t.Fatalf("mailbox IDs %d and %d map to different mutexes (%p, %p); the mutex table is not bounded",
-			7, 7+mailboxLockStripes, a, b)
+	unlockFirst := db.LockMailbox(7)
+	second := make(chan func())
+	go func() { second <- db.LockMailbox(7) }()
+	waitForLockUsers(t, db, 7, 2)
+
+	unlockFirst()
+	unlockSecond := <-second
+	if got := lockUsers(db, 7); got != 1 {
+		t.Fatalf("mailbox 7 has %d lock users while its second holder holds it, want 1", got)
+	}
+	unlockSecond()
+
+	for id := int64(1); id <= 1000; id++ {
+		db.LockMailbox(id)()
+	}
+	if len(db.mailboxLocks) != 0 {
+		t.Fatalf("%d locks are kept with no user", len(db.mailboxLocks))
 	}
 }
 
-// TestLockMailboxSerializesSameMailbox ensures striping did not weaken the
-// per-mailbox exclusion the lock exists for.
+// TestLockMailboxDoesNotBlockOtherMailboxes ensures that a held lock, which an insert
+// keeps while it waits to be retried, stalls its own mailbox only. The locks used to be a
+// table of 1024, indexed by the mailbox ID modulo its size.
+func TestLockMailboxDoesNotBlockOtherMailboxes(t *testing.T) {
+	db := &Database{}
+	defer db.LockMailbox(1)()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for id := int64(2); id <= 4096; id++ {
+			db.LockMailbox(id)()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("another mailbox waits for the lock of mailbox 1")
+	}
+}
+
+func lockUsers(db *Database, mailboxID int64) int {
+	db.mailboxLocksMu.Lock()
+	defer db.mailboxLocksMu.Unlock()
+	if lock := db.mailboxLocks[mailboxID]; lock != nil {
+		return lock.users
+	}
+	return 0
+}
+
+func waitForLockUsers(t *testing.T, db *Database, mailboxID int64, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for lockUsers(db, mailboxID) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("mailbox %d has %d lock users, want %d", mailboxID, lockUsers(db, mailboxID), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestLockMailboxSerializesSameMailbox ensures the per-mailbox exclusion the
+// lock exists for, also while its table entry comes and goes.
 func TestLockMailboxSerializesSameMailbox(t *testing.T) {
 	db := &Database{}
 
@@ -64,6 +120,9 @@ func TestLockMailboxSerializesSameMailbox(t *testing.T) {
 	}
 	wg.Wait()
 
+	if len(db.mailboxLocks) != 0 {
+		t.Errorf("%d locks are kept with no user", len(db.mailboxLocks))
+	}
 	if counter != goroutines*increments {
 		t.Fatalf("counter = %d, want %d: LockMailbox did not serialize access to the same mailbox", counter, goroutines*increments)
 	}
