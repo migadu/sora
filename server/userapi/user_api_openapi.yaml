@@ -524,12 +524,15 @@ paths:
         - Messages
       summary: Get message body
       description: |
-        Everything after the message's header block, as stored. The response's
+        Everything after the message's header block. The response's
         Content-Type is the message's own top-level Content-Type
         (`text/plain; charset=utf-8` when the message has none). For a multipart
         message this is the whole MIME body, boundaries and all: no text or HTML part
-        is picked out. The Content-Transfer-Encoding is not undone. To work with
-        parts, fetch /messages/{id}/raw and parse it.
+        is picked out, and the parts keep their transfer encodings. Otherwise a base64
+        or quoted-printable Content-Transfer-Encoding is undone; a body in an unknown
+        or broken encoding is returned as stored. To work with parts, fetch
+        /messages/{id}/raw and parse it. The content is the sender's: sanitize HTML
+        before putting it into a page.
       operationId: getMessageBody
       security:
         - bearerAuth: []
