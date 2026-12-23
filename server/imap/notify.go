@@ -195,7 +195,7 @@ type notifyOwnMessages struct {
 	uids      imap.UIDSet
 }
 
-// beginOwnMessages is called by APPEND, COPY, MOVE and RENAME INBOX before
+// beginOwnMessages is called by APPEND, COPY and MOVE before
 // they add messages to mailboxID, and the write runs in the context it
 // returns. When a NOTIFY watch would report the new messages, the write is
 // announced to the watch, and the returned function, which the caller must
