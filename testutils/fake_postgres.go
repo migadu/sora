@@ -1,6 +1,7 @@
 package testutils
 
 import (
+	"crypto/tls"
 	"net"
 	"testing"
 	"time"
@@ -25,10 +26,22 @@ type FakePostgres struct {
 	Host   string // 127.0.0.1
 	Port   int
 	logins chan PostgresLogin
+	tls    *tls.Config // nil refuses a TLS request
 }
 
 // StartFakePostgres starts a FakePostgres for the duration of t.
 func StartFakePostgres(t *testing.T) *FakePostgres {
+	t.Helper()
+	return startFakePostgres(t, nil)
+}
+
+// StartFakePostgresTLS starts a FakePostgres that accepts TLS with cert.
+func StartFakePostgresTLS(t *testing.T, cert tls.Certificate) *FakePostgres {
+	t.Helper()
+	return startFakePostgres(t, &tls.Config{Certificates: []tls.Certificate{cert}})
+}
+
+func startFakePostgres(t *testing.T, tlsConfig *tls.Config) *FakePostgres {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -42,6 +55,7 @@ func StartFakePostgres(t *testing.T) *FakePostgres {
 		Host:   addr.IP.String(),
 		Port:   addr.Port,
 		logins: make(chan PostgresLogin, 64),
+		tls:    tlsConfig,
 	}
 	go func() {
 		for {
@@ -65,8 +79,16 @@ func (fp *FakePostgres) serve(conn net.Conn) {
 		return
 	}
 	if _, ok := msg.(*pgproto3.SSLRequest); ok {
-		if _, err := conn.Write([]byte("N")); err != nil {
-			return
+		if fp.tls == nil {
+			if _, err := conn.Write([]byte("N")); err != nil {
+				return
+			}
+		} else {
+			if _, err := conn.Write([]byte("S")); err != nil {
+				return
+			}
+			tlsConn := tls.Server(conn, fp.tls)
+			conn, backend = tlsConn, pgproto3.NewBackend(tlsConn, tlsConn)
 		}
 		if msg, err = backend.ReceiveStartupMessage(); err != nil {
 			return

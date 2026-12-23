@@ -94,6 +94,9 @@ user = "postgres"             # Database username for authentication.
 password = ""                 # Database user password. Leave empty for no password.
 name = "sora_mail_db"         # Database name to connect to.
 tls = false                   # Enable TLS/SSL for database connection. Recommended for remote connections.
+                              # The server's certificate and host name are verified.
+# tls_ca_file = "/etc/sora/db-ca.pem" # PEM file of the CA that signed it (private CA, self-signed). Default: system roots.
+# tls_verify = false          # Encrypt only and accept any certificate. Default: true.
 
 # --- WRITE DATABASE CONNECTION POOL SETTINGS ---
 # Fine-tune write database connection management for optimal performance.
@@ -123,7 +126,7 @@ port = 5432                   # Database port for read operations.
 user = "postgres"             # Database username for read operations.
 password = ""                 # Database user password for read operations.
 name = "sora_mail_db"         # Database name for read operations (typically same as write).
-tls = false                   # Enable TLS/SSL for read database connections.
+tls = false                   # Enable TLS/SSL for read database connections. tls_ca_file and tls_verify as above.
 
 # --- READ DATABASE CONNECTION POOL SETTINGS ---
 # Fine-tune read database connection management for optimal performance.
