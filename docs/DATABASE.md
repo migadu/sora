@@ -290,9 +290,10 @@ connections.
 ### Mailbox-level queueing
 
 Before it takes a connection to insert a message (delivery, `APPEND`, import), a Sora process
-makes other inserts into the same mailbox wait in memory (1024 stripes, keyed by mailbox ID). Many
-deliveries to one mailbox then wait in Sora, not holding connections from the pool. This applies
-within one process only. The wait is measured in `sora_go_mailbox_lock_wait_seconds`.
+makes other inserts into the same mailbox wait in memory. Many deliveries to one mailbox then wait in
+Sora, not holding connections from the pool. An insert that failed and is tried again keeps the others
+waiting until it is done. Inserts into other mailboxes do not wait. This applies within one process
+only. The wait is measured in `sora_go_mailbox_lock_wait_seconds`.
 
 ---
 
