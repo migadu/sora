@@ -27,6 +27,11 @@ func (rd *ResilientDatabase) SetQuotaEnforcement(enforce bool) {
 	rd.quotaEnforced = enforce
 }
 
+// QuotaEnforced reports whether CheckQuotaWithRetry refuses anything.
+func (rd *ResilientDatabase) QuotaEnforced() bool {
+	return rd != nil && rd.quotaEnforced
+}
+
 // CheckQuotaWithRetry returns consts.ErrQuotaExceeded if a message of size bytes would take
 // accountID over its storage limit. With enforcement off, the default, or without a
 // database, it returns nil without a query.
@@ -34,7 +39,7 @@ func (rd *ResilientDatabase) SetQuotaEnforcement(enforce bool) {
 // The limit is a soft one: the check and the insert are separate, so messages that arrive
 // at the same time can together take the account somewhat over it.
 func (rd *ResilientDatabase) CheckQuotaWithRetry(ctx context.Context, accountID, size int64) error {
-	if rd == nil || !rd.quotaEnforced {
+	if !rd.QuotaEnforced() {
 		return nil
 	}
 	quota, err := rd.GetAccountQuotaWithRetry(ctx, accountID)

@@ -674,8 +674,8 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	}
 
 	// Storage quota ([quota] enforce), now that the size is known. Before Sieve for the
-	// same reason as above.
-	if quotaErr := s.backend.rdb.CheckQuotaWithRetry(readCtx, s.AccountID(), int64(len(fullMessageBytes))); quotaErr != nil {
+	// same reason as above. What the script adds is checked when it has run.
+	quotaRefusal := func(quotaErr error) error {
 		recordMetrics("failure")
 		if errors.Is(quotaErr, consts.ErrQuotaExceeded) {
 			s.InfoLog("message refused: over the recipient's storage quota", "size", len(fullMessageBytes))
@@ -683,6 +683,10 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 		}
 		s.WarnLog("failed to check the recipient's storage quota", "error", quotaErr)
 		return s.InternalError("failed to check the recipient's storage quota")
+	}
+	admittedSize := int64(len(fullMessageBytes))
+	if quotaErr := s.backend.rdb.CheckQuotaWithRetry(readCtx, s.AccountID(), admittedSize); quotaErr != nil {
+		return quotaRefusal(quotaErr)
 	}
 
 	activeScript, err := s.backend.rdb.GetActiveScriptWithRetry(readCtx, s.AccountID())
@@ -849,6 +853,13 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 			messageContent = reparsed
 			s.DebugLog("message headers updated after edits", "content_hash", contentHash)
 		}
+	}
+
+	// Room for every copy the script stores, with its header edits.
+	admittedSize, quotaErr := delivery.AdmitSieveCopies(readCtx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(),
+		int64(len(fullMessageBytes)), admittedSize, result)
+	if quotaErr != nil {
+		return quotaRefusal(quotaErr)
 	}
 
 	// The vacation reply goes out whatever happens to the message (RFC 5230 §4.7),
@@ -1085,9 +1096,12 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 		recordMetrics("failure")
 		return s.saveFailedReply(mailbox, err)
 	}
-	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), int64(len(fullMessageBytes)), result, redirectFailed, "lmtp", func(format string, args ...any) {
+	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), int64(len(fullMessageBytes)), admittedSize, result, redirectFailed, "lmtp", func(format string, args ...any) {
 		s.WarnLog(fmt.Sprintf(format, args...))
 	})
+	if errors.Is(resolveErr, consts.ErrQuotaExceeded) {
+		return quotaRefusal(resolveErr)
+	}
 	if resolveErr != nil {
 		return handleStoreError(resolveErr, "")
 	}

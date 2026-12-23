@@ -137,6 +137,10 @@ func CheckStorableSize(size int) error {
 // (limits.delivery_memory_limit) cannot hold.
 const deliveryMemoryMessage = "Delivery memory limit reached, try again later"
 
+// mailboxFullMessage is the reply text of a delivery the recipient's storage quota has no
+// room for ([quota] enforce).
+const mailboxFullMessage = "Mailbox full (storage quota exceeded)"
+
 // freeMemory gives back n bytes charged to the delivery memory budget.
 func (d *DeliveryContext) freeMemory(n int64) {
 	if d.Memory != nil && n > 0 {
@@ -255,7 +259,7 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 	// Storage quota ([quota] enforce), before Sieve for the same reason.
 	if err := d.RDB.CheckQuotaWithRetry(context.WithValue(d.Ctx, consts.UseMasterDBKey, true), recipient.AccountID, int64(len(messageBytes))); err != nil {
 		if errors.Is(err, consts.ErrQuotaExceeded) {
-			result.ErrorMessage = "Mailbox full (storage quota exceeded)"
+			result.ErrorMessage = mailboxFullMessage
 			return result, err
 		}
 		result.ErrorMessage = "Failed to check the storage quota"
@@ -298,6 +302,9 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 			result.ErrorMessage = fmt.Sprintf("Sieve execution error: %v", err)
 			if errors.Is(err, server.ErrMemoryBudgetExhausted) {
 				result.ErrorMessage = deliveryMemoryMessage
+			}
+			if errors.Is(err, consts.ErrQuotaExceeded) {
+				result.ErrorMessage = mailboxFullMessage
 			}
 			return result, err
 		}
@@ -408,6 +415,9 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		if err != nil {
 			err = fmt.Errorf("failed to resolve Sieve destinations: %w", err)
 			result.ErrorMessage = err.Error()
+			if errors.Is(err, consts.ErrQuotaExceeded) {
+				result.ErrorMessage = mailboxFullMessage
+			}
 			return result, err
 		}
 		if len(destinations) == 0 {
@@ -725,7 +735,7 @@ func (d *DeliveryContext) createMissingMailbox(ctx context.Context, recipient Re
 func (d *DeliveryContext) resolveOwnedTarget(ctx context.Context, recipient RecipientInfo, mailboxName, contentHash string, messageBytes []byte, target *db.DBMailbox) (mailbox *db.DBMailbox, destAccountID int64, destS3Domain, destS3Localpart string, err error) {
 	mailbox = target
 	if mailbox == nil {
-		mailbox, err = resolveFileintoMailbox(ctx, d.RDB, d.SharedMailboxes, recipient.AccountID, int64(len(messageBytes)), mailboxName, false, d.Logger.Log)
+		mailbox, err = resolveFileintoMailbox(ctx, d.RDB, d.SharedMailboxes, recipient.AccountID, newCopyBudget(d.RDB, recipient.AccountID, int64(len(messageBytes))), mailboxName, false, d.Logger.Log)
 		if err != nil {
 			return nil, 0, "", "", err
 		}

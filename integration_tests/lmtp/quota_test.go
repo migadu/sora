@@ -5,10 +5,14 @@ package lmtp_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/migadu/go-imap/imapclient"
 	"github.com/migadu/sora/integration_tests/common"
+	lmtpserver "github.com/migadu/sora/server/lmtp"
+	"github.com/migadu/sora/server/sieveengine"
 )
 
 // quotaDelivery runs one LMTP transaction and returns the first refusal, or the reply to
@@ -131,5 +135,153 @@ func TestLMTP_FileintoSharedMailboxOverOwnersQuota(t *testing.T) {
 		if n := countInMailbox(t, rdb, accountID, "INBOX"); n != tt.recipient {
 			t.Errorf("owner's quota %v: %d messages in the recipient's INBOX, want %d", tt.quota, n, tt.recipient)
 		}
+	}
+}
+
+// One delivery can take more than the size of the message as it arrived: a script stores
+// several copies, and adds header fields. All of it has to fit, or nothing is stored.
+func TestLMTP_StorageQuotaCountsWhatSieveStores(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+	longHeaders := strings.Repeat(`addheader "X-Quota" "`+strings.Repeat("x", 700)+`"; `, 4)
+	const bodySize = 2500 // about 2860 bytes with the header
+	for name, tt := range map[string]struct {
+		script        string
+		limit         int64
+		inbox, folder int // copies stored; none is a refusal
+	}{
+		"no room for the second copy":        {`require ["fileinto","copy","mailbox"]; fileinto :copy :create "Quota";`, 4096, 0, 0},
+		"room for both copies":               {`require ["fileinto","copy","mailbox"]; fileinto :copy :create "Quota";`, 8192, 1, 1},
+		"one mailbox under several names":    {`require ["fileinto","mailbox"]; fileinto :create "Quota"; fileinto :create "quota";`, 4096, 0, 1},
+		"INBOX in place of missing folders":  {`require ["fileinto"]; fileinto "Missing"; fileinto "Gone"; keep;`, 4096, 1, 0},
+		"no room for the added header":       {`require ["editheader"]; ` + longHeaders + `keep;`, 4096, 0, 0},
+		"room for the added header":          {`require ["editheader"]; ` + longHeaders + `keep;`, 8192, 1, 0},
+		"no room for two copies with header": {`require ["editheader","fileinto","copy","mailbox"]; ` + longHeaders + `fileinto :copy :create "Quota";`, 8192, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rdb := common.SetupTestDatabase(t)
+			account := common.CreateTestAccount(t, rdb)
+			ctx := context.Background()
+			accountID, err := rdb.GetAccountIDByAddressWithRetry(ctx, account.Email)
+			if err != nil {
+				t.Fatal(err)
+			}
+			setActiveSieveScript(t, rdb, accountID, tt.script)
+			rdb.SetQuotaEnforcement(true)
+			if err := rdb.SetAccountStorageQuotaWithRetry(ctx, account.Email, &tt.limit); err != nil {
+				t.Fatal(err)
+			}
+			addr, _ := startTestLMTPServerWithOptions(t, rdb, lmtpserver.LMTPServerOptions{
+				SieveExtensions: sieveengine.EffectiveExtensions(append(slices.Clone(sieveengine.DefaultSieveExtensions), "editheader"))})
+
+			want := "250"
+			if tt.inbox+tt.folder == 0 {
+				want = "452 4.2.2"
+			}
+			if reply := quotaDelivery(t, addr, account.Email, bodySize); !strings.HasPrefix(reply, want) {
+				t.Errorf("reply %q, want %s", reply, want)
+			}
+			inbox, folder := countInMailbox(t, rdb, accountID, "INBOX"), countInMailbox(t, rdb, accountID, "Quota")
+			if inbox != tt.inbox || folder != tt.folder {
+				t.Errorf("%d copies in INBOX and %d in the folder, want %d and %d", inbox, folder, tt.inbox, tt.folder)
+			}
+			if quota, err := rdb.GetAccountQuotaWithRetry(ctx, accountID); err != nil || quota.StorageUsed > tt.limit {
+				t.Errorf("quota %+v (%v), limit %d", quota, err, tt.limit)
+			}
+			if want == "452 4.2.2" && len(ownMailboxNames(t, rdb, accountID, "Quota")) != 0 {
+				t.Error("a refused delivery created a mailbox")
+			}
+		})
+	}
+}
+
+// The sender tries a refused message again, and the script runs again: a refusal must not
+// have sent a vacation reply.
+func TestLMTP_StorageQuotaRefusesBeforeVacationReply(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+	rdb := common.SetupTestDatabase(t)
+	account := common.CreateTestAccount(t, rdb)
+	ctx := context.Background()
+	accountID, err := rdb.GetAccountIDByAddressWithRetry(ctx, account.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setActiveSieveScript(t, rdb, accountID, `require ["vacation","fileinto","copy","mailbox"]; vacation :days 1 "I am away."; fileinto :copy :create "Quota";`)
+	rdb.SetQuotaEnforcement(true)
+	relay := &captureRelayQueue{}
+	addr, _ := startTestLMTPServerWithOptions(t, rdb, lmtpserver.LMTPServerOptions{RelayQueue: relay})
+	for _, tt := range []struct {
+		limit   int64
+		want    string
+		replies int
+	}{
+		{4096, "452 4.2.2", 0},
+		{8192, "250", 1},
+	} {
+		if err := rdb.SetAccountStorageQuotaWithRetry(ctx, account.Email, &tt.limit); err != nil {
+			t.Fatal(err)
+		}
+		const sender = "sender@example.com"
+		reply := deliverLMTPRaw(t, addr, sender, account.Email, strings.Join([]string{
+			"From: " + sender, "To: " + account.Email, "Subject: quota",
+			fmt.Sprintf("Message-ID: <%d@example.com>", common.GetTimestamp()), "", strings.Repeat("x", 2500)}, "\r\n"))
+		if !strings.HasPrefix(reply, tt.want) {
+			t.Errorf("limit %d: reply %q, want %s", tt.limit, reply, tt.want)
+		}
+		if n := len(relay.items()); n != tt.replies {
+			t.Errorf("limit %d: %d replies sent, want %d", tt.limit, n, tt.replies)
+		}
+	}
+}
+
+// Two shared mailboxes of one owner, who has room for one copy only: the second copy is kept
+// in the recipient's INBOX, and counts towards their quota.
+func TestLMTP_FileintoTwoSharedMailboxesOfOneOwner(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+	imapSrv, account := common.SetupIMAPServer(t)
+	defer imapSrv.Close()
+	rdb := imapSrv.ResilientDB
+	ctx := context.Background()
+	accountID, err := rdb.GetAccountIDByAddressWithRetry(ctx, account.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := fmt.Sprintf("Shared/QuotaA-%d", common.GetTimestamp())
+	second := fmt.Sprintf("Shared/QuotaB-%d", common.GetTimestamp())
+	ownerID := createSharedMailbox(t, imapSrv, account.Email, first, "lri")
+	owner, err := rdb.GetPrimaryEmailForAccountWithRetry(ctx, ownerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := imapclient.DialInsecure(imapSrv.Address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Login(owner.FullAddress(), "owner-pass-123").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(second, nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Logout()
+	if err := rdb.GrantMailboxAccessByIdentifierWithRetry(ctx, ownerID, account.Email, second, "lri"); err != nil {
+		t.Fatal(err)
+	}
+	setActiveSieveScript(t, rdb, accountID, fmt.Sprintf("require \"fileinto\"; fileinto %q; fileinto %q;", first, second))
+
+	rdb.SetQuotaEnforcement(true)
+	addr := startTestLMTPServer(t, rdb)
+	setQuota := func(account int64, quota int64) {
+		t.Helper()
+		if _, err := rdb.ExecWithRetry(ctx, "UPDATE accounts SET storage_quota = $2 WHERE id = $1", account, quota); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setQuota(ownerID, 4096)
+	if reply := quotaDelivery(t, addr, account.Email, 2500); !strings.HasPrefix(reply, "250") {
+		t.Fatalf("delivery refused: %q", reply)
+	}
+	a, b, inbox := countInMailbox(t, rdb, ownerID, first), countInMailbox(t, rdb, ownerID, second), countInMailbox(t, rdb, accountID, "INBOX")
+	if a != 1 || b != 0 || inbox != 1 {
+		t.Errorf("%d and %d copies in the shared mailboxes and %d in INBOX, want 1, 0 and 1", a, b, inbox)
 	}
 }

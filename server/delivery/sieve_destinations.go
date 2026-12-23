@@ -33,9 +33,14 @@ type ResolvedSieveDestination struct {
 // ResolveSieveDestinations runs after size checks and body staging. Complete all
 // requested :create actions first, then group actual mailbox IDs (including ACL
 // and missing-target fallbacks), retaining the last explicit action's flags.
-// size is that of the message, which a shared mailbox's owner must have room for.
+//
+// size is that of the message, header edits included. Every distinct mailbox takes that much
+// of its owner's storage quota: consts.ErrQuotaExceeded, before anything is stored, means that
+// the recipient has no room for all the copies in their mailboxes. admitted is the amount
+// they are known to have room for (AdmitSieveCopies).
+//
 // protocol is the delivery's metrics label ("lmtp", "http_delivery").
-func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID, size int64, result sieveengine.Result, redirectFailed bool, protocol string, log func(string, ...any)) ([]ResolvedSieveDestination, error) {
+func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID, size, admitted int64, result sieveengine.Result, redirectFailed bool, protocol string, log func(string, ...any)) ([]ResolvedSieveDestination, error) {
 	ctx = context.WithValue(ctx, consts.UseMasterDBKey, true)
 	// capped holds the :create targets refused at the mailbox cap, by the name the
 	// copy is resolved under below. Their copy goes to INBOX; the refusal was logged
@@ -45,7 +50,7 @@ func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatab
 		if normalized, err := helpers.MailboxNameToCreate(name); err == nil {
 			name = normalized
 		}
-		_, err := resolveFileintoMailbox(ctx, rdb, shared, accountID, size, name, true, log)
+		_, err := resolveFileintoMailbox(ctx, rdb, shared, accountID, nil, name, true, log)
 		if errors.Is(err, consts.ErrMailboxLimitReached) {
 			noteFileintoCreateCapped(protocol, name, err, log)
 			capped[name] = true
@@ -55,15 +60,16 @@ func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatab
 			return nil, err
 		}
 	}
+	budget := newCopyBudget(rdb, accountID, size)
 	targets := make(map[string]*db.DBMailbox)
 	dests, err := result.DestinationsByKey(redirectFailed, func(name string, _ bool) (string, error) {
 		target := targets[name]
 		if target == nil {
 			var err error
 			if capped[name] {
-				target, err = rdb.GetMailboxByNameWithRetry(ctx, accountID, consts.MailboxInbox)
+				target, err = keepInInbox(ctx, rdb, accountID, budget)
 			} else {
-				target, err = resolveFileintoMailbox(ctx, rdb, shared, accountID, size, name, false, log)
+				target, err = resolveFileintoMailbox(ctx, rdb, shared, accountID, budget, name, false, log)
 			}
 			if err != nil {
 				return "", err
@@ -73,6 +79,9 @@ func ResolveSieveDestinations(ctx context.Context, rdb *resilient.ResilientDatab
 		return fmt.Sprintf("%d:%d", target.AccountID, target.ID), nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	if _, err := budget.admit(ctx, admitted); err != nil {
 		return nil, err
 	}
 	resolved := make([]ResolvedSieveDestination, len(dests))
@@ -98,10 +107,10 @@ func noteFileintoCreateCapped(protocol, name string, err error, log func(string,
 // consts.ErrMailboxLimitReached, neither logged nor resolved to INBOX: the caller
 // counts and logs it (noteFileintoCreateCapped) and falls back itself.
 //
-// A mailbox whose owner has no room for the message (size, [quota] enforce) is as
-// unavailable as one without the insert right: the recipient has room, and must not lose
+// The copy is counted in budget. A shared mailbox whose owner has no room for it ([quota]
+// enforce) is as unavailable as one without the insert right: the recipient must not lose
 // mail over somebody else's quota.
-func resolveFileintoMailbox(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID, size int64, name string, create bool, log func(string, ...any)) (*db.DBMailbox, error) {
+func resolveFileintoMailbox(ctx context.Context, rdb *resilient.ResilientDatabase, shared config.SharedMailboxesConfig, accountID int64, budget *copyBudget, name string, create bool, log func(string, ...any)) (*db.DBMailbox, error) {
 	mailbox, err := FileintoTarget(ctx, rdb, shared, accountID, name)
 	if errors.Is(err, consts.ErrMailboxNotFound) && create && !shared.InNamespace(name) {
 		mailbox, err = rdb.GetOrCreateMailboxByNameCappedWithRetry(ctx, accountID, name, MaxMailboxesForFileintoCreate)
@@ -123,8 +132,8 @@ func resolveFileintoMailbox(ctx context.Context, rdb *resilient.ResilientDatabas
 			err = consts.ErrMailboxNotFound
 		}
 	}
-	if err == nil && mailbox.AccountID != accountID && !create {
-		if quotaErr := rdb.CheckQuotaWithRetry(ctx, mailbox.AccountID, size); errors.Is(quotaErr, consts.ErrQuotaExceeded) {
+	if err == nil {
+		if quotaErr := budget.take(ctx, mailbox); errors.Is(quotaErr, consts.ErrQuotaExceeded) {
 			reason = quotaErr
 			err = consts.ErrMailboxNotFound
 		} else if quotaErr != nil {
@@ -135,7 +144,16 @@ func resolveFileintoMailbox(ctx context.Context, rdb *resilient.ResilientDatabas
 		if log != nil {
 			log("Sieve fileinto %q is unavailable or has no insert right; keeping in INBOX (err=%v)", name, reason)
 		}
-		return rdb.GetMailboxByNameWithRetry(ctx, accountID, consts.MailboxInbox)
+		return keepInInbox(ctx, rdb, accountID, budget)
 	}
 	return mailbox, nil
+}
+
+// keepInInbox returns the recipient's INBOX, with the copy counted in budget.
+func keepInInbox(ctx context.Context, rdb *resilient.ResilientDatabase, accountID int64, budget *copyBudget) (*db.DBMailbox, error) {
+	inbox, err := rdb.GetMailboxByNameWithRetry(ctx, accountID, consts.MailboxInbox)
+	if err != nil {
+		return nil, err
+	}
+	return inbox, budget.take(ctx, inbox)
 }

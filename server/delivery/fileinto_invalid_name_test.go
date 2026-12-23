@@ -95,7 +95,7 @@ func TestFileintoNeverResolvesToMailboxWithInvalidName(t *testing.T) {
 					}
 				}
 				var lines []string
-				dests, err := ResolveSieveDestinations(ctx, rdb, shared, accountID, 1, result, false, "lmtp",
+				dests, err := ResolveSieveDestinations(ctx, rdb, shared, accountID, 1, 1, result, false, "lmtp",
 					func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) })
 				if err != nil {
 					t.Fatalf("ResolveSieveDestinations(create=%v): %v", create, err)

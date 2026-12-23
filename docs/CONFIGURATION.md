@@ -870,7 +870,11 @@ With `enforce = true`:
 | LMTP | `452 4.2.2 Mailbox full`, at RCPT if the limit is reached already, else after DATA. The MTA retries. |
 | `POST /admin/mail/deliver` | The recipient fails with `Mailbox full (storage quota exceeded)`, and the request with `503` if it has no other recipient. |
 | IMAP APPEND, and COPY or MOVE into another account's mailbox | `NO [OVERQUOTA] Storage quota exceeded` |
-| Sieve `fileinto` into a shared mailbox | The message is kept in the recipient's INBOX if the owner of the shared mailbox has no room. |
+| Sieve `fileinto` into a shared mailbox | The copy is kept in the recipient's INBOX if the owner of the shared mailbox has no room for it. |
+
+A delivery needs room for everything it stores: every copy the recipient's Sieve script files, and
+the header fields it adds. If there is none, no copy is stored, and no vacation reply or redirect is
+sent.
 
 What counts is the quota of the account that owns the mailbox. COPY and MOVE between an account's
 own mailboxes always work, because many clients delete a message by copying it to Trash. Imports

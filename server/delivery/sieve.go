@@ -303,6 +303,14 @@ func (s *StandardSieveExecutor) ExecuteSieve(ctx context.Context, recipient Reci
 		}
 	}
 
+	// Room for every copy, with the header edits ([quota] enforce). The caller has checked
+	// the message as it arrived.
+	admitted, err := AdmitSieveCopies(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID,
+		int64(len(outcome.MessageBytes)), int64(len(fullMessageBytes)), result)
+	if err != nil {
+		return outcome, fmt.Errorf("storage quota: %w", err)
+	}
+
 	// The vacation reply goes out whatever happens to the message (RFC 5230 §4.7), and
 	// after the header edits, which it has to see (RFC 5293 §7).
 	if result.Vacation != nil && s.VacationHandler != nil && recipient.FromAddress != nil {
@@ -365,7 +373,7 @@ func (s *StandardSieveExecutor) ExecuteSieve(ctx context.Context, recipient Reci
 		outcome.Copies = append(outcome.Copies, SieveCopy{Mailbox: dest.Mailbox, Flags: helpers.SanitizeFlags(helpers.StringsToFlags(dest.Flags))})
 	}
 	outcome.resolveDestinations = func(ctx context.Context) ([]SieveCopy, error) {
-		destinations, err := ResolveSieveDestinations(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID, int64(len(outcome.MessageBytes)), result, !allHeld, s.DeliveryCtx.MetricsLabel, s.DeliveryCtx.Logger.Log)
+		destinations, err := ResolveSieveDestinations(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID, int64(len(outcome.MessageBytes)), admitted, result, !allHeld, s.DeliveryCtx.MetricsLabel, s.DeliveryCtx.Logger.Log)
 		if err != nil {
 			return nil, err
 		}
