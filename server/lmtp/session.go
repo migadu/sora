@@ -330,6 +330,25 @@ func (s *LMTPSession) Rcpt(ctx context.Context, to string, opts *smtp.RcptOption
 		}
 	}
 
+	// A full mailbox ([quota] enforce) is refused before the message is sent. DATA checks
+	// again with its size.
+	if err := s.backend.rdb.CheckQuotaWithRetry(readCtx, AccountID, 1); err != nil {
+		recordMetrics("failure")
+		if errors.Is(err, consts.ErrQuotaExceeded) {
+			s.InfoLog("recipient refused: storage quota used up", "recipient_account_id", AccountID)
+			return mailboxFullReply()
+		}
+		if reply := s.rcptContextError(ctx, err, "storage quota check"); reply != nil {
+			return reply
+		}
+		s.WarnLog("failed to check the recipient's storage quota", "recipient_account_id", AccountID, "error", err)
+		return &smtp.SMTPError{
+			Code:         451,
+			EnhancedCode: smtp.EnhancedCode{4, 4, 3},
+			Message:      "Temporary failure, please try again later",
+		}
+	}
+
 	// Acquire write lock to update User
 	acquired, release := s.mutexHelper.AcquireWriteLockWithTimeout(ctx)
 	if !acquired {
@@ -652,6 +671,18 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	readCtx := ctx
 	if s.useMasterDB {
 		readCtx = context.WithValue(ctx, consts.UseMasterDBKey, true)
+	}
+
+	// Storage quota ([quota] enforce), now that the size is known. Before Sieve for the
+	// same reason as above.
+	if quotaErr := s.backend.rdb.CheckQuotaWithRetry(readCtx, s.AccountID(), int64(len(fullMessageBytes))); quotaErr != nil {
+		recordMetrics("failure")
+		if errors.Is(quotaErr, consts.ErrQuotaExceeded) {
+			s.InfoLog("message refused: over the recipient's storage quota", "size", len(fullMessageBytes))
+			return mailboxFullReply()
+		}
+		s.WarnLog("failed to check the recipient's storage quota", "error", quotaErr)
+		return s.InternalError("failed to check the recipient's storage quota")
 	}
 
 	activeScript, err := s.backend.rdb.GetActiveScriptWithRetry(readCtx, s.AccountID())
@@ -1054,7 +1085,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 		recordMetrics("failure")
 		return s.saveFailedReply(mailbox, err)
 	}
-	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), result, redirectFailed, "lmtp", func(format string, args ...any) {
+	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), int64(len(fullMessageBytes)), result, redirectFailed, "lmtp", func(format string, args ...any) {
 		s.WarnLog(fmt.Sprintf(format, args...))
 	})
 	if resolveErr != nil {
@@ -1231,6 +1262,17 @@ func spoolFullReply(err error) *smtp.SMTPError {
 		Code:         452,
 		EnhancedCode: smtp.EnhancedCode{4, 3, 1},
 		Message:      "Insufficient system storage, please try again later",
+	}
+}
+
+// mailboxFullReply refuses a message for a recipient over their storage quota ([quota]
+// enforce). It is temporary, as RFC 3463 says of X.2.2: the MTA keeps the message queued, so
+// it still arrives if the recipient makes room.
+func mailboxFullReply() *smtp.SMTPError {
+	return &smtp.SMTPError{
+		Code:         452,
+		EnhancedCode: smtp.EnhancedCode{4, 2, 2},
+		Message:      "Mailbox full",
 	}
 }
 

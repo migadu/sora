@@ -848,10 +848,14 @@ default_rights = "lrswipkxtea"   # Default ACL rights for shared mailbox creator
 #   PUT /admin/accounts/{email}/quota  {"storage_quota": 10737418240}  (bytes; null = unlimited)
 # This section only gives the limit an account is created with (Admin API or
 # sora-admin accounts create). Changing it never changes existing accounts.
-# The limit is reported, not enforced: IMAP does not refuse APPEND/COPY/MOVE over it.
+# By default the limit is only reported. With enforce = true, a message that would take the
+# account over it is refused: LMTP "452 4.2.2 Mailbox full" (the MTA retries), a 503 from
+# HTTP delivery, and NO [OVERQUOTA] for IMAP APPEND, and for COPY/MOVE into another
+# account's mailbox. Check for accounts over their limit before turning it on.
 
 [quota]
 default_storage_quota = ""       # Limit of a new account, e.g. "10gb" (b, kb, mb, gb, tb; powers of 1024). Empty = unlimited (default)
+# enforce = false                # Refuse messages over an account's limit (default: false, only report it)
 
 # =============================================================================
 # SIEVE EXTENSIONS (Global Configuration)

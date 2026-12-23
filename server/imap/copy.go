@@ -123,6 +123,9 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 	if checkCrossAccountSourceBudget(messages, sourceHashes) != nil {
 		return nil, s.crossAccountBodyLimitError("COPY")
 	}
+	if imapErr := s.checkQuota(ctx, destMailbox.AccountID, crossAccountSize(messages, destMailbox.AccountID)); imapErr != nil {
+		return nil, imapErr
+	}
 
 	// Identify cross-account operations and relocate S3 objects if necessary.
 	destS3Domain := s.Session.User.Domain()
@@ -320,6 +323,20 @@ func crossAccountSourceHashes(messages []db.Message, destAccountID int64) map[im
 		}
 	}
 	return hashes
+}
+
+// crossAccountSize is the size of the messages a COPY or MOVE adds to destAccountID's
+// storage, the owner of its destination mailbox. Messages that account owns already are left
+// out: a client without MOVE deletes by copying to Trash, which has to work when the account
+// is over its quota, and the copy shares the stored body.
+func crossAccountSize(messages []db.Message, destAccountID int64) int64 {
+	var size int64
+	for _, msg := range messages {
+		if msg.AccountID != destAccountID {
+			size += int64(msg.Size)
+		}
+	}
+	return size
 }
 
 // checkCrossAccountSourceBudget includes destination-owned legacy rows whenever

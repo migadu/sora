@@ -484,7 +484,7 @@ How to send the signal, and how shutdown works, is in [OPERATIONS.md](OPERATIONS
 | `[auth_cache]` | Persistent login cache for proxies | [8.15](#815-persistent-auth-cache-auth_cache), [PROXY.md](PROXY.md) |
 | `[backend_maintenance]` | How proxies drain backends in maintenance | [8.16](#816-backend-maintenance-backend_maintenance), [PROXY.md](PROXY.md) |
 | `[servers]` | `trusted_networks` | [8.17](#817-trusted-networks-servers), [SECURITY.md](SECURITY.md) |
-| `[quota]` | Storage limit new accounts are created with | [8.20](#820-account-quota-quota), [ADMIN_API.md](ADMIN_API.md#710-storage-quota) |
+| `[quota]` | Storage limit new accounts are created with, and whether limits are enforced | [8.20](#820-account-quota-quota), [ADMIN_API.md](ADMIN_API.md#710-storage-quota) |
 | `[timeout_scheduler]` | Connection timeout checker | [8.18](#818-timeout-scheduler-timeout_scheduler) |
 | `[admin_cli]` | How `sora-admin` reaches the admin API | [8.19](#819-admin-tool-admin_cli), [ADMIN_CLI.md](ADMIN_CLI.md) |
 | `[[server]]` | One block per listener | [section 9](#9-keys-of-a-server-block) |
@@ -854,14 +854,31 @@ Read by `sora-admin`, not by `sora`. See [ADMIN_CLI.md](ADMIN_CLI.md).
 
 Every account has its own storage limit, which IMAP reports through QUOTA (RFC 9208) and
 which the Admin API sets ([ADMIN_API.md](ADMIN_API.md#710-storage-quota)). This section gives
-only the limit an account gets when it is created, through the Admin API or `sora-admin accounts
-create`. Changing it never changes existing accounts. It is read at startup.
+the limit an account gets when it is created, through the Admin API or `sora-admin accounts
+create`, and says whether limits are enforced. Changing the default never changes existing
+accounts. The section is read at startup.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `default_storage_quota` | size | `""` (unlimited) | Storage limit of a new account, such as `"10gb"`. Empty is unlimited. `0` is refused. |
+| `enforce` | bool | `false` | Refuse messages that would take an account over its limit. Off, limits are only reported. |
 
-The limit is reported, not enforced: IMAP does not refuse APPEND, COPY or MOVE over it.
+With `enforce = true`:
+
+| Where | What happens |
+|---|---|
+| LMTP | `452 4.2.2 Mailbox full`, at RCPT if the limit is reached already, else after DATA. The MTA retries. |
+| `POST /admin/mail/deliver` | The recipient fails with `Mailbox full (storage quota exceeded)`, and the request with `503` if it has no other recipient. |
+| IMAP APPEND, and COPY or MOVE into another account's mailbox | `NO [OVERQUOTA] Storage quota exceeded` |
+| Sieve `fileinto` into a shared mailbox | The message is kept in the recipient's INBOX if the owner of the shared mailbox has no room. |
+
+What counts is the quota of the account that owns the mailbox. COPY and MOVE between an account's
+own mailboxes always work, because many clients delete a message by copying it to Trash. Imports
+and restores with `sora-admin` are not limited. The limit is a soft one: messages that arrive at
+the same time can together take an account somewhat over it. Set the key alike on every node.
+
+Before you turn it on, look for accounts that are over their limit already (`GET
+/admin/usage/accounts`): they get no more mail until they make room.
 
 ---
 

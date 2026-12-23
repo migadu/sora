@@ -20,6 +20,16 @@ type AccountQuota struct {
 	StorageUsed int64 `json:"storage_used"`
 }
 
+// Exceeded reports whether size more bytes would take the account over its limit. Reaching
+// the limit exactly is allowed.
+func (q *AccountQuota) Exceeded(size int64) bool {
+	if q.StorageQuota == nil {
+		return false
+	}
+	used := max(q.StorageUsed, 0) // the mailbox_stats cache can drift below zero
+	return size > *q.StorageQuota-used
+}
+
 // ValidateStorageQuota checks a storage limit: nil (unlimited) or more than 0 bytes,
 // as the accounts_storage_quota_positive constraint requires.
 func ValidateStorageQuota(quota *int64) error {

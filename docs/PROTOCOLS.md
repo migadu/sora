@@ -363,7 +363,7 @@ list depends on the connection state:
 | `MULTISEARCH` | RFC 7377 | Search across several mailboxes. |
 | `ACL`, `RIGHTS=kxte` | RFC 4314 | Always present, whether or not shared mailboxes are enabled. See [SHARED_MAILBOXES.md](SHARED_MAILBOXES.md). |
 | `APPENDLIMIT=<bytes>` | RFC 7889 | The `append_limit` value in bytes, e.g. `APPENDLIMIT=26214400` for the default. |
-| `QUOTA`, `QUOTA=RES-STORAGE` | RFC 9208 | Storage limits, reported, not enforced. Section 5.15. |
+| `QUOTA`, `QUOTA=RES-STORAGE` | RFC 9208 | Storage limits, reported, and enforced if configured. Section 5.15. |
 | `additional_caps` | | If configured. |
 
 Not supported: `QUOTASET`, `COMPRESS`, `CATENATE`, `WITHIN`, `UNAUTHENTICATE`, `METADATA-SERVER`,
@@ -777,7 +777,10 @@ S: a1 OK GETQUOTAROOT completed
 - `STATUS ... (DELETED-STORAGE)` is the size in octets of the mailbox's `\Deleted` messages, the
   sum of their RFC822.SIZE, as RFC 9208 §4.1.4 allows. `MESSAGE` is not a reported resource, so
   `DELETED` stays an IMAP4rev2 item.
-- Limits are reported, not enforced: APPEND, COPY and MOVE are never refused with `OVERQUOTA`.
+- By default limits are only reported. With `[quota] enforce = true`, APPEND, and COPY and MOVE
+  into a mailbox of another account, get `NO [OVERQUOTA] Storage quota exceeded` when the messages
+  would take the owner of the mailbox over the limit. COPY and MOVE between an account's own
+  mailboxes are never refused.
 
 `disabled_caps = ["QUOTA"]`, or a `client_filters` entry, withdraws QUOTA, its commands and
 `DELETED-STORAGE` (section 6).
@@ -1285,6 +1288,7 @@ Temporary failures, all of which make the MTA retry:
 | `451 4.3.0 Message processing timed out, please try again later` | The DATA timeout ran out. |
 | `452 4.3.1 Insufficient system storage` | The upload spool is over its size limit. |
 | `452 4.3.1 Insufficient system storage, please try again later` | The spool disk is full or read-only. |
+| `452 4.2.2 Mailbox full` | Only with `[quota] enforce = true`: the recipient has reached the storage limit (at RCPT), or the message would pass it (after DATA). |
 | `451 4.4.5 Server busy, try again later` | A lock could not be taken in time. |
 | `421 4.4.2 Error reading message data` | The data could not be read from the connection. |
 | `421 4.2.1 service shutting down` | The server is shutting down. |
@@ -1295,7 +1299,7 @@ staged for upload under the owner's account. When that staging fails, the delive
 `451 4.3.0 failed to save message`, so no message is stored without a body to upload. The MTA's
 retry is deduplicated against the copies already stored.
 
-There is no quota check at delivery.
+Without `[quota] enforce`, there is no quota check at delivery.
 
 ### 8.6 Sieve redirect limits
 

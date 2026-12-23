@@ -21,6 +21,32 @@ func (rd *ResilientDatabase) GetAccountQuotaWithRetry(ctx context.Context, accou
 	return result.(*db.AccountQuota), nil
 }
 
+// SetQuotaEnforcement sets whether CheckQuotaWithRetry refuses anything. It is called once,
+// before the database is used.
+func (rd *ResilientDatabase) SetQuotaEnforcement(enforce bool) {
+	rd.quotaEnforced = enforce
+}
+
+// CheckQuotaWithRetry returns consts.ErrQuotaExceeded if a message of size bytes would take
+// accountID over its storage limit. With enforcement off, the default, or without a
+// database, it returns nil without a query.
+//
+// The limit is a soft one: the check and the insert are separate, so messages that arrive
+// at the same time can together take the account somewhat over it.
+func (rd *ResilientDatabase) CheckQuotaWithRetry(ctx context.Context, accountID, size int64) error {
+	if rd == nil || !rd.quotaEnforced {
+		return nil
+	}
+	quota, err := rd.GetAccountQuotaWithRetry(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if quota.Exceeded(size) {
+		return consts.ErrQuotaExceeded
+	}
+	return nil
+}
+
 // GetAccountQuotaByEmailWithRetry is db.GetAccountQuotaByEmail for the Admin API.
 func (rd *ResilientDatabase) GetAccountQuotaByEmailWithRetry(ctx context.Context, email string) (*db.AccountQuota, error) {
 	op := func(ctx context.Context) (any, error) {

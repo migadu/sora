@@ -252,6 +252,16 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		return result, fmt.Errorf("%w: staging limit exceeded", ErrInsufficientStorage)
 	}
 
+	// Storage quota ([quota] enforce), before Sieve for the same reason.
+	if err := d.RDB.CheckQuotaWithRetry(context.WithValue(d.Ctx, consts.UseMasterDBKey, true), recipient.AccountID, int64(len(messageBytes))); err != nil {
+		if errors.Is(err, consts.ErrQuotaExceeded) {
+			result.ErrorMessage = "Mailbox full (storage quota exceeded)"
+			return result, err
+		}
+		result.ErrorMessage = "Failed to check the storage quota"
+		return result, fmt.Errorf("failed to check the storage quota: %w", err)
+	}
+
 	// Determine target mailbox. Sieve runs BEFORE the message is hashed and stored, as it
 	// does in the LMTP path: an editheader script rewrites the headers, and content_hash
 	// (the S3 object key, cache key and upload-dedup key) must describe the bytes that are
@@ -715,7 +725,7 @@ func (d *DeliveryContext) createMissingMailbox(ctx context.Context, recipient Re
 func (d *DeliveryContext) resolveOwnedTarget(ctx context.Context, recipient RecipientInfo, mailboxName, contentHash string, messageBytes []byte, target *db.DBMailbox) (mailbox *db.DBMailbox, destAccountID int64, destS3Domain, destS3Localpart string, err error) {
 	mailbox = target
 	if mailbox == nil {
-		mailbox, err = resolveFileintoMailbox(ctx, d.RDB, d.SharedMailboxes, recipient.AccountID, mailboxName, false, d.Logger.Log)
+		mailbox, err = resolveFileintoMailbox(ctx, d.RDB, d.SharedMailboxes, recipient.AccountID, int64(len(messageBytes)), mailboxName, false, d.Logger.Log)
 		if err != nil {
 			return nil, 0, "", "", err
 		}
