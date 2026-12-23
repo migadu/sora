@@ -36,6 +36,9 @@ type S3Cache struct {
 	// Empty sends no header.
 	sseAlgorithm types.ServerSideEncryption
 	sseKMSKeyID  string
+	// conditionalWrites has the store itself refuse to replace an object that changed
+	// since it was read. Without it putObjectIfUnchanged can only look for a change.
+	conditionalWrites bool
 }
 
 // defaultSSEAlgorithm is what the cache asks for when the deployment says nothing.
@@ -108,9 +111,10 @@ func NewS3Cache(cfg config.TLSLetsEncryptS3Config, opts ...S3CacheOption) (*S3Ca
 	}
 
 	cache := &S3Cache{
-		client:       client,
-		bucket:       cfg.Bucket,
-		sseAlgorithm: defaultSSEAlgorithm,
+		client:            client,
+		bucket:            cfg.Bucket,
+		sseAlgorithm:      defaultSSEAlgorithm,
+		conditionalWrites: cfg.CertificateConditionalWrites(),
 	}
 	for _, opt := range opts {
 		opt(cache)
@@ -126,7 +130,7 @@ func NewS3Cache(cfg config.TLSLetsEncryptS3Config, opts ...S3CacheOption) (*S3Ca
 
 	logger.Info("S3 autocert cache initialized", "bucket", cfg.Bucket,
 		"endpoint", endpoint, "region", client.Options().Region, "tls", useSSL, "debug", cfg.Debug,
-		"server_side_encryption", cache.sseAlgorithm)
+		"server_side_encryption", cache.sseAlgorithm, "conditional_writes", cache.conditionalWrites)
 	return cache, nil
 }
 
@@ -153,6 +157,12 @@ func (c *S3Cache) Get(ctx context.Context, key string) ([]byte, error) {
 
 // getObject reads the object s3Key. A missing object is autocert.ErrCacheMiss.
 func (c *S3Cache) getObject(ctx context.Context, s3Key string) ([]byte, error) {
+	data, _, err := c.getObjectETag(ctx, s3Key)
+	return data, err
+}
+
+// getObjectETag is getObject, with the ETag that identifies the bytes read.
+func (c *S3Cache) getObjectETag(ctx context.Context, s3Key string) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, s3OperationTimeout)
 	defer cancel()
 
@@ -168,18 +178,18 @@ func (c *S3Cache) getObject(ctx context.Context, s3Key string) ([]byte, error) {
 		// error: reported as a cache miss it tells autocert the certificate does not exist,
 		// which orders a new one from Let's Encrypt for a domain that already has one.
 		if missingS3Object(err) {
-			return nil, autocert.ErrCacheMiss
+			return nil, "", autocert.ErrCacheMiss
 		}
-		return nil, fmt.Errorf("failed to get object from S3: %w", err)
+		return nil, "", fmt.Errorf("failed to get object from S3: %w", err)
 	}
 	defer result.Body.Close()
 
 	// Read object data
 	data, err := io.ReadAll(result.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read object: %w", err)
+		return nil, "", fmt.Errorf("failed to read object: %w", err)
 	}
-	return data, nil
+	return data, aws.ToString(result.ETag), nil
 }
 
 // Put stores certificate data in S3.
@@ -204,57 +214,30 @@ func (c *S3Cache) Put(ctx context.Context, key string, data []byte) error {
 	return c.putGeneration(ctx, key, data, g)
 }
 
-// putObject writes data to the object s3Key with the configured server-side encryption.
+// putObjectInput is the write of data to the object s3Key, with the configured
+// server-side encryption.
+func (c *S3Cache) putObjectInput(s3Key string, data []byte) *s3.PutObjectInput {
+	input := &s3.PutObjectInput{
+		Bucket:      aws.String(c.bucket),
+		Key:         aws.String(s3Key),
+		Body:        bytes.NewReader(data),
+		ContentType: aws.String("application/octet-stream"),
+	}
+	if c.sseAlgorithm != "" {
+		input.ServerSideEncryption = c.sseAlgorithm
+		if c.sseKMSKeyID != "" {
+			input.SSEKMSKeyId = aws.String(c.sseKMSKeyID)
+		}
+	}
+	return input
+}
+
+// putObject writes data to the object s3Key, whatever it holds.
 func (c *S3Cache) putObject(ctx context.Context, s3Key string, data []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, s3OperationTimeout)
 	defer cancel()
 
-	contentType := "application/octet-stream"
-	input := &s3.PutObjectInput{
-		Bucket:      aws.String(c.bucket),
-		Key:         aws.String(s3Key),
-		Body:        bytes.NewReader(data),
-		ContentType: &contentType,
-	}
-	if c.sseAlgorithm != "" {
-		input.ServerSideEncryption = c.sseAlgorithm
-		if c.sseKMSKeyID != "" {
-			input.SSEKMSKeyId = aws.String(c.sseKMSKeyID)
-		}
-	}
-
-	// Upload to S3
-	if _, err := c.client.PutObject(ctx, input); err != nil {
-		return fmt.Errorf("failed to upload to S3: %w", err)
-	}
-	return nil
-}
-
-func (c *S3Cache) putObjectConditional(ctx context.Context, s3Key string, data []byte, etag string, exists bool) error {
-	ctx, cancel := context.WithTimeout(ctx, s3OperationTimeout)
-	defer cancel()
-
-	contentType := "application/octet-stream"
-	input := &s3.PutObjectInput{
-		Bucket:      aws.String(c.bucket),
-		Key:         aws.String(s3Key),
-		Body:        bytes.NewReader(data),
-		ContentType: &contentType,
-	}
-	if exists {
-		input.IfMatch = aws.String(etag)
-	} else {
-		input.IfNoneMatch = aws.String("*")
-	}
-	if c.sseAlgorithm != "" {
-		input.ServerSideEncryption = c.sseAlgorithm
-		if c.sseKMSKeyID != "" {
-			input.SSEKMSKeyId = aws.String(c.sseKMSKeyID)
-		}
-	}
-
-	// Upload to S3
-	if _, err := c.client.PutObject(ctx, input); err != nil {
+	if _, err := c.client.PutObject(ctx, c.putObjectInput(s3Key, data)); err != nil {
 		return fmt.Errorf("failed to upload to S3: %w", err)
 	}
 	return nil

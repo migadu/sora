@@ -1350,7 +1350,10 @@ Notes on `clean`:
 
 `delete` and `clean` change objects only with conditional requests (`If-Match` with the ETag
 they read). A store that returns no ETag, or refuses conditional requests, makes them fail; they
-never fall back to an unconditional write.
+do not fall back to an unconditional write by themselves. For a store that refuses them, such as
+Backblaze B2, set `conditional_writes = false` in `[tls.letsencrypt.s3]`. A `delete` can then be
+lost to a renewal that runs at the same moment, so check with `tls list` afterwards
+([TLS.md](TLS.md#conditional-writes)).
 
 **Private files in the local directory.** Sora keeps its state, locks and temporary files in the
 local certificate directory under names that start with `.sora-`, and never serves them. A local

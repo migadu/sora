@@ -109,7 +109,13 @@ func certificateFingerprint(data []byte) (string, bool) {
 	h := sha256.Sum256(data)
 	return "entry:" + hex.EncodeToString(h[:]), false
 }
+
+// objectConflict reports whether a putObjectIfUnchanged failed because the object is no
+// longer the one that was read.
 func objectConflict(err error) bool {
+	if errors.Is(err, errObjectChanged) {
+		return true
+	}
 	var response *awshttp.ResponseError
 	return errors.As(err, &response) && (response.HTTPStatusCode() == http.StatusPreconditionFailed || response.HTTPStatusCode() == http.StatusConflict || response.HTTPStatusCode() == http.StatusNotFound)
 }
@@ -223,7 +229,7 @@ func (c *S3Cache) putGeneration(ctx context.Context, name string, data []byte, g
 		if err != nil {
 			return err
 		}
-		err = c.putObjectConditional(ctx, key, raw, etag, exists)
+		err = c.putObjectIfUnchanged(ctx, key, raw, etag, exists)
 		if err == nil {
 			return nil
 		}
@@ -269,7 +275,7 @@ func (c *S3Cache) revokeObject(ctx context.Context, key string, at time.Time) er
 		if err != nil {
 			return err
 		}
-		err = c.putObjectConditional(ctx, key, raw, etag, exists)
+		err = c.putObjectIfUnchanged(ctx, key, raw, etag, exists)
 		if err == nil {
 			return nil
 		}
@@ -348,7 +354,7 @@ func (c *S3Cache) ExpireObject(ctx context.Context, key, expectedETag string, no
 	if err != nil {
 		return false, err
 	}
-	err = c.putObjectConditional(ctx, key, raw, etag, true)
+	err = c.putObjectIfUnchanged(ctx, key, raw, etag, true)
 	if objectConflict(err) {
 		return false, nil
 	}

@@ -463,6 +463,7 @@ func (m *Manager) initLetsEncryptProvider() error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize S3 cache: %w", err)
 	}
+	s3cache.checkConditionalWrites(context.Background())
 
 	// Mirror the S3 cache on local disk. NewFallbackCache returns an S3-only cache if the
 	// directory cannot be created, so a permission problem degrades instead of crashing.

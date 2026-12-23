@@ -336,6 +336,7 @@ func TestConfigValidateWhatServiceSetupRefuses(t *testing.T) {
 		// file as well, before the store is reached.
 		{name: "tls letsencrypt s3", content: tls + "\n[tls.letsencrypt.s3]\nbucket = \"certs\"\naccess_key = \"AKIAEXAMPLE\"\nsecret_key = \"example-secret\"\nserver_side_encryption = \"aws:kms\"\nserver_side_encryption_kms_key_id = \"example-key\"\n" + metrics},
 		{name: "tls letsencrypt s3 without server-side encryption", content: tls + "\n[tls.letsencrypt.s3]\nbucket = \"certs\"\nserver_side_encryption = \"\"\n" + metrics},
+		{name: "tls letsencrypt s3 without conditional writes", content: tls + "\n[tls.letsencrypt.s3]\nbucket = \"certs\"\nconditional_writes = false\n" + metrics},
 		{name: "tls letsencrypt s3 access_key without secret_key", content: tls + "\n[tls.letsencrypt.s3]\nbucket = \"certs\"\naccess_key = \"AKIAEXAMPLE\"\n" + metrics,
 			want: []problem{{"[tls]", "letsencrypt.s3: access_key and secret_key must be set together"}}},
 		{name: "tls letsencrypt s3 server_side_encryption unsupported", content: tls + "\n[tls.letsencrypt.s3]\nbucket = \"certs\"\nserver_side_encryption = \"rot13\"\n" + metrics,

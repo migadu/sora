@@ -67,7 +67,7 @@ func (c *S3Cache) QueueExpiredVersion(ctx context.Context, key, id string, expir
 		if err != nil {
 			return err
 		}
-		err = c.putObjectConditional(ctx, key, raw, etag, exists)
+		err = c.putObjectIfUnchanged(ctx, key, raw, etag, exists)
 		if err == nil {
 			return nil
 		}
@@ -171,7 +171,7 @@ func (c *S3Cache) CleanupExpiredVersions(ctx context.Context, key string, now ti
 		if err != nil {
 			return removed, err
 		}
-		err = c.putObjectConditional(ctx, key, raw, etag, true)
+		err = c.putObjectIfUnchanged(ctx, key, raw, etag, true)
 		if err == nil {
 			return removed, nil
 		}
