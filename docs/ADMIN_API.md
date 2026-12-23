@@ -775,8 +775,9 @@ Errors: `400 after must be an account id (0 or more)`, `400 limit must be betwee
 
 Each account has a storage limit in bytes, or none (unlimited). IMAP reports it through QUOTA
 (RFC 9208) as the `STORAGE` resource of the account's quota root `""`, in KiB: the usage rounded
-up, the limit rounded down. The limit is reported, not enforced: IMAP does not refuse APPEND,
-COPY or MOVE over it. A new account gets `[quota] default_storage_quota`
+up, the limit rounded down. By default the limit is only reported; `[quota] enforce` makes Sora
+refuse messages over it
+([CONFIGURATION.md](CONFIGURATION.md#820-account-quota-quota)). A new account gets `[quota] default_storage_quota`
 ([CONFIGURATION.md](CONFIGURATION.md#820-account-quota-quota)) unless the create request names a
 limit (7.1). The listings in 7.8 and 7.9 and the details in 7.2 carry `storage_quota` too.
 
@@ -1085,7 +1086,7 @@ and the message is not delivered to `user@example.com`.
 |---|---|
 | `success` | `true` when every recipient was accepted. |
 | `recipients[].accepted` | This recipient's outcome. |
-| `recipients[].error` | Why it failed, or `Message discarded by Sieve filter` on an accepted discard. A node with no room to stage the message answers `Insufficient system storage (staging limit reached)` or `Insufficient system storage (spool disk full or read-only)`, the condition LMTP answers with `452 4.3.1`. Local file paths are never included; the server log has the full error. |
+| `recipients[].error` | Why it failed, or `Message discarded by Sieve filter` on an accepted discard. A node with no room to stage the message answers `Insufficient system storage (staging limit reached)` or `Insufficient system storage (spool disk full or read-only)`, the condition LMTP answers with `452 4.3.1`. With `[quota] enforce`, a recipient without room for the message gets `Mailbox full (storage quota exceeded)`. Local file paths are never included; the server log has the full error. |
 | `recipients[].transient` | `true` when the failure was on the server side (database, storage, staging space): retry later; the message may even be stored already. |
 | `message_id` | The message's `Message-ID` header, or a generated `<{nanoseconds}.http-delivery@{hostname}>` when it has none. The generated value is not written into the message. |
 | `error` | `Partial delivery failure` when several recipients were given and any failed. |

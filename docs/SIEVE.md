@@ -749,7 +749,7 @@ Useful log lines (LMTP session logs carry the session and message fields):
 | `failed to get/create sieve executor` | warn | The stored script does not compile; it was skipped. |
 | `user sieve script evaluation error` | warn | The script failed at run time or timed out. |
 | `failed to get active sieve script` | warn | The account's active script could not be read from the database; the delivery was deferred with `451 4.3.0`. |
-| `Sieve fileinto "<name>" is unavailable or has no insert right; keeping in INBOX` | warn | `fileinto` named a missing folder, a name no folder can have, the shared namespace root, or a shared folder without the `i` right. |
+| `Sieve fileinto "<name>" is unavailable or has no insert right; keeping in INBOX` | warn | `fileinto` named a missing folder, a name no folder can have, the shared namespace root, a shared folder without the `i` right, or one whose owner has no room for the message (`[quota] enforce`). |
 | `sieve set invalid IMAP keywords, dropped` | warn | A flag name was not a valid IMAP keyword. |
 | `mail loop detected via Delivered-To, rejecting` | warn | A redirect loop was refused with 550. |
 | `sieve redirect could not be queued` | warn | A redirect did not go out (`redirect_to`, `error`; the Admin API adds `account_id`): the relay queue refused it or could not hand it to the relay worker. See [section 7](#7-redirect) for where the message is stored. |

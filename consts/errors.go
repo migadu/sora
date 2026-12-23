@@ -25,6 +25,10 @@ var (
 	// delivery) did not create the mailbox because the account is at its cap.
 	ErrMailboxLimitReached = errors.New("mailbox limit reached")
 
+	// ErrQuotaExceeded: the message would take the account over its storage limit
+	// (accounts.storage_quota), and [quota] enforce is on.
+	ErrQuotaExceeded = errors.New("storage quota exceeded")
+
 	ErrDBNotFound        = errors.New("not found")
 	ErrDBUniqueViolation = errors.New("unique violation")
 	// ErrUIDConflict is a unique violation on (mailbox_id, uid): a caller asked for a UID

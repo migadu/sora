@@ -330,6 +330,25 @@ func (s *LMTPSession) Rcpt(ctx context.Context, to string, opts *smtp.RcptOption
 		}
 	}
 
+	// A full mailbox ([quota] enforce) is refused before the message is sent. DATA checks
+	// again with its size.
+	if err := s.backend.rdb.CheckQuotaWithRetry(readCtx, AccountID, 1); err != nil {
+		recordMetrics("failure")
+		if errors.Is(err, consts.ErrQuotaExceeded) {
+			s.InfoLog("recipient refused: storage quota used up", "recipient_account_id", AccountID)
+			return mailboxFullReply()
+		}
+		if reply := s.rcptContextError(ctx, err, "storage quota check"); reply != nil {
+			return reply
+		}
+		s.WarnLog("failed to check the recipient's storage quota", "recipient_account_id", AccountID, "error", err)
+		return &smtp.SMTPError{
+			Code:         451,
+			EnhancedCode: smtp.EnhancedCode{4, 4, 3},
+			Message:      "Temporary failure, please try again later",
+		}
+	}
+
 	// Acquire write lock to update User
 	acquired, release := s.mutexHelper.AcquireWriteLockWithTimeout(ctx)
 	if !acquired {
@@ -654,6 +673,22 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 		readCtx = context.WithValue(ctx, consts.UseMasterDBKey, true)
 	}
 
+	// Storage quota ([quota] enforce), now that the size is known. Before Sieve for the
+	// same reason as above. What the script adds is checked when it has run.
+	quotaRefusal := func(quotaErr error) error {
+		recordMetrics("failure")
+		if errors.Is(quotaErr, consts.ErrQuotaExceeded) {
+			s.InfoLog("message refused: over the recipient's storage quota", "size", len(fullMessageBytes))
+			return mailboxFullReply()
+		}
+		s.WarnLog("failed to check the recipient's storage quota", "error", quotaErr)
+		return s.InternalError("failed to check the recipient's storage quota")
+	}
+	admittedSize := int64(len(fullMessageBytes))
+	if quotaErr := s.backend.rdb.CheckQuotaWithRetry(readCtx, s.AccountID(), admittedSize); quotaErr != nil {
+		return quotaRefusal(quotaErr)
+	}
+
 	activeScript, err := s.backend.rdb.GetActiveScriptWithRetry(readCtx, s.AccountID())
 	if err != nil && !errors.Is(err, consts.ErrDBNotFound) {
 		// A script that could not be read is not "no script": delivering with the
@@ -822,8 +857,12 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 
 	// The vacation reply goes out whatever happens to the message (RFC 5230 §4.7),
 	// a discarded one included, and after the header edits, which it has to see
-	// (RFC 5293 §7).
-	if result.Vacation != nil {
+	// (RFC 5293 §7). It waits until the storage quota has room for what is stored: a
+	// refused message comes back, and the script runs again.
+	sendVacation := func() {
+		if result.Vacation == nil {
+			return
+		}
 		if err := s.handleVacationResponse(readCtx, *result.Vacation, messageContent); err != nil {
 			s.DebugLog("error handling vacation response", "error", err)
 			// Continue processing even if vacation response fails
@@ -834,6 +873,7 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	// it before the body is staged for upload, where the abandoned file would sit
 	// until the orphan sweep and count against the staging limit.
 	if result.Action == sieveengine.ActionDiscard {
+		sendVacation()
 		s.InfoLog("sieve message discarded")
 		recordMetrics("success")
 		return nil
@@ -867,18 +907,26 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	}.Hold(ctx, result)
 	defer abortRedirects()
 	redirectFailed := !allHeld
-	destinations := result.Destinations(redirectFailed)
-	if len(destinations) == 0 {
+	if len(result.Destinations(redirectFailed)) == 0 {
 		// A redirect without :copy, every target held: there is nothing to store.
 		if commitRedirects() {
+			sendVacation()
 			s.DebugLog("redirect without :copy - skipping local delivery")
 			recordMetrics("success")
 			return nil
 		}
 		// A target the queue did not take after all: keep the message.
 		redirectFailed = true
-		destinations = result.Destinations(true)
 	}
+
+	// Room for every copy this delivery stores, with the script's header edits, now that
+	// a failed redirect is known.
+	admittedSize, quotaErr := delivery.AdmitSieveCopies(readCtx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(),
+		int64(len(fullMessageBytes)), admittedSize, result, redirectFailed)
+	if quotaErr != nil {
+		return quotaRefusal(quotaErr)
+	}
+	sendVacation()
 
 	// The trace headers and header edits above can take a message read at
 	// max_message_size past what the database stores: refuse it as too large here
@@ -1054,9 +1102,12 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 		recordMetrics("failure")
 		return s.saveFailedReply(mailbox, err)
 	}
-	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), result, redirectFailed, "lmtp", func(format string, args ...any) {
+	resolvedDestinations, resolveErr := delivery.ResolveSieveDestinations(ctx, s.backend.rdb, s.backend.sharedMailboxes, s.AccountID(), int64(len(fullMessageBytes)), admittedSize, result, redirectFailed, "lmtp", func(format string, args ...any) {
 		s.WarnLog(fmt.Sprintf(format, args...))
 	})
+	if errors.Is(resolveErr, consts.ErrQuotaExceeded) {
+		return quotaRefusal(resolveErr)
+	}
 	if resolveErr != nil {
 		return handleStoreError(resolveErr, "")
 	}
@@ -1231,6 +1282,17 @@ func spoolFullReply(err error) *smtp.SMTPError {
 		Code:         452,
 		EnhancedCode: smtp.EnhancedCode{4, 3, 1},
 		Message:      "Insufficient system storage, please try again later",
+	}
+}
+
+// mailboxFullReply refuses a message for a recipient over their storage quota ([quota]
+// enforce). It is temporary, as RFC 3463 says of X.2.2: the MTA keeps the message queued, so
+// it still arrives if the recipient makes room.
+func mailboxFullReply() *smtp.SMTPError {
+	return &smtp.SMTPError{
+		Code:         452,
+		EnhancedCode: smtp.EnhancedCode{4, 2, 2},
+		Message:      "Mailbox full",
 	}
 }
 

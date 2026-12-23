@@ -334,6 +334,12 @@ func (s *IMAPSession) Append(ctx context.Context, mboxName string, r imap.Litera
 		return nil, imapErr
 	}
 
+	if imapErr := s.checkQuota(readCtx, mailbox.AccountID, int64(len(fullMessageBytes))); imapErr != nil {
+		s.classifyAndTrackError("APPEND", nil, imapErr)
+		recordMetrics(imapErr)
+		return nil, imapErr
+	}
+
 	destAccountID := mailbox.AccountID
 	destS3Domain := s.Session.User.Domain()
 	destS3Localpart := s.Session.User.LocalPart()

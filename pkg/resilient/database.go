@@ -191,6 +191,9 @@ type ResilientDatabase struct {
 	// Persistent authentication cache (optional, nil if disabled)
 	authCache authCacheInterface
 
+	// quotaEnforced is [quota] enforce (SetQuotaEnforcement).
+	quotaEnforced bool
+
 	// Close synchronization to prevent race with health checker
 	closeOnce sync.Once
 }

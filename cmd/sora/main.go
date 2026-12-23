@@ -692,6 +692,7 @@ func initializeServices(ctx context.Context, cfg config.Config, errorHandler *er
 			os.Exit(errorHandler.WaitForExit())
 		}
 		applySharedMailboxAccess(ctx, deps.resilientDB, cfg.SharedMailboxes)
+		deps.resilientDB.SetQuotaEnforcement(cfg.Quota.Enforce)
 	} else {
 		logger.Info("Skipping database initialization - no server on this node queries it")
 	}

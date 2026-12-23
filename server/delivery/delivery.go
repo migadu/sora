@@ -137,6 +137,10 @@ func CheckStorableSize(size int) error {
 // (limits.delivery_memory_limit) cannot hold.
 const deliveryMemoryMessage = "Delivery memory limit reached, try again later"
 
+// mailboxFullMessage is the reply text of a delivery the recipient's storage quota has no
+// room for ([quota] enforce).
+const mailboxFullMessage = "Mailbox full (storage quota exceeded)"
+
 // freeMemory gives back n bytes charged to the delivery memory budget.
 func (d *DeliveryContext) freeMemory(n int64) {
 	if d.Memory != nil && n > 0 {
@@ -252,6 +256,16 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		return result, fmt.Errorf("%w: staging limit exceeded", ErrInsufficientStorage)
 	}
 
+	// Storage quota ([quota] enforce), before Sieve for the same reason.
+	if err := d.RDB.CheckQuotaWithRetry(context.WithValue(d.Ctx, consts.UseMasterDBKey, true), recipient.AccountID, int64(len(messageBytes))); err != nil {
+		if errors.Is(err, consts.ErrQuotaExceeded) {
+			result.ErrorMessage = mailboxFullMessage
+			return result, err
+		}
+		result.ErrorMessage = "Failed to check the storage quota"
+		return result, fmt.Errorf("failed to check the storage quota: %w", err)
+	}
+
 	// Determine target mailbox. Sieve runs BEFORE the message is hashed and stored, as it
 	// does in the LMTP path: an editheader script rewrites the headers, and content_hash
 	// (the S3 object key, cache key and upload-dedup key) must describe the bytes that are
@@ -283,11 +297,19 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		)
 		if outcome != nil {
 			defer d.freeMemory(outcome.memoryCharged)
+			if outcome.AbortRedirect != nil {
+				// A delivery that fails is retried by its caller, which holds the
+				// redirects again: drop the ones this attempt has not handed over.
+				defer outcome.AbortRedirect()
+			}
 		}
 		if err != nil {
 			result.ErrorMessage = fmt.Sprintf("Sieve execution error: %v", err)
 			if errors.Is(err, server.ErrMemoryBudgetExhausted) {
 				result.ErrorMessage = deliveryMemoryMessage
+			}
+			if errors.Is(err, consts.ErrQuotaExceeded) {
+				result.ErrorMessage = mailboxFullMessage
 			}
 			return result, err
 		}
@@ -298,21 +320,7 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 			return result, nil
 		}
 
-		if outcome.AbortRedirect != nil {
-			// A delivery that fails is retried by its caller, which holds the
-			// redirects again: drop the ones this attempt has not handed over.
-			defer outcome.AbortRedirect()
-		}
-		if outcome.RedirectOnly {
-			if outcome.Redirect() {
-				result.Discarded = true
-				result.Success = true
-				return result, nil
-			}
-		} else {
-			relayAfterStore = outcome.Redirect
-		}
-
+		relayAfterStore = outcome.Redirect
 		mailboxName = outcome.MailboxName
 		copies = outcome.Copies
 		resolveDestinations = outcome.resolveDestinations
@@ -398,6 +406,9 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 		if err != nil {
 			err = fmt.Errorf("failed to resolve Sieve destinations: %w", err)
 			result.ErrorMessage = err.Error()
+			if errors.Is(err, consts.ErrQuotaExceeded) {
+				result.ErrorMessage = mailboxFullMessage
+			}
 			return result, err
 		}
 		if len(destinations) == 0 {
@@ -726,7 +737,7 @@ func (d *DeliveryContext) createMissingMailbox(ctx context.Context, recipient Re
 func (d *DeliveryContext) resolveOwnedTarget(ctx context.Context, recipient RecipientInfo, mailboxName, contentHash string, messageBytes []byte, target *db.DBMailbox) (mailbox *db.DBMailbox, destAccountID int64, destS3Domain, destS3Localpart string, err error) {
 	mailbox = target
 	if mailbox == nil {
-		mailbox, err = resolveFileintoMailbox(ctx, d.RDB, d.SharedMailboxes, recipient.AccountID, mailboxName, false, d.Logger.Log)
+		mailbox, err = resolveFileintoMailbox(ctx, d.RDB, d.SharedMailboxes, recipient.AccountID, newCopyBudget(d.RDB, recipient.AccountID, int64(len(messageBytes))), mailboxName, false, d.Logger.Log)
 		if err != nil {
 			return nil, 0, "", "", err
 		}

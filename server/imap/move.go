@@ -152,6 +152,9 @@ func (s *IMAPSession) Move(ctx context.Context, w *imapserver.MoveWriter, numSet
 		if checkCrossAccountSourceBudget(messages, sourceHashes) != nil {
 			return s.crossAccountBodyLimitError("MOVE")
 		}
+		if imapErr := s.checkQuota(ctx, destMailbox.AccountID, crossAccountSize(messages, destMailbox.AccountID)); imapErr != nil {
+			return imapErr
+		}
 
 		// Identify cross-account operations and relocate S3 objects if necessary.
 		if destMailbox.AccountID != s.AccountID() {

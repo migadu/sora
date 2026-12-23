@@ -9,13 +9,14 @@ import (
 	"github.com/migadu/sora/db"
 )
 
-// IMAP QUOTA (RFC 9208), report-only. Each account has one quota root, the empty
+// IMAP QUOTA (RFC 9208). Each account has one quota root, the empty
 // name "" (as in the RFC's examples), over all of its own mailboxes. Its one resource
 // is STORAGE, accounts.storage_quota set through the Admin API; an unlimited account
-// has the root without resources (§4.2.1 allows a root with no limits). Nothing
-// refuses APPEND, COPY or MOVE over the limit: §3.1.2 lets limits be soft, and
-// delivery is gated before Sora. SETQUOTA is refused by go-imap (NOPERM, and no
-// QUOTASET advertised), since the Admin API owns the limit.
+// has the root without resources (§4.2.1 allows a root with no limits). By default
+// nothing refuses APPEND, COPY or MOVE over the limit: §3.1.2 lets limits be soft, and
+// delivery can be gated before Sora. With [quota] enforce, checkQuota does. SETQUOTA is
+// refused by go-imap (NOPERM, and no QUOTASET advertised), since the Admin API owns the
+// limit.
 
 // quotaRoot is the name of an account's only quota root.
 const quotaRoot = ""
@@ -77,6 +78,28 @@ func (s *IMAPSession) GetQuotaRoot(ctx context.Context, mboxName string) ([]imap
 		return nil, err
 	}
 	return []imap.QuotaData{*data}, nil
+}
+
+// checkQuota refuses with OVERQUOTA (RFC 9208 §4.3.1) to add size bytes to accountID's
+// mailboxes if that takes the account over its storage limit and [quota] enforce is on.
+func (s *IMAPSession) checkQuota(ctx context.Context, accountID, size int64) *imap.Error {
+	if size == 0 {
+		return nil
+	}
+	err := s.server.rdb.CheckQuotaWithRetry(ctx, accountID, size)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, consts.ErrQuotaExceeded):
+		s.InfoLog("refused: over the storage quota", "mailbox_owner_account_id", accountID, "size", size)
+		return &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Code: imap.ResponseCodeOverQuota,
+			Text: "Storage quota exceeded",
+		}
+	default:
+		return s.internalError("failed to check the storage quota: %v", err)
+	}
 }
 
 // quotaAccountID reads the session's account ID under the session's read lock.

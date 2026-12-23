@@ -115,13 +115,12 @@ type SieveOutcome struct {
 	// Redirect hands the script's redirects to the relay worker. ExecuteSieve has
 	// already written them to the relay queue (RelayQueue.Hold), so the caller calls it
 	// once every requested copy is stored, and it reports false only for a redirect
-	// that could not be handed over after all. RedirectOnly has no requested copy: call
-	// Redirect first, keeping INBOX only if it fails. AbortRedirect drops every redirect
-	// Redirect has not handed over; the caller calls it when the delivery returns, so
-	// that a failed delivery leaves nothing for the relay and its retry relays once.
+	// that could not be handed over after all. A delivery that stores nothing has handed
+	// them over in ExecuteSieve. AbortRedirect drops every redirect not handed over; the
+	// caller calls it when the delivery returns, also when ExecuteSieve failed, so that a
+	// failed delivery leaves nothing for the relay and its retry relays once.
 	Redirect      func() bool
 	AbortRedirect func()
-	RedirectOnly  bool
 }
 
 // SieveCopy is a further mailbox a delivery stores the message in, with the flags
@@ -232,7 +231,8 @@ func (s *StandardSieveExecutor) evaluate(ctx context.Context, recipient Recipien
 // ExecuteSieve executes Sieve scripts and sends the vacation reply. The caller
 // stores every requested copy from SieveOutcome.MessageBytes before invoking
 // SieveOutcome.Redirect, and calls SieveOutcome.AbortRedirect when it returns. A
-// redirect-only delivery uses INBOX only if handoff fails.
+// redirect-only delivery is handed to the relay here, and is Discarded then; it is kept
+// in INBOX only if that fails.
 func (s *StandardSieveExecutor) ExecuteSieve(ctx context.Context, recipient RecipientInfo, messageEntity *message.Entity, fullMessageBytes []byte) (*SieveOutcome, error) {
 	// Default to INBOX with the message unmodified
 	outcome := &SieveOutcome{
@@ -303,17 +303,11 @@ func (s *StandardSieveExecutor) ExecuteSieve(ctx context.Context, recipient Reci
 		}
 	}
 
-	// The vacation reply goes out whatever happens to the message (RFC 5230 §4.7), and
-	// after the header edits, which it has to see (RFC 5293 §7).
-	if result.Vacation != nil && s.VacationHandler != nil && recipient.FromAddress != nil {
-		_ = s.VacationHandler.HandleVacationResponse(ctx, recipient.AccountID, *result.Vacation, recipient.FromAddress, recipient.Address, outcome.MessageEntity)
-	}
-
 	// Write every redirect to the relay queue now, but hand none to the relay worker
-	// before the caller has stored what this delivery stores: a target the queue cannot
-	// take keeps the message in INBOX when nothing else stores it, and a delivery that
-	// fails after a handoff would relay it again on every retry. The hop count is the
-	// one the message arrived with, before the script's header edits, which
+	// before the caller has stored what this delivery stores, if anything: a target the
+	// queue cannot take keeps the message in INBOX when nothing else stores it, and a
+	// delivery that fails after a handoff would relay it again on every retry. The hop
+	// count is the one the message arrived with, before the script's header edits, which
 	// RedirectAllowed checked: a count read after an editheader script deleted
 	// X-Sora-Loop would restart on every pass and never reach max_redirect_hops.
 	allHeld := true
@@ -339,17 +333,30 @@ func (s *StandardSieveExecutor) ExecuteSieve(ctx context.Context, recipient Reci
 		s.DeliveryCtx.Logger.Log("Sieve %s treated as discard, no bounce sent: %q", action, reason)
 	}
 
-	// With every redirect held and no requested copy, the caller hands the redirects
-	// over first, using INBOX only when that fails.
-	destinations := result.Destinations(!allHeld)
+	redirectFailed := !allHeld
+	if outcome.Redirect != nil && len(result.Destinations(redirectFailed)) == 0 {
+		// Every redirect is held and no copy requested: there is nothing to store, unless
+		// a target cannot be handed over after all. Then the message is kept in INBOX.
+		redirectFailed = !outcome.Redirect()
+	}
+	destinations := result.Destinations(redirectFailed)
+
+	// Room for every copy, with the header edits ([quota] enforce), now that a failed
+	// redirect is known. The caller has checked the message as it arrived.
+	admitted, err := AdmitSieveCopies(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID,
+		int64(len(outcome.MessageBytes)), int64(len(fullMessageBytes)), result, redirectFailed)
+	if err != nil {
+		return outcome, fmt.Errorf("storage quota: %w", err)
+	}
+
+	// The vacation reply goes out whatever happens to the message (RFC 5230 §4.7), and
+	// after the header edits, which it has to see (RFC 5293 §7). It waits for the check
+	// above: a refused message comes back, and the script runs again.
+	if result.Vacation != nil && s.VacationHandler != nil && recipient.FromAddress != nil {
+		_ = s.VacationHandler.HandleVacationResponse(ctx, recipient.AccountID, *result.Vacation, recipient.FromAddress, recipient.Address, outcome.MessageEntity)
+	}
+
 	if len(destinations) == 0 {
-		if outcome.Redirect != nil {
-			outcome.RedirectOnly = true
-			outcome.MailboxName = consts.MailboxInbox
-			// Kept in INBOX only if the handoff fails, then with the keep's flags.
-			outcome.Flags = s.sieveFlags(result.FlagsForKeep())
-			return outcome, nil
-		}
 		outcome.MailboxName = ""
 		outcome.Discarded = true
 		return outcome, nil
@@ -365,7 +372,7 @@ func (s *StandardSieveExecutor) ExecuteSieve(ctx context.Context, recipient Reci
 		outcome.Copies = append(outcome.Copies, SieveCopy{Mailbox: dest.Mailbox, Flags: helpers.SanitizeFlags(helpers.StringsToFlags(dest.Flags))})
 	}
 	outcome.resolveDestinations = func(ctx context.Context) ([]SieveCopy, error) {
-		destinations, err := ResolveSieveDestinations(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID, result, !allHeld, s.DeliveryCtx.MetricsLabel, s.DeliveryCtx.Logger.Log)
+		destinations, err := ResolveSieveDestinations(ctx, s.DeliveryCtx.RDB, s.DeliveryCtx.SharedMailboxes, recipient.AccountID, int64(len(outcome.MessageBytes)), admitted, result, redirectFailed, s.DeliveryCtx.MetricsLabel, s.DeliveryCtx.Logger.Log)
 		if err != nil {
 			return nil, err
 		}

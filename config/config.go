@@ -1945,13 +1945,17 @@ func (c SharedMailboxesConfig) Validate() error {
 	return nil
 }
 
-// QuotaConfig is [quota]: the limits a new account is created with. Each account then
-// keeps its own limit (accounts.storage_quota), which the Admin API changes; changing
-// the default here never touches existing accounts.
+// QuotaConfig is [quota]: the limits a new account is created with, and whether limits are
+// enforced. Each account keeps its own limit (accounts.storage_quota), which the Admin API
+// changes; changing the default here never touches existing accounts.
 type QuotaConfig struct {
 	// DefaultStorageQuota is the storage limit of a new account, as a size ("10gb").
 	// Empty is unlimited, the default. IMAP QUOTA (RFC 9208) reports it as STORAGE.
 	DefaultStorageQuota string `toml:"default_storage_quota"`
+	// Enforce refuses messages that would take an account over its storage limit: in
+	// LMTP and HTTP delivery, IMAP APPEND, and IMAP COPY and MOVE into another account's
+	// mailbox. Off, the default, limits are only reported.
+	Enforce bool `toml:"enforce"`
 }
 
 // DefaultStorage returns the storage limit in bytes for a new account, or nil for

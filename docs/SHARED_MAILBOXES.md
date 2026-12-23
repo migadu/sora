@@ -351,7 +351,9 @@ folder, it is read for everyone; the same goes for `\Flagged`, `\Deleted` and ke
 
 A message in a shared folder belongs to the folder's owner. Its body is stored in S3 under the
 owner's account, whoever appended, copied, moved or filed it there. It counts in the owner's
-message counts, as shown by `sora-admin` and the Admin API. Sora has no storage quota to enforce.
+message counts, as shown by `sora-admin` and the Admin API. With `[quota]
+enforce`, it is the owner's storage limit that a message put there must fit in
+([CONFIGURATION.md](CONFIGURATION.md#820-account-quota-quota)).
 
 A `COPY` or `MOVE` between folders of different owners (into a shared folder, out of one into
 the user's own folders, or between the shared folders of two owners) hands each message to the
