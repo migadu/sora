@@ -540,6 +540,9 @@ Each cycle does this:
 The cache is safe to lose. If you delete the cache directory while `sora` is stopped, the
 next start recreates it and refills it from S3.
 
+A power loss can cost the index its last few seconds of changes. The files are not affected,
+and the tidying step puts the index right again.
+
 ### Warmup
 
 Warmup preloads recent mail when a user logs in over IMAP, so that the first screen of

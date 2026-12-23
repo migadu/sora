@@ -93,6 +93,20 @@ const IndexDB = "cache_index.db"
 const PurgeBatchSize = 1000
 const NumShards = 256
 
+// shardConnParams are the settings of each connection to a shard index: a locked index is
+// waited for up to 5 seconds, and commits sync at NORMAL, which WAL mode is safe from
+// corruption with. A power loss can then take the last commits of an index; the stale-entry
+// and file sweeps already repair what a crash between a file and its row leaves. They go in
+// the DSN, which the driver applies to every connection the pool opens; a PRAGMA run with
+// Exec on the pool sets them on one pooled connection only.
+const shardConnParams = "_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+
+// shardMaxConns is how many connections one shard index needs: one for whoever holds the
+// shard lock, and one for a cleanup that reads the index without it. With a single one, a
+// write would hold the shard lock and wait until the cleanup has looked at every file of
+// the shard.
+const shardMaxConns = 2
+
 // tmpInfix marks the temporary file a write puts next to its final path:
 // <path>.tmp.<suffix>. Final names are hex and never hold it.
 const tmpInfix = ".tmp."
@@ -214,10 +228,7 @@ func New(basePath string, maxSizeBytes int64, maxObjectSize int64, purgeInterval
 			prepareWarned = true
 			logger.Warn("Cache: Failed to make a cache index DB private", "shard", shardHex, "error", err)
 		}
-		// busy_timeout is a setting of each connection, so it goes in the DSN, which the
-		// driver applies to every connection the pool opens; a PRAGMA run with Exec on
-		// the pool sets it on one pooled connection only.
-		dsn, err := sqlitefile.DSN(shardIndexPath(basePath, i), "_pragma=busy_timeout(5000)")
+		dsn, err := sqlitefile.DSN(shardIndexPath(basePath, i), shardConnParams)
 		if err != nil {
 			return nil, err
 		}
@@ -225,6 +236,7 @@ func New(basePath string, maxSizeBytes int64, maxObjectSize int64, purgeInterval
 		if err != nil {
 			return nil, fmt.Errorf("failed to open cache index DB for shard %s: %w", shardHex, err)
 		}
+		db.SetMaxOpenConns(shardMaxConns)
 
 		if _, err := db.Exec(`PRAGMA journal_mode = WAL;`); err != nil {
 			logger.Warn("Cache: Failed to enable WAL mode on cache index DB", "error", err)
