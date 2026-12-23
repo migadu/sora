@@ -909,6 +909,10 @@ proxy_protocol = true
 The proxy then writes a PROXY protocol v2 header with the client's address on each backend
 connection. With named pools, the pool's own `remote_use_proxy_protocol` decides.
 
+The backend takes every request on a connection for the client the header names, so with
+`remote_use_proxy_protocol` the proxy opens a new backend connection for each request, and
+`remote_tls` adds a TLS handshake to each. Without it, requests share kept-alive connections.
+
 ### 12.3 Errors from the proxy itself
 
 These come from the proxy as `application/json`, before any backend is involved.
