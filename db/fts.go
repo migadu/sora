@@ -280,21 +280,39 @@ func (d *Database) tokenizeChunk(ctx context.Context, tx pgx.Tx, chunk []ftsQueu
 		accounts[i] = item.AccountID
 	}
 
-	tag, err := tx.Exec(ctx, `
-		UPDATE messages_fts_v2 t
-		SET text_body_tsv = `+ftsTokenizeSQL("t.text_body")+`, text_body = NULL
-		FROM unnest($1::text[], $2::bigint[]) AS a(content_hash, account_id)
-		WHERE t.content_hash = a.content_hash AND t.account_id = a.account_id
-		  AND t.text_body_tsv IS NULL AND t.text_body IS NOT NULL
-		  AND NOT EXISTS (SELECT 1 FROM messages_fts_v2 s
-		                  WHERE s.content_hash = t.content_hash AND s.text_body_tsv IS NOT NULL)
-	`, hashes, accounts)
+	// Most bodies have just one account. Probe the (content_hash, account_id)
+	// key once for siblings and skip both the vector check and fan-out for
+	// singletons. A sibling staged after this snapshot remains queued and
+	// will copy the committed vector through resolveTextlessHashes.
+	var resolved int
+	var shared []string
+	err := tx.QueryRow(ctx, `
+		WITH anchors AS MATERIALIZED (
+			SELECT a.*, EXISTS (
+				SELECT 1 FROM messages_fts_v2 s
+				WHERE s.content_hash = a.content_hash AND s.account_id <> a.account_id
+			) AS shared
+			FROM unnest($1::text[], $2::bigint[]) AS a(content_hash, account_id)
+		), indexed AS (
+			UPDATE messages_fts_v2 t
+			SET text_body_tsv = `+ftsTokenizeSQL("t.text_body")+`, text_body = NULL
+			FROM anchors a
+			WHERE t.content_hash = a.content_hash AND t.account_id = a.account_id
+			  AND t.text_body_tsv IS NULL AND t.text_body IS NOT NULL
+			  AND (NOT a.shared OR NOT EXISTS (
+				SELECT 1 FROM messages_fts_v2 s
+				WHERE s.content_hash = a.content_hash AND s.text_body_tsv IS NOT NULL
+			  ))
+			RETURNING 1
+		)
+		SELECT (SELECT count(*) FROM indexed),
+		       ARRAY(SELECT content_hash FROM anchors WHERE shared)
+	`, hashes, accounts).Scan(&resolved, &shared)
 	if err != nil {
 		return 0, fmt.Errorf("tokenize: %w", err)
 	}
-	resolved := int(tag.RowsAffected())
 
-	n, err := d.fanOutVectors(ctx, tx, hashes, outOfTime)
+	n, err := d.fanOutVectors(ctx, tx, shared, outOfTime)
 	return resolved + n, err
 }
 
@@ -400,7 +418,7 @@ func (d *Database) fanOutVectors(ctx context.Context, tx pgx.Tx, hashes []string
 				WHERE content_hash = ANY($1) AND text_body_tsv IS NULL
 				LIMIT $2
 				FOR UPDATE SKIP LOCKED
-			), src AS (
+			), src AS MATERIALIZED (
 				SELECT h.content_hash, `+ftsSourceVectorSQL("h.content_hash")+` AS tsv
 				FROM (SELECT DISTINCT content_hash FROM target) h
 			)

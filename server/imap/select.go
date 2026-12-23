@@ -184,13 +184,16 @@ func (s *IMAPSession) Select(ctx context.Context, mboxName string, options *imap
 
 		// Extract the first unseen message sequence number lazily for SELECT only.
 		// We do not compute this in GetMailboxSummary to avoid O(N) counts in background STATUS checks.
-		if summary.UnseenCount > 0 {
+		if seq, ok := s.server.firstUnseen.load(mailbox.ID, *summary); ok {
+			firstUnseenSeqNum = seq
+		} else if summary.UnseenCount > 0 {
 			nonFatalErr, fatalErr := s.server.rdb.OptionalReadInSnapshot(snapCtx, func(spCtx context.Context) error {
 				seq, seqErr := s.server.rdb.GetFirstUnseenSeqNumWithRetry(spCtx, mailbox.ID)
 				if seqErr != nil {
 					return seqErr
 				}
 				firstUnseenSeqNum = seq
+				s.server.firstUnseen.store(mailbox.ID, *summary, seq)
 				return nil
 			})
 			if fatalErr != nil {

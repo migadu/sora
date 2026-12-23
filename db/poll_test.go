@@ -362,3 +362,22 @@ func TestPollMailbox(t *testing.T) {
 		require.NoError(t, tx.Commit(ctx))
 	})
 }
+
+func TestRestoreExpungeSequences(t *testing.T) {
+	// Previously 10,30,40,60,70. Live 10,20,25,40. An unchanged UID 10 is
+	// absent from the updates but included in each live prefix count.
+	updates := []MessageUpdate{
+		{UID: 20, IsNew: true, SeqNum: 2},
+		{UID: 25, IsNew: true, SeqNum: 3},
+		{UID: 30, IsExpunge: true, SeqNum: 3},
+		{UID: 40, SeqNum: 4},
+		{UID: 60, IsExpunge: true, SeqNum: 4},
+		{UID: 70, IsExpunge: true, SeqNum: 4},
+	}
+	restoreExpungeSequences(updates)
+	for i, want := range []uint32{2, 3, 2, 4, 4, 5} {
+		if updates[i].SeqNum != want {
+			t.Errorf("UID %d: got %d, want %d", updates[i].UID, updates[i].SeqNum, want)
+		}
+	}
+}

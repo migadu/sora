@@ -240,140 +240,70 @@ func (db *Database) PollMailbox(ctx context.Context, mailboxID int64, sinceModSe
 		return &pollData, nil
 	}
 
-	// Phase 2: Dynamic Sequence Hydration
-	// Using Bidirectional Sequence Counting: If the requested UID is in the second half of the mailbox,
-	// we count BACKWARDS from the total active message count instead of FORWARDS from zero.
-	// This reduces O(N) index scans down to O(1) for recent updates.
-	// For dense updates, we fall back to a single sequential stream to avoid O(K*N) Postgres load.
-
+	// Number changes in UID order. For an expunge the client's old rank is the
+	// live rank through that UID, plus expunges through it, minus new arrivals
+	// through it. Phase 1 has both sets in this snapshot, without phantoms.
+	// This also handles imported UIDs interspersed with existing messages.
+	sort.Slice(rawUpdates, func(i, j int) bool { return rawUpdates[i].UID < rawUpdates[j].UID })
 	if len(rawUpdates) <= 50 {
-		// The totals the backward counts subtract from are computed ONCE per poll: the
-		// live active count is already in hand (messageCount above), and the client's
-		// pre-poll total is one query. They used to be re-evaluated inside every queued
-		// statement — a full-mailbox COUNT(*) per updated message, so a STORE over 50
-		// recent messages in a 100k mailbox cost every session's next poll ~50 index
-		// scans. Every statement reads the poll's one snapshot, so the hoisted totals are
-		// exactly what each statement would have counted itself.
-		var clientTotal int
-		clientTotalKnown := false
 		batch := &pgx.Batch{}
 		for _, u := range rawUpdates {
-			if !u.IsExpunge {
-				if uint32(u.UID) > (uidNext / 2) {
-					// Count backwards: TotalActive - COUNT(Active > Target)
-					batch.Queue(`
-						SELECT $3::int - COUNT(*)::int FROM messages
-						WHERE mailbox_id = $1 AND expunged_at IS NULL AND uid > $2
-					`, mailboxID, u.UID, messageCount)
-				} else {
-					// Count forwards: COUNT(Active <= Target)
-					batch.Queue(`
-						SELECT COUNT(*)::int FROM messages 
-						WHERE mailbox_id = $1 AND expunged_at IS NULL AND uid <= $2
-					`, mailboxID, u.UID)
-				}
+			// Both directions use the narrow live (mailbox_id, uid) index.
+			if uint32(u.UID) > uidNext/2 {
+				batch.Queue(`
+					SELECT $3::int - COUNT(*)::int FROM messages
+					WHERE mailbox_id = $1 AND expunged_at IS NULL AND uid > $2
+				`, mailboxID, u.UID, messageCount)
 			} else {
-				if uint32(u.UID) > (uidNext / 2) {
-					// Expunged backward count. The expunge sequence number must be the message's
-					// position in the CLIENT's pre-poll view: messages it already knew
-					// (created_modseq <= sinceModSeq) that it has not yet been told are gone
-					// (expunged_at IS NULL OR expunged_modseq > sinceModSeq). Restricting every term to
-					// created_modseq <= sinceModSeq keeps messages added in this same poll (and
-					// create+expunge-in-window phantoms) out of the count.
-					// ClientTotal = ClientKnownActive + ClientKnownExpungedSince
-					// SeqNum = ClientTotal - COUNT(ClientView AND uid > Target)
-					if !clientTotalKnown {
-						if err := tx.QueryRow(ctx, `
-							SELECT COUNT(*)::int FROM messages
-							WHERE mailbox_id = $1 AND created_modseq <= $2
-							  AND (expunged_at IS NULL OR expunged_modseq > $2)
-						`, mailboxID, sinceModSeq).Scan(&clientTotal); err != nil {
-							return nil, fmt.Errorf("failed to count the client's pre-poll view: %w", err)
-						}
-						clientTotalKnown = true
-					}
-					batch.Queue(`
-						SELECT $4::int - COUNT(*)::int
-						FROM messages
-						WHERE mailbox_id = $1 AND created_modseq <= $2 AND (expunged_at IS NULL OR expunged_modseq > $2) AND uid > $3
-					`, mailboxID, sinceModSeq, u.UID, clientTotal)
-				} else {
-					// Expunged forward count: client-view messages (created at/before sinceModSeq,
-					// not yet acked as expunged) with uid <= target.
-					batch.Queue(`
-						SELECT COUNT(*)::int FROM messages
-						WHERE mailbox_id = $1 AND created_modseq <= $2 AND (expunged_at IS NULL OR expunged_modseq > $2) AND uid <= $3
-					`, mailboxID, sinceModSeq, u.UID)
-				}
+				batch.Queue(`
+					SELECT COUNT(*)::int FROM messages
+					WHERE mailbox_id = $1 AND expunged_at IS NULL AND uid <= $2
+				`, mailboxID, u.UID)
 			}
 		}
-
 		br := tx.SendBatch(ctx, batch)
 		for i := range rawUpdates {
-			var seq uint32
-			if err := br.QueryRow().Scan(&seq); err != nil {
-				_ = br.Close()
+			if err := br.QueryRow().Scan(&rawUpdates[i].SeqNum); err != nil {
+				br.Close()
 				return nil, fmt.Errorf("failed to count sparse sequence: %w", err)
 			}
-			rawUpdates[i].SeqNum = seq
 		}
 		if err := br.Close(); err != nil {
-			return nil, fmt.Errorf("failed to close sparse sequence batch: %w", err)
+			return nil, err
 		}
 	} else {
-		// Dense stream
-		interestedUIDs := make(map[uint32]bool, len(rawUpdates))
-		for _, u := range rawUpdates {
-			interestedUIDs[uint32(u.UID)] = true
-		}
-		seqMap := make(map[uint32]uint32, len(rawUpdates))
-
-		// OPTIMIZATION: Using expunged_at IS NULL matches the active partial covering index.
+		// Merge the sorted changes with live UIDs. An expunged UID falls
+		// between rows (or beyond the last live UID, even in an empty mailbox).
 		seqRows, err := tx.Query(ctx, `
-			SELECT uid, expunged_modseq
-			FROM messages
-			WHERE mailbox_id = $1 AND (expunged_at IS NULL OR (expunged_modseq > $2 AND created_modseq <= $2))
+			SELECT uid FROM messages
+			WHERE mailbox_id = $1 AND expunged_at IS NULL AND uid <= $2
 			ORDER BY uid ASC
-		`, mailboxID, sinceModSeq)
+		`, mailboxID, rawUpdates[len(rawUpdates)-1].UID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query sequences: %w", err)
 		}
 		defer seqRows.Close()
-
-		activeCount := uint32(0)
-		expungedOffset := uint32(0)
-
+		var live uint32
+		i := 0
 		for seqRows.Next() {
-			var uid uint32
-			var exp sql.NullInt64
-			if err := seqRows.Scan(&uid, &exp); err != nil {
+			var uid imap.UID
+			if err := seqRows.Scan(&uid); err != nil {
 				return nil, fmt.Errorf("failed to scan sequence row: %w", err)
 			}
-			if !exp.Valid {
-				activeCount++
-			} else {
-				expungedOffset++
+			for i < len(rawUpdates) && rawUpdates[i].UID < uid {
+				rawUpdates[i].SeqNum = live
+				i++
 			}
-
-			if interestedUIDs[uid] {
-				if !exp.Valid {
-					seqMap[uid] = activeCount
-				} else {
-					seqMap[uid] = activeCount + expungedOffset
-				}
-				if len(seqMap) == len(interestedUIDs) {
-					break // Early exit: all modified messages mapped
-				}
-			}
+			live++
 		}
 		if err := seqRows.Err(); err != nil {
 			return nil, fmt.Errorf("error iterating sequences: %w", err)
 		}
-
-		for i := range rawUpdates {
-			rawUpdates[i].SeqNum = seqMap[uint32(rawUpdates[i].UID)]
+		for ; i < len(rawUpdates); i++ {
+			rawUpdates[i].SeqNum = live
 		}
 	}
+	restoreExpungeSequences(rawUpdates)
 
 	// Sort correctly for correct IMAP processing:
 	// Expunged processed top-down, flags processed bottom-up.
@@ -391,4 +321,19 @@ func (db *Database) PollMailbox(ctx context.Context, mailboxID int64, sinceModSe
 
 	pollData.Updates = rawUpdates
 	return &pollData, nil
+}
+
+// restoreExpungeSequences converts live prefix counts to pre-poll ranks for
+// expunges only. Changes must be sorted by ascending UID.
+func restoreExpungeSequences(changes []MessageUpdate) {
+	var delta int64
+	for i, u := range changes {
+		switch {
+		case u.IsExpunge:
+			delta++
+			changes[i].SeqNum = uint32(int64(u.SeqNum) + delta)
+		case u.IsNew:
+			delta--
+		}
+	}
 }

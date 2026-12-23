@@ -240,12 +240,21 @@ func (rd *ResilientDatabase) GetMessagesByNumSetWithRetry(ctx context.Context, m
 // subsequent chunk's DB timeout, replay already-delivered chunks on retry, or trip
 // the database circuit breaker on consumer errors.
 func (rd *ResilientDatabase) StreamMessagesByNumSetWithRetry(ctx context.Context, mailboxID int64, numSet imap.NumSet, cb db.MessageStreamCallback, includeBodyStructure ...bool) error {
+	fields := db.FetchFull
+	if len(includeBodyStructure) > 0 && includeBodyStructure[0] {
+		fields = db.FetchWithBodyStructure
+	}
+	return rd.StreamFetchWithRetry(ctx, mailboxID, numSet, cb, fields)
+}
+
+// StreamFetchWithRetry keeps the requested projection across chunk retries.
+func (rd *ResilientDatabase) StreamFetchWithRetry(ctx context.Context, mailboxID int64, numSet imap.NumSet, cb db.MessageStreamCallback, fields db.FetchFields) error {
 	runStep := func(ctx context.Context, step func(context.Context, *db.Database) error) error {
 		return rd.runMessageStreamStep(ctx, readRetryConfig, func(stepCtx context.Context) error {
 			return step(stepCtx, rd.getOperationalDatabaseForOperation(stepCtx, false))
 		})
 	}
-	return db.StreamMessagesByNumSetWithRunner(ctx, runStep, mailboxID, numSet, cb, includeBodyStructure...)
+	return db.StreamFetchWithRunner(ctx, runStep, mailboxID, numSet, cb, fields)
 }
 
 func (rd *ResilientDatabase) runMessageStreamStep(ctx context.Context, retryCfg retry.BackoffConfig, step func(context.Context) error) error {

@@ -287,7 +287,16 @@ func (s *IMAPSession) fetch(ctx context.Context, w *imapserver.FetchWriter, numS
 		return imapErr
 	}
 
-	needsBodyStructure := options.BodyStructure != nil
+	fields := db.FetchFull
+	if options.BodyStructure != nil {
+		fields = db.FetchWithBodyStructure
+	} else if !options.Envelope && options.Preview == nil && len(options.BodySection) == 0 &&
+		len(options.BinarySection) == 0 && len(options.BinarySectionSize) == 0 {
+		fields = db.FetchBasic
+		if options.Flags || options.ModSeq || options.ChangedSince > 0 {
+			fields = db.FetchState
+		}
+	}
 
 	// Determine if this FETCH implicitly marks messages as \Seen: any BODY[] or
 	// BINARY[] that is not the .PEEK form (RFC 9051 §6.4.5). Not in a mailbox
@@ -411,7 +420,7 @@ func (s *IMAPSession) fetch(ctx context.Context, w *imapserver.FetchWriter, numS
 		return nil
 	}
 
-	err := s.server.rdb.StreamMessagesByNumSetWithRetry(view.context(ctx), selectedMailboxID, decodedNumSet, cb, needsBodyStructure)
+	err := s.server.rdb.StreamFetchWithRetry(view.context(ctx), selectedMailboxID, decodedNumSet, cb, fields)
 	if writeErr != nil {
 		// Bypass explicit metric tracking for socket disconnections, identically to pre-streaming behavior
 		return writeErr

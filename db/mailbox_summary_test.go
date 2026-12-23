@@ -192,3 +192,19 @@ func TestGetMailboxSummaryFirstUnseen(t *testing.T) {
 		require.NoError(t, tx.Commit(ctx))
 	})
 }
+
+func TestFirstUnseenImportedUIDOrder(t *testing.T) {
+	d, account, mailbox := setupSearchTestDatabase(t)
+	defer d.Close()
+	ctx := context.Background()
+	tx, err := d.GetWritePool().Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx)
+	insertTestMessageWithUID(t, d, ctx, tx, account, mailbox, "INBOX", 10, []imap.Flag{imap.FlagSeen})
+	insertTestMessageWithUID(t, d, ctx, tx, account, mailbox, "INBOX", 30, nil)
+	insertTestMessageWithUID(t, d, ctx, tx, account, mailbox, "INBOX", 20, nil)
+	require.NoError(t, tx.Commit(ctx))
+	seq, err := d.GetFirstUnseenSeqNum(ctx, mailbox)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), seq)
+}

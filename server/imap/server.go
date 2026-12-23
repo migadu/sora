@@ -335,6 +335,7 @@ type IMAPServer struct {
 	// per-session). Used to compute NumRecent across sessions per RFC 3501 §2.3.2.
 	// In-memory and bounded: entries are evicted on restart and under pressure.
 	mailboxRecentUIDs recentUIDTracker
+	firstUnseen       firstUnseenCache
 
 	// Client capability filtering
 	capFilters []ClientCapabilityFilter
