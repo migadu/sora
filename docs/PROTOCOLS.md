@@ -540,10 +540,13 @@ In both memory cases the message is not marked `\Seen`, and nothing of its respo
 
 Other rules for FETCH:
 
-- **Implicit `\Seen`.** `BODY[...]` and `BINARY[...]` without `.PEEK` set `\Seen`, one message at a
-  time, just before that message's response. A FETCH that fails part way has set `\Seen` only
-  on the messages it answered. When the flag changes, the response includes the new `FLAGS`
-  (and `MODSEQ` once CONDSTORE is enabled).
+- **Implicit `\Seen`.** `BODY[...]` and `BINARY[...]` without `.PEEK` set `\Seen` just before the
+  responses, on a few messages at a time: up to 256 KB or 100 messages, or as many as could be
+  prepared in 200 ms. Their bodies are loaded and their items extracted first, so a FETCH that fails
+  at a message has set `\Seen` only on the messages it answered. It is one message at a time when the
+  client has closed the connection or already sent more. If the connection breaks while a group is
+  being sent, messages of that group can be `\Seen` without having reached the client. When the flag
+  changes, the response includes the new `FLAGS` (and `MODSEQ` once CONDSTORE is enabled).
 - **ENVELOPE.** The date is the message's `Date:` header in the zone it was written in, and
   `NIL` when the message has no `Date:` header that parses (SORT and THREAD then use the
   INTERNALDATE). The message ID is `NIL` when the message has no `Message-ID:` header. An address
