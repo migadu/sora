@@ -1098,10 +1098,11 @@ func (d *Database) GetMailboxSummary(ctx context.Context, mailboxID int64) (*Mai
 	return &s, nil
 }
 
-// GetFirstUnseenSeqNum uses the partial unseen index to bound the UID
-// prefix. Count that prefix while checking for an earlier unseen UID (a
-// missing state row or an imported UID out of message ID order). Only that
-// exceptional case needs a second count, in the same snapshot.
+// GetFirstUnseenSeqNum checks a short UID-ordered prefix before doing
+// any aggregate work. Legacy mailboxes may have no state rows at all.
+// Without an indexed candidate, keep streaming until the first missing
+// row. With a candidate, cap individual state probes so a long seen
+// prefix can still be counted and checked in one set-based pass.
 func (d *Database) GetFirstUnseenSeqNum(ctx context.Context, mailboxID int64) (uint32, error) {
 	inMailbox := "m.expunged_at IS NULL"
 	args := []any{mailboxID}
@@ -1115,22 +1116,30 @@ func (d *Database) GetFirstUnseenSeqNum(ctx context.Context, mailboxID int64) (u
 			JOIN messages m ON m.id = ms.message_id AND m.mailbox_id = ms.mailbox_id
 			WHERE ms.mailbox_id = $1 AND (ms.flags & %d) = 0 AND %s
 			ORDER BY ms.message_id LIMIT 1
+		), early AS (
+			SELECT m.id, m.uid, row_number() OVER (ORDER BY m.uid) AS seq
+			FROM messages m WHERE m.mailbox_id = $1 AND %s
+			ORDER BY m.uid
+			LIMIT CASE WHEN EXISTS (SELECT 1 FROM candidate) THEN 16 END
 		), prefix AS (
 			SELECT count(*) AS total, min(m.uid) FILTER (WHERE ms.message_id IS NULL) AS earlier
 			FROM messages m LEFT JOIN message_state ms
 			  ON ms.message_id = m.id AND ms.mailbox_id = m.mailbox_id AND (ms.flags & %d) <> 0
 			WHERE m.mailbox_id = $1 AND %s
-			  AND m.uid < COALESCE((SELECT uid FROM candidate), 9223372036854775807)
+			  AND m.uid < (SELECT uid FROM candidate)
 		)
-		SELECT CASE
-			WHEN earlier IS NOT NULL THEN (
+		SELECT COALESCE((
+			SELECT e.seq FROM early e
+			WHERE (COALESCE((SELECT ms.flags FROM message_state ms
+				WHERE ms.message_id = e.id AND ms.mailbox_id = $1), 0) & %d) = 0
+			ORDER BY e.uid LIMIT 1
+		), CASE WHEN EXISTS (SELECT 1 FROM candidate) THEN (
+			SELECT CASE WHEN earlier IS NULL THEN total + 1 ELSE (
 				SELECT count(*) + 1 FROM messages m
 				WHERE m.mailbox_id = $1 AND %s AND m.uid < earlier
-			)
-			WHEN EXISTS (SELECT 1 FROM candidate) THEN total + 1
-			ELSE 0
-		END FROM prefix
-	`, FlagSeen, inMailbox, FlagSeen, inMailbox, inMailbox)
+			) END FROM prefix
+		) ELSE 0 END)
+	`, FlagSeen, inMailbox, inMailbox, FlagSeen, inMailbox, FlagSeen, inMailbox)
 	var seq uint32
 	err := d.readQuerier(ctx).QueryRow(ctx, query, args...).Scan(&seq)
 	if err != nil {
