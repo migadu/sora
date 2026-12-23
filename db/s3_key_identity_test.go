@@ -70,15 +70,15 @@ func TestCopyMessagesKeepsSourceS3KeyForSameAccount(t *testing.T) {
 	tx, err := db.GetWritePool().Begin(ctx)
 	require.NoError(t, err)
 	uids := []imap.UID{srcUID}
-	_, newIDs, err := db.CopyMessages(ctx, tx, &uids, inboxID, archive.ID, accountID, "example.com", "renamed", "test-instance", nil, nil)
+	_, copied, err := db.CopyMessages(ctx, tx, &uids, inboxID, archive.ID, accountID, "example.com", "renamed", "test-instance", nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
-	require.Len(t, newIDs, 1)
+	require.Len(t, copied.IDs, 1)
 
 	var localpart string
 	var uploaded bool
 	require.NoError(t, db.GetWritePool().QueryRow(ctx,
-		`SELECT s3_localpart, uploaded FROM messages WHERE id = $1`, newIDs[0]).Scan(&localpart, &uploaded))
+		`SELECT s3_localpart, uploaded FROM messages WHERE id = $1`, copied.IDs[0]).Scan(&localpart, &uploaded))
 	require.Equal(t, srcLocalpart, localpart, "the copy must point at the key the object was uploaded under")
 	require.True(t, uploaded, "the copy inherits uploaded=TRUE, which is only valid under the source key")
 }

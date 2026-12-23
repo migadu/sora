@@ -108,6 +108,14 @@ var ErrMoveSourceChanged = errors.New("a source message changed during the move"
 // caller looked wrote only the source's key. sourceHashes and destObjects may be nil, as
 // they are when every source row belongs to destAccountID.
 func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string) (map[imap.UID]imap.UID, error) {
+	uidMap, _, err := db.MoveMessagesReturningRows(ctx, tx, ids, srcMailboxID, destMailboxID, destAccountID, destS3Domain, destS3Localpart, instanceID, sourceHashes, destObjects)
+	return uidMap, err
+}
+
+// MoveMessagesReturningRows is MoveMessages for a caller that also needs to identify the new
+// rows, so that it can look for them if the acknowledgement of the COMMIT is lost
+// (CountInsertedRows).
+func (db *Database) MoveMessagesReturningRows(ctx context.Context, tx pgx.Tx, ids *[]imap.UID, srcMailboxID, destMailboxID int64, destAccountID int64, destS3Domain string, destS3Localpart string, instanceID string, sourceHashes map[imap.UID]string, destObjects []string) (map[imap.UID]imap.UID, *InsertedRows, error) {
 	// Map to store the original UID to new UID mapping
 	messageUIDMap := make(map[imap.UID]imap.UID)
 	if destObjects == nil {
@@ -121,7 +129,7 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 	}
 
 	if err := lockS3SourceClaims(ctx, tx, srcMailboxID, destMailboxID, destAccountID, ids, destObjects); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Serialize unseen_count maintenance for both mailboxes by locking their
@@ -130,24 +138,24 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 	// keeps a consistent lock ordering, so a concurrent MOVE between the same two
 	// mailboxes cannot deadlock (A->B and B->A lock the same rows in the same order).
 	if err := lockMailboxStatsPair(ctx, tx, srcMailboxID, destMailboxID); err != nil {
-		return nil, fmt.Errorf("failed to lock mailbox stats for move on mailboxes %d and %d: %w", srcMailboxID, destMailboxID, err)
+		return nil, nil, fmt.Errorf("failed to lock mailbox stats for move on mailboxes %d and %d: %w", srcMailboxID, destMailboxID, err)
 	}
 	var srcWindow *ModSeqWindow
 	if srcMailboxID != destMailboxID {
 		srcWindow = modSeqWindowFor(ctx, srcMailboxID)
 	}
 	if err := srcWindow.begin(ctx, tx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	window := modSeqWindowFor(ctx, destMailboxID)
 	if err := window.begin(ctx, tx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// From here to the commit a rekey must not rename a source. The row locks below would
 	// hold it off too, but a rekey waiting for them holds the FTS lock restageFTS needs.
 	if err := lockRekeySources(ctx, tx, srcMailboxID, ids); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Lock source message rows early (before INSERT triggers) to establish a
@@ -166,7 +174,7 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 	`, srcMailboxID, ids)
 	if err != nil {
 		logger.Error("Database: failed to query source messages", "err", err)
-		return nil, fmt.Errorf("%w: %w", consts.ErrInternalError, err)
+		return nil, nil, fmt.Errorf("%w: %w", consts.ErrInternalError, err)
 	}
 	defer rows.Close()
 
@@ -179,13 +187,13 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 		var sourceUID imap.UID
 		var contentHash string
 		if err := rows.Scan(&messageID, &sourceUID, &sourceAccountID, &contentHash); err != nil {
-			return nil, fmt.Errorf("failed to scan message ID and UID: %w", err)
+			return nil, nil, fmt.Errorf("failed to scan message ID and UID: %w", err)
 		}
 		// The row is locked now, so its hash is the one the INSERT below copies: a row
 		// re-keyed to the owner must still have the hash the caller made its body
 		// available for under the owner's key (sourceHashes).
 		if srcMailboxID != destMailboxID && sourceAccountID != destAccountID && contentHash != sourceHashes[sourceUID] {
-			return nil, fmt.Errorf("%w: UID %d", ErrMoveSourceChanged, sourceUID)
+			return nil, nil, fmt.Errorf("%w: UID %d", ErrMoveSourceChanged, sourceUID)
 		}
 		messageIDs = append(messageIDs, messageID)
 		sourceUIDsForMap = append(sourceUIDsForMap, sourceUID)
@@ -194,19 +202,19 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 		rekeyed = append(rekeyed, sourceAccountID != destAccountID && srcMailboxID != destMailboxID)
 	}
 	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating through source messages: %w", err)
+		return nil, nil, fmt.Errorf("error iterating through source messages: %w", err)
 	}
 
 	if len(messageIDs) == 0 {
 		logger.Warn("Database: no messages found to move", "mailbox_id", srcMailboxID)
-		return messageUIDMap, nil
+		return messageUIDMap, nil, nil
 	}
 
 	// Atomically increment highest_uid for the number of messages being moved.
 	numToMove := int64(len(messageIDs))
 	newHighestUID, err := reserveMailboxUIDs(ctx, tx, destMailboxID, numToMove, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Calculate the new UIDs for the moved messages, and split them by whether the
@@ -227,8 +235,10 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 	// Fetch destination mailbox name within the same transaction
 	var destMailboxName string
 	if err := tx.QueryRow(ctx, "SELECT name FROM mailboxes WHERE id = $1", destMailboxID).Scan(&destMailboxName); err != nil {
-		return nil, fmt.Errorf("failed to get destination mailbox name: %w", err)
+		return nil, nil, fmt.Errorf("failed to get destination mailbox name: %w", err)
 	}
+
+	var inserted *InsertedRows
 
 	// Batch insert the moved messages.
 	//
@@ -247,12 +257,12 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 		`, srcMailboxID, messageIDs)
 		if err != nil {
 			logger.Error("Database: failed to mark messages as expunged for same-mailbox move", "err", err)
-			return nil, fmt.Errorf("failed to mark messages as expunged: %w", err)
+			return nil, nil, fmt.Errorf("failed to mark messages as expunged: %w", err)
 		}
 
 		// Step 2: Insert new copies with new UIDs
 		// The expunged messages are now excluded from the unique index, so this succeeds
-		_, err = tx.Exec(ctx, `
+		inserted, err = queryInsertedRows(ctx, tx, `
 			WITH src_data AS (
 				SELECT
 					m.account_id, m.content_hash, m.uploaded, m.message_id, m.in_reply_to, m."references",
@@ -282,17 +292,18 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 					nextval('messages_modseq') AS created_modseq,
 					new_uid
 				FROM src_data
-				RETURNING id, uid
+				RETURNING id, uid, created_at
 			)
 			INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
 			SELECT i.id, $1, COALESCE(ms.flags, 0), COALESCE(ms.custom_flags, '[]'::jsonb), NOW(), nextval('messages_modseq')
 			FROM inserted i
 			JOIN src_data s ON s.new_uid = i.uid
 			LEFT JOIN message_state ms ON ms.message_id = s.original_id
+			RETURNING message_id, (SELECT min(created_at) FROM inserted)
 		`, srcMailboxID, destMailboxName, messageIDs, newUIDs)
 		if err != nil {
 			logger.Error("Database: failed to insert new messages for same-mailbox move", "err", err)
-			return nil, fmt.Errorf("failed to move messages: %w", err)
+			return nil, nil, fmt.Errorf("failed to move messages: %w", err)
 		}
 		logger.Info("Database: moved message(s) with new UIDs in same-mailbox move (old messages marked as expunged)", "count", len(messageIDs))
 	} else {
@@ -304,7 +315,7 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 		// its messages — the per-message inconsistency that trips strict clients.
 		customFlagsCanon, err := db.canonicalizeMovedCustomFlags(ctx, tx, destMailboxID, messageIDs)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		// Flags the user may not set in the destination are left out (WithDestinationRights).
@@ -312,7 +323,7 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 		protectedSystem, protectedKeywords := protectedDestinationFlags(ctx)
 
 		// Different mailbox: normal insert from existing rows
-		_, err = tx.Exec(ctx, `
+		inserted, err = queryInsertedRows(ctx, tx, `
 			WITH src_data AS (
 				SELECT
 					m.content_hash, m.uploaded, m.message_id, m.in_reply_to, m."references",
@@ -352,17 +363,18 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 					nextval('messages_modseq') AS created_modseq,
 					new_uid
 				FROM src_data
-				RETURNING id, uid
+				RETURNING id, uid, created_at
 			)
 			INSERT INTO message_state (message_id, mailbox_id, flags, custom_flags, flags_changed_at, updated_modseq)
 			SELECT i.id, $1, COALESCE(ms.flags, 0) & ~$10::int, CASE WHEN $11 THEN '[]'::jsonb ELSE s.custom_flags_canon END, NOW(), nextval('messages_modseq')
 			FROM inserted i
 			JOIN src_data s ON s.new_uid = i.uid
 			LEFT JOIN message_state ms ON ms.message_id = s.original_id
+			RETURNING message_id, (SELECT min(created_at) FROM inserted)
 		`, destMailboxID, destMailboxName, messageIDs, newUIDs, customFlagsCanon, destAccountID, destS3Domain, destS3Localpart, destObjects, protectedSystem, protectedKeywords)
 		if err != nil {
 			logger.Error("Database: failed to batch insert messages into destination mailbox", "err", err)
-			return nil, fmt.Errorf("failed to move messages: %w", err)
+			return nil, nil, fmt.Errorf("failed to move messages: %w", err)
 		}
 	}
 
@@ -372,10 +384,10 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 	// not-yet-uploaded message would never reach the owner's path and would
 	// become unreadable once local staging is cleaned up.
 	if err := db.restagePendingUploads(ctx, tx, destMailboxID, keptUIDs, rekeyedUIDs, instanceID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := db.restageFTS(ctx, tx, destMailboxID, rekeyedUIDs); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Mark the original messages as expunged in the source mailbox
@@ -391,17 +403,17 @@ func (db *Database) MoveMessages(ctx context.Context, tx pgx.Tx, ids *[]imap.UID
 
 		if err != nil {
 			logger.Error("Database: failed to mark original messages as expunged", "err", err)
-			return nil, fmt.Errorf("failed to mark original messages as expunged: %w", err)
+			return nil, nil, fmt.Errorf("failed to mark original messages as expunged: %w", err)
 		}
 	}
 
 	if err := srcWindow.end(ctx, tx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := window.end(ctx, tx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return messageUIDMap, nil
+	return messageUIDMap, inserted, nil
 }
 
 // canonicalizeMovedCustomFlags returns, for each id in messageIDs (in order), the

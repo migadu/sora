@@ -16,6 +16,7 @@ import (
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/helpers"
 	"github.com/migadu/sora/pkg/metrics"
+	"github.com/migadu/sora/pkg/resilient"
 	"github.com/migadu/sora/server"
 
 	_ "github.com/emersion/go-message/charset"
@@ -465,6 +466,12 @@ func (s *IMAPSession) Append(ctx context.Context, mboxName string, r imap.Litera
 		// A duplicate is answered with the UID of a message this APPEND did
 		// not create, which still gets its NOTIFY MessageNew FETCH.
 		ownMessagesDone()
+
+		if errors.Is(err, resilient.ErrCommitOutcomeUnknown) {
+			// It may have been stored after all: what this session reads next must
+			// not come from a replica that has yet to learn of it.
+			s.useMasterDB.Store(true)
+		}
 
 		if errors.Is(err, consts.ErrMailboxNotFound) {
 			refusal := deletedDestination()

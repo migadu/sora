@@ -229,6 +229,11 @@ func (s *IMAPSession) Move(ctx context.Context, w *imapserver.MoveWriter, numSet
 	messageUIDMap, err := s.server.rdb.MoveMessagesWithRetry(writeCtx, &sourceUIDs, selectedMailboxID, destMailbox.ID, destMailbox.AccountID, destS3Domain, destS3Localpart, s.server.instanceID, sourceHashes, destHashes, ensureDestObject)
 	if err != nil {
 		ownMessagesDone()
+		if errors.Is(err, resilient.ErrCommitOutcomeUnknown) {
+			// It may have been applied after all: what this session reads next must
+			// not come from a replica that has yet to learn of it.
+			s.useMasterDB.Store(true)
+		}
 		var destErr *resilient.DestObjectError
 		if errors.As(err, &destErr) {
 			return s.crossAccountObjectError(destObjects[destErr.ContentHash].sourcePending, destErr.Err)

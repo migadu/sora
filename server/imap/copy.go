@@ -200,7 +200,7 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 	// RFC 4314 §4: a flag the user may not set in the destination is left out of the
 	// copies, and must not fail the COPY.
 	writeCtx = db.WithDestinationRights(writeCtx, destRights)
-	uidMap, newMessageIDs, err := s.server.rdb.CopyMessagesWithRetry(writeCtx, &sourceUIDs, selectedMailboxID, destMailbox.ID, destMailbox.AccountID, destS3Domain, destS3Localpart, s.server.instanceID, sourceHashes, destHashes, ensureDestObject)
+	uidMap, copiedRows, err := s.server.rdb.CopyMessagesWithRetry(writeCtx, &sourceUIDs, selectedMailboxID, destMailbox.ID, destMailbox.AccountID, destS3Domain, destS3Localpart, s.server.instanceID, sourceHashes, destHashes, ensureDestObject)
 	if err != nil {
 		var destErr *resilient.DestObjectError
 		switch {
@@ -211,11 +211,11 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 			// Answering OK here on a copy that rolled back is the dangerous outcome — a
 			// client that implements move as COPY+STORE+EXPUNGE would then delete the
 			// source of messages that never reached the destination. Resolve it exactly:
-			// the copied rows carry BIGSERIAL ids that exist iff the transaction committed,
-			// so read them back. Only a confirmed commit yields OK; every other case
-			// (confirmed rollback, or a read-back that itself fails) yields a retryable NO,
-			// which is loss-safe because a rolled-back copy left the source intact.
-			committed, rbErr := s.server.rdb.CopiedMessagesCommittedWithRetry(ctx, newMessageIDs)
+			// the copied rows exist iff the transaction committed, so look for them. Only a
+			// confirmed commit yields OK; every other case (confirmed rollback, or a read-back
+			// that itself fails) yields a retryable NO, which is loss-safe because a
+			// rolled-back copy left the source intact.
+			committed, rbErr := s.server.rdb.CopiedMessagesCommittedWithRetry(ctx, copiedRows)
 			if rbErr != nil {
 				s.WarnLog("COPY commit outcome unknown and read-back failed; answering retryable NO",
 					"error", rbErr, "commit_error", err)
@@ -234,7 +234,7 @@ func (s *IMAPSession) Copy(ctx context.Context, numSet imap.NumSet, mboxName str
 			// Confirmed committed despite the lost acknowledgement: the captured uidMap is
 			// authoritative, so fall through to the normal success path.
 			s.WarnLog("COPY commit acknowledgement was lost but read-back confirms the copy committed; answering OK",
-				"messages", len(newMessageIDs))
+				"messages", len(copiedRows.IDs))
 		case errors.Is(err, consts.ErrMailboxNotFound):
 			return nil, deletedDestination()
 		case errors.Is(err, db.ErrCrossAccountBodyLimit):
