@@ -1031,6 +1031,7 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 	}
 
 	var expiredCerts []expiredCertificate
+	var leftovers []leftoverChallenge
 	now := time.Now()
 
 	// clean fails if it could not read a certificate (it cannot tell whether that one
@@ -1066,25 +1067,25 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 		}
 
 		// Download and parse certificate to check expiry
-		certData, version, etag, err := readTLSObject(ctx, s3store, key)
+		object, err := readTLSObject(ctx, s3store, key)
 		if err != nil {
 			logger.Warn("Failed to download certificate", "key", key, "error", err)
 			failures = append(failures, fmt.Errorf("read S3 object %s: %w", key, err))
 			continue
 		}
 
-		markerData, markerErr := readLegacyDeletionMarker(ctx, s3store, key, certData, knownKeys)
+		markerData, markerErr := readLegacyDeletionMarker(ctx, s3store, key, object.data, knownKeys)
 		if markerErr != nil {
 			logger.Warn("Failed to read certificate deletion marker", "key", key, "error", markerErr)
 			failures = append(failures, fmt.Errorf("read S3 deletion marker for %s: %w", key, markerErr))
 			continue
 		}
-		pending, pendingExpiry, pendingErr := tlsmanager.PendingCertificateCleanup(certData)
+		pending, pendingExpiry, pendingErr := tlsmanager.PendingCertificateCleanup(object.data)
 		if pendingErr != nil {
 			failures = append(failures, fmt.Errorf("decode S3 object %s: %w", key, pendingErr))
 			continue
 		}
-		decodedData, absent, decodeErr := tlsmanager.DecodeCertificateObjectData(certData, markerData)
+		decodedData, absent, decodeErr := tlsmanager.DecodeCertificateObjectData(object.data, markerData)
 		if decodeErr != nil {
 			failures = append(failures, fmt.Errorf("decode S3 object %s: %w", key, decodeErr))
 			continue
@@ -1094,6 +1095,14 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 				certInfo.Expiry = pendingExpiry
 				certInfo.CertType = "pending history"
 				expiredCerts = append(expiredCerts, expiredCertificate{CertificateInfo: certInfo, historyOnly: true})
+			}
+			continue
+		}
+		// A challenge entry is no certificate of the server, even when it holds one. A
+		// recent one may belong to an order in progress.
+		if name, ok := tlsmanager.ChallengeCacheName(key, decodedData); ok {
+			if object.leftoverAt(now) {
+				leftovers = append(leftovers, leftoverChallenge{key: key, name: name, stored: object.modified})
 			}
 			continue
 		}
@@ -1107,8 +1116,8 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 		if certInfo.Expiry.Before(now) {
 			expiredCerts = append(expiredCerts, expiredCertificate{
 				CertificateInfo:   certInfo,
-				version:           version,
-				etag:              etag,
+				version:           object.version,
+				etag:              object.etag,
 				hasPendingHistory: pending,
 			})
 		} else if pending {
@@ -1118,7 +1127,7 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 		}
 	}
 
-	if len(expiredCerts) == 0 {
+	if len(expiredCerts) == 0 && len(leftovers) == 0 {
 		fmt.Println("No expired certificates found.")
 		return failed()
 	}
@@ -1143,14 +1152,28 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 		cert.InLocalCache = localPath != ""
 	}
 
-	// Display expired certificates
-	fmt.Printf("Found %d expired certificate(s):\n\n", len(expiredCerts))
+	// Display expired certificates and leftover challenges
+	var found []string
+	if len(expiredCerts) > 0 {
+		found = append(found, fmt.Sprintf("%d expired certificate(s)", len(expiredCerts)))
+		fmt.Printf("Found %d expired certificate(s):\n\n", len(expiredCerts))
+	}
 	for _, cert := range expiredCerts {
 		expiredDays := int(now.Sub(cert.Expiry).Hours() / 24)
 		fmt.Printf("  %s (%s) - expired %d days ago\n", cert.Domain, cert.CertType, expiredDays)
 		if cert.InLocalCache {
 			fmt.Printf("    local copy: %s\n", cert.LocalPath)
 		}
+	}
+	if len(leftovers) > 0 {
+		if len(expiredCerts) > 0 {
+			fmt.Println()
+		}
+		found = append(found, fmt.Sprintf("%d leftover challenge object(s)", len(leftovers)))
+		fmt.Printf("Found %d leftover challenge object(s) of old certificate orders:\n\n", len(leftovers))
+	}
+	for _, challenge := range leftovers {
+		fmt.Printf("  %s (%s) - stored %d days ago\n", challenge.key, challenge.kind(), int(now.Sub(challenge.stored).Hours()/24))
 	}
 
 	if dryRun {
@@ -1160,7 +1183,7 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 
 	// Confirm deletion
 	if !force {
-		fmt.Printf("\nDelete these %d expired certificate(s)? [y/N]: ", len(expiredCerts))
+		fmt.Printf("\nDelete these %s? [y/N]: ", strings.Join(found, " and "))
 		var response string
 		fmt.Scanln(&response)
 		if response != "y" && response != "Y" && response != "yes" {
@@ -1214,8 +1237,66 @@ func cleanTLSCertificates(ctx context.Context, cfg AdminConfig, cacheDir string,
 		}
 	}
 
-	fmt.Printf("\nDeleted %d expired certificate(s) from S3 and %d file(s) from the local cache\n", deleted, removed)
+	deletedChallenges := 0
+	for _, challenge := range leftovers {
+		gone, err := challenge.remove(ctx, s3store, cache)
+		if err != nil {
+			logger.Warn("Failed to delete leftover challenge from S3", "key", challenge.key, "error", err)
+			failures = append(failures, fmt.Errorf("delete S3 object %s: %w", challenge.key, err))
+		} else if gone {
+			logger.Info("Deleted leftover challenge from S3", "key", challenge.key)
+			deletedChallenges++
+		}
+	}
+
+	fmt.Println()
+	if len(expiredCerts) > 0 {
+		fmt.Printf("Deleted %d expired certificate(s) from S3 and %d file(s) from the local cache\n", deleted, removed)
+	}
+	if len(leftovers) > 0 {
+		fmt.Printf("Deleted %d leftover challenge object(s) from S3\n", deletedChallenges)
+	}
 	return failed()
+}
+
+// challengeLeftoverAge is how old an ACME challenge entry must be for clean to take it for
+// a leftover. An order runs for minutes, and removes its challenge entries when it ends:
+// one stays behind only if the node died or lost S3 meanwhile.
+const challengeLeftoverAge = 24 * time.Hour
+
+// leftoverChallenge is an ACME challenge entry that no order needs any more.
+type leftoverChallenge struct {
+	key    string // the S3 object
+	name   string // its autocert cache name
+	stored time.Time
+}
+
+func (c leftoverChallenge) kind() string {
+	if domain, ok := strings.CutSuffix(c.name, "+token"); ok {
+		return "TLS-ALPN-01 challenge for " + domain
+	}
+	return "HTTP-01 challenge"
+}
+
+// remove deletes the object the way the server does after an order, which leaves no
+// deletion barrier. It looks at the object again first: a new order for the same domain
+// may have stored its own challenge there since, and then the object stays.
+func (c leftoverChallenge) remove(ctx context.Context, s3store *storage.S3Storage, cache *tlsmanager.S3Cache) (bool, error) {
+	object, err := readTLSObject(ctx, s3store, c.key)
+	var missing *types.NoSuchKey
+	if errors.As(err, &missing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !object.leftoverAt(time.Now()) {
+		return false, nil
+	}
+	if err := cache.Delete(ctx, c.name); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // expiredCertificate identifies the S3 object clean read and found expired.
@@ -1227,11 +1308,24 @@ type expiredCertificate struct {
 	hasPendingHistory bool
 }
 
-// readTLSObject downloads the object at key with its opaque ETag and the version the
-// bucket served, or "" when the bucket keeps no versions. A bucket whose versioning is
-// suspended names the version "null", which every write replaces in place: that does
-// not identify what was read, so it counts as none.
-func readTLSObject(ctx context.Context, s3store *storage.S3Storage, key string) ([]byte, string, string, error) {
+// tlsObject is an object of the certificate bucket as it was read.
+type tlsObject struct {
+	data     []byte
+	version  string // "" when the bucket keeps no versions
+	etag     string // opaque
+	modified time.Time
+}
+
+// leftoverAt reports whether the object, a challenge entry, is too old at now to belong to
+// an order in progress. Without a time from the store it cannot tell, and says no.
+func (o tlsObject) leftoverAt(now time.Time) bool {
+	return !o.modified.IsZero() && now.Sub(o.modified) > challengeLeftoverAge
+}
+
+// readTLSObject downloads the object at key. A bucket whose versioning is suspended names
+// the version "null", which every write replaces in place: that does not identify what
+// was read, so it counts as none.
+func readTLSObject(ctx context.Context, s3store *storage.S3Storage, key string) (tlsObject, error) {
 	ctx, cancel := context.WithTimeout(ctx, s3store.Timeout)
 	defer cancel()
 	out, err := s3store.Client.GetObject(ctx, &s3.GetObjectInput{
@@ -1239,18 +1333,18 @@ func readTLSObject(ctx context.Context, s3store *storage.S3Storage, key string) 
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return nil, "", "", err
+		return tlsObject{}, err
 	}
 	defer out.Body.Close()
 	data, err := io.ReadAll(out.Body)
 	if err != nil {
-		return nil, "", "", err
+		return tlsObject{}, err
 	}
 	version := aws.ToString(out.VersionId)
 	if version == "null" {
 		version = ""
 	}
-	return data, version, aws.ToString(out.ETag), nil
+	return tlsObject{data: data, version: version, etag: aws.ToString(out.ETag), modified: aws.ToTime(out.LastModified)}, nil
 }
 
 // removeExpiredLocalCopy inspects a regular local snapshot and removes it under
@@ -1695,7 +1789,7 @@ func readLegacyDeletionMarker(ctx context.Context, store *storage.S3Storage, cer
 			return nil, nil
 		}
 	}
-	markerData, _, _, err := readTLSObject(ctx, store, markerKey)
+	marker, err := readTLSObject(ctx, store, markerKey)
 	if err != nil {
 		var missing *types.NoSuchKey
 		if errors.As(err, &missing) {
@@ -1703,14 +1797,14 @@ func readLegacyDeletionMarker(ctx context.Context, store *storage.S3Storage, cer
 		}
 		return nil, err
 	}
-	return markerData, nil
+	return marker.data, nil
 }
 
 // A logical tombstone remains as the publication fence but is not a certificate
 // available to delete/list unless it carries an unproven legacy state that tls delete
 // must overwrite with an explicit deletion barrier.
 func tlsObjectDeletable(ctx context.Context, store *storage.S3Storage, key string, knownKeys map[string]struct{}) (bool, error) {
-	raw, _, _, err := readTLSObject(ctx, store, key)
+	object, err := readTLSObject(ctx, store, key)
 	if err != nil {
 		var missing *types.NoSuchKey
 		if errors.As(err, &missing) {
@@ -1718,14 +1812,14 @@ func tlsObjectDeletable(ctx context.Context, store *storage.S3Storage, key strin
 		}
 		return false, err
 	}
-	if tlsmanager.UnprovenCertificateTombstone(raw) {
+	if tlsmanager.UnprovenCertificateTombstone(object.data) {
 		return true, nil
 	}
-	markerData, err := readLegacyDeletionMarker(ctx, store, key, raw, knownKeys)
+	markerData, err := readLegacyDeletionMarker(ctx, store, key, object.data, knownKeys)
 	if err != nil {
 		return false, err
 	}
-	_, absent, err := tlsmanager.DecodeCertificateObjectData(raw, markerData)
+	_, absent, err := tlsmanager.DecodeCertificateObjectData(object.data, markerData)
 	if tlsmanager.IsUnprovenCertificateError(err) {
 		return true, nil
 	}
