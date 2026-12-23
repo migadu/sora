@@ -123,16 +123,17 @@ type ServerOptions struct {
 	EnableBackendHealthCheck bool                       // Enable backend health checking (default: true)
 	RemoteDNSRefresh         *time.Duration             // Backend DNS re-resolution interval; nil = default, 0 = pin to the startup resolution
 	MaxConnections           int                        // Maximum total connections per instance (0 = unlimited, local only)
-	MaxConnectionsPerIP      int                        // Maximum connections per client IP (0 = unlimited, cluster-wide if ClusterManager provided)
+	MaxConnectionsPerIP      int                        // Maximum connections per client IP (0 = unlimited, local only)
 	TrustedNetworks          []string                   // CIDR blocks for trusted networks that bypass per-IP limits
 	TrustedProxies           []string                   // CIDR blocks for trusted proxies
 	RemoteLookup             *config.RemoteLookupConfig // RemoteLookup configuration for user routing
 	LookupCache              *config.LookupCacheConfig  // Route lookup cache configuration
 	AffinityManager          *server.AffinityManager    // Affinity manager for sticky routing (optional)
-	ClusterManager           *cluster.Manager           // Optional: enables cluster-wide per-IP limiting
 
 	// Rate limit of every login through the proxy (auth_rate_limit); see admitLogin.
-	AuthRateLimit server.AuthRateLimiterConfig
+	AuthRateLimit        server.AuthRateLimiterConfig
+	ClusterManager       *cluster.Manager                  // Optional: shares the login rate limit with the cluster
+	ClusterRateLimitSync config.ClusterRateLimitSyncConfig // [cluster.rate_limit_sync]; read only with ClusterManager
 
 	// PROXY protocol for incoming connections (from HAProxy, nginx, etc.)
 	ProxyProtocol          bool   // Enable PROXY protocol support for incoming connections
@@ -227,14 +228,7 @@ func New(appCtx context.Context, opts ServerOptions) (*Server, error) {
 	// Initialize connection limiter with trusted networks
 	var limiter *server.ConnectionLimiter
 	if opts.MaxConnections > 0 || opts.MaxConnectionsPerIP > 0 {
-		if opts.ClusterManager != nil {
-			// Cluster mode: use cluster-wide per-IP limiting
-			instanceID := fmt.Sprintf("user-api-proxy-%s-%d", opts.Name, time.Now().UnixNano())
-			limiter = server.NewConnectionLimiterWithCluster("USER-API-PROXY", instanceID, opts.ClusterManager, opts.MaxConnections, opts.MaxConnectionsPerIP, opts.TrustedNetworks)
-		} else {
-			// Local mode: use local-only limiting
-			limiter = server.NewConnectionLimiterWithTrustedNets("USER-API-PROXY", opts.MaxConnections, opts.MaxConnectionsPerIP, opts.TrustedNetworks)
-		}
+		limiter = server.NewConnectionLimiterWithTrustedNets("USER-API-PROXY", opts.MaxConnections, opts.MaxConnectionsPerIP, opts.TrustedNetworks)
 	}
 
 	// Dial callbacks use each request's immutable route binding. Connection reuse
@@ -377,6 +371,7 @@ func New(appCtx context.Context, opts ServerOptions) (*Server, error) {
 	// proxy is where logins are rate limited, as on the other proxies.
 	hostname := config.ResolveMailHostname()
 	authLimiter := server.NewAuthRateLimiterWithTrustedNetworks("USER-API-PROXY", opts.Name, hostname, opts.AuthRateLimit, opts.TrustedNetworks)
+	authLimiter.JoinCluster(opts.ClusterManager, opts.ClusterRateLimitSync)
 	if authLimiter != nil {
 		server.RegisterRateLimiter("userapi_proxy", opts.Name, authLimiter)
 		go func() {

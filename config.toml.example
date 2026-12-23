@@ -480,11 +480,11 @@ max_event_queue_size = 50000                    # Max events per protocol queue 
 # Synchronize authentication rate limiting across cluster nodes via gossip protocol.
 # When enabled, failed authentication attempts on one node immediately block the IP
 # on all other nodes, providing cluster-wide brute-force protection.
-# Applies to the IMAP, POP3 and ManageSieve proxies, each sharing with the proxies of
-# the same protocol. In cluster mode their max_connections_per_ip is cluster-wide as
-# well, whatever this section says: it caps an address across all proxy nodes, not
-# on each. Backend servers, the LMTP proxy, the User API and the User API proxy keep
-# per-node limits.
+# Applies to the IMAP, POP3, ManageSieve and User API proxies, each sharing with the
+# proxies of the same protocol. In cluster mode max_connections_per_ip of the IMAP, POP3
+# and ManageSieve proxies is cluster-wide as well, whatever this section says: it caps
+# an address across all proxy nodes, not on each. The User API proxy counts it per node.
+# Backend servers, the LMTP proxy and the User API keep per-node limits.
 [cluster.rate_limit_sync]
 enabled = true                                  # Enable cluster-wide rate limiting (default: true if cluster enabled)
 sync_blocks = true                              # Synchronize IP blocks across nodes (default: true)

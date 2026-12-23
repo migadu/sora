@@ -108,7 +108,7 @@ type ServerOptions struct {
 	ProxyProtocol               bool
 	ProxyProtocolTimeout        string
 	ProxyProtocolTrustedProxies []string
-	TrustedNetworks             []string // Fallback if trusted proxies empty
+	TrustedNetworks             []string // Fallback if trusted proxies empty; exempt from AuthRateLimit unless its ExemptNetworks is set
 	// SieveExtensions is the configured [sieve] enabled_extensions set (empty = the
 	// default set), the one delivery compiles a user's script with. The capabilities
 	// endpoint reports it, so a client offers only rules that will run.
@@ -178,7 +178,7 @@ func New(rdb *resilient.ResilientDatabase, options ServerOptions) (*Server, erro
 	}
 
 	// Create auth rate limiter
-	authLimiter := server.NewAuthRateLimiter("user-api", options.Name, "", options.AuthRateLimit)
+	authLimiter := server.NewAuthRateLimiterWithTrustedNetworks("user-api", options.Name, "", options.AuthRateLimit, options.TrustedNetworks)
 	server.RegisterRateLimiter("userapi", options.Name, authLimiter)
 
 	if options.LookupCache != nil && options.LookupCache.Enabled {

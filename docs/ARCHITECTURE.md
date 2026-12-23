@@ -262,7 +262,7 @@ safely.
 | Outgoing relay messages | Local disk, `[relay.queue] path` (default `/var/spool/sora/relay`) | See [RELAY.md](RELAY.md). |
 | Auth cache, affinity cache | Local SQLite files on proxy nodes | Disposable. See [PROXY.md](PROXY.md). |
 | Let's Encrypt certificates | The S3 bucket in `[tls.letsencrypt.s3]`, mirrored to a local fallback directory | See [TLS.md](TLS.md). |
-| Login rate-limit counts | Memory; the IMAP, POP3 and ManageSieve proxies share Tier 2 blocks and counts between nodes by gossip | Lost on restart. See [AUTHENTICATION.md](AUTHENTICATION.md) and [CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-imap-pop3-and-managesieve-proxies). |
+| Login rate-limit counts | Memory; the IMAP, POP3, ManageSieve and User API proxies share Tier 2 blocks and counts between nodes by gossip | Lost on restart. See [AUTHENTICATION.md](AUTHENTICATION.md) and [CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-of-the-proxies). |
 | Per-user and per-IP connection counts on IMAP, POP3 and ManageSieve proxies, affinity | Memory, shared between nodes by gossip | Lost on restart. See [CLUSTER.md](CLUSTER.md). |
 | Client sessions | Memory of the node that holds the connection | |
 

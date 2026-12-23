@@ -784,8 +784,8 @@ See [CLUSTER.md](CLUSTER.md).
 | `cleanup_interval` | duration | `"1h"` | How often expired affinities are removed. `0` means `1h`; a negative value stops startup. |
 | `cache_path` | string | none | SQLite file that keeps affinities across restarts: a path or an SQLite `file:` URI; an in-memory database is refused. Unset keeps them in memory only. If the file cannot be opened, Sora logs an error and runs without it. |
 
-`[cluster.rate_limit_sync]`, for the `imap_proxy`, `pop3_proxy` and `managesieve_proxy` listeners with
-`auth_rate_limit` enabled ([CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-imap-pop3-and-managesieve-proxies)):
+`[cluster.rate_limit_sync]`, for the `imap_proxy`, `pop3_proxy`, `managesieve_proxy` and
+`user_api_proxy` listeners with `auth_rate_limit` enabled ([CLUSTER.md](CLUSTER.md#66-authentication-rate-limits-of-the-proxies)):
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
