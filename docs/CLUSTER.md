@@ -484,7 +484,10 @@ These details matter when you size a busy cluster or read a warning in the log.
   it falls behind, new events are dropped and
   `Cluster: Gossip handler queue full, dropping events` is logged (at most every 10 seconds).
 - **Full-state exchange.** Every 30 seconds each node exchanges the state of its connection
-  trackers and per-IP trackers with one random member over TCP. memberlist refuses a state larger than 20 MB.
+  trackers and per-IP trackers with one random member over TCP. The state is limited to 16 MiB, enough
+  for over 100000 users connected to one node. A tracker's state that does not fit is left out, with
+  `Cluster: State is too large to exchange with peers - leaving it out`; the other nodes then learn
+  of its changes from gossip only. A larger state from another node is refused.
 - **memberlist's own log.** Sora logs memberlist's errors and warnings at Error and Warn level, for
   example `memberlist: Decrypt packet failed` from a node with a different `secret_key`.
 
