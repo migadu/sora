@@ -1042,9 +1042,10 @@ components:
         wrong issuer), one no longer bound to its account, or a refused login. Every
         request binds its token to an account of the server's database: the token's
         email must be a credential of an active account with the token's account_id
-        there. A token of a deleted account, of an address moved to another account,
-        or issued by another database (a user moved to another pool) is refused, and
-        the client must log in again.
+        there, and the password must not have changed since the token was issued. A
+        token of a deleted account, of an address moved to another account, from
+        before a password change, or issued by another database (a user moved to
+        another pool) is refused, and the client must log in again.
       headers:
         WWW-Authenticate:
           description: >-

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The spec described five operations differently from their handlers (#689): the
@@ -219,8 +220,8 @@ func TestOpenAPIAuthenticatedOperationsListAccountCheckStatuses(t *testing.T) {
 
 	// What the middleware answers when the account cannot be checked.
 	s, token := openAPITestServer(t)
-	s.activeAccountID = func(context.Context, string) (int64, error) {
-		return 0, errors.New("database unavailable")
+	s.activeAccountID = func(context.Context, string) (int64, time.Time, error) {
+		return 0, time.Time{}, errors.New("database unavailable")
 	}
 	r := httptest.NewRequest(http.MethodGet, "/user/mailboxes", nil)
 	r.Header.Set("Authorization", "Bearer "+token)

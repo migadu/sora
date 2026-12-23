@@ -16,21 +16,16 @@ import (
 
 // acceptTokensFor makes s, built without a database, resolve email to accountID as
 // its database would, in both lookups (the read pool for requests, the primary for
-// refresh), so that a token for that account passes jwtAuthMiddleware and refresh. Any
-// other address is unknown.
+// refresh), so that a token for that account passes jwtAuthMiddleware and refresh when
+// its auth_epoch is 1 or later. Any other address is unknown.
 func acceptTokensFor(s *Server, email string, accountID int64) {
-	s.activeAccountID = func(_ context.Context, address string) (int64, error) {
-		if address != email {
-			return 0, consts.ErrUserNotFound
-		}
-		return accountID, nil
-	}
-	s.credentialEpoch = func(_ context.Context, address string) (int64, time.Time, error) {
+	lookup := func(_ context.Context, address string) (int64, time.Time, error) {
 		if address != email {
 			return 0, time.Time{}, consts.ErrUserNotFound
 		}
 		return accountID, time.Unix(1, 0), nil
 	}
+	s.activeAccountID, s.credentialEpoch = lookup, lookup
 }
 
 // jwtAuthMiddleware binds every token to the account its address names in this
@@ -105,8 +100,8 @@ func TestJWTAuthMiddleware_BindsTokenToLocalAccount(t *testing.T) {
 		}
 	}
 
-	s.activeAccountID = func(context.Context, string) (int64, error) {
-		return 0, errors.New("database unavailable")
+	s.activeAccountID = func(context.Context, string) (int64, time.Time, error) {
+		return 0, time.Time{}, errors.New("database unavailable")
 	}
 	if code := do("user@example.com", 7); code != http.StatusServiceUnavailable {
 		t.Fatalf("database error: status %d, want 503", code)
@@ -135,13 +130,13 @@ func TestTokenAccount_RequestReadsReplicaRefreshReadsPrimary(t *testing.T) {
 	}
 
 	var replicaCalls, primaryCalls int
-	s.activeAccountID = func(ctx context.Context, address string) (int64, error) {
+	s.activeAccountID = func(ctx context.Context, address string) (int64, time.Time, error) {
 		replicaCalls++
 		checkDeadline(ctx, "request")
 		if address != "user@example.com" {
-			return 0, consts.ErrUserNotFound
+			return 0, time.Time{}, consts.ErrUserNotFound
 		}
-		return 7, nil
+		return 7, time.Unix(100, 0), nil
 	}
 	s.credentialEpoch = func(ctx context.Context, address string) (int64, time.Time, error) {
 		primaryCalls++
@@ -213,14 +208,67 @@ func TestTokenAccount_RequestReadsReplicaRefreshReadsPrimary(t *testing.T) {
 
 	// A client that went away while the lookup ran: no handler, still no 200.
 	ctx, cancel := context.WithCancel(context.Background())
-	s.activeAccountID = func(context.Context, string) (int64, error) {
+	s.activeAccountID = func(context.Context, string) (int64, time.Time, error) {
 		cancel()
-		return 0, context.Canceled
+		return 0, time.Time{}, context.Canceled
 	}
 	if code := request(ctx, "user@example.com", 7); code != http.StatusServiceUnavailable {
 		t.Fatalf("canceled request: status %d, want 503", code)
 	}
 	if handlerRuns != 1 {
 		t.Fatalf("handler ran for a canceled request")
+	}
+}
+
+// A password change stops the tokens issued before it at their next request, not only at
+// their next refresh. The request compares the token's auth_epoch with the epoch the read
+// pool returns: an older token, or one without the claim, is refused as an expired one is,
+// while a token newer than a lagging replica (its login read the primary) is accepted.
+func TestJWTAuthMiddleware_RefusesTokenOlderThanPassword(t *testing.T) {
+	s, err := New(nil, ServerOptions{Name: "token-epoch", JWTSecret: "token-epoch-test-secret-32-bytes-long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.activeAccountID = func(context.Context, string) (int64, time.Time, error) {
+		return 7, time.Unix(200, 0), nil
+	}
+	s.credentialEpoch = func(context.Context, string) (int64, time.Time, error) {
+		t.Error("a request read the credential from the primary")
+		return 0, time.Time{}, errors.New("not for requests")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		tokenEpoch int64
+		want       int
+	}{
+		{"password changed since", 100, http.StatusUnauthorized},
+		{"one second older", 199, http.StatusUnauthorized},
+		{"no auth_epoch claim", 0, http.StatusUnauthorized},
+		{"current password", 200, http.StatusOK},
+		{"newer than the replica", 300, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token, _, err := s.generateToken("user@example.com", 7, tc.tokenEpoch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ran := false
+			handler := s.jwtAuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				ran = true
+				w.WriteHeader(http.StatusOK)
+			}))
+			r := httptest.NewRequest(http.MethodGet, "/user/mailboxes", nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+
+			if w.Code != tc.want || ran != (tc.want == http.StatusOK) {
+				t.Fatalf("status %d (handler ran: %v), want %d", w.Code, ran, tc.want)
+			}
+			if tc.want == http.StatusUnauthorized && !strings.Contains(w.Header().Get("WWW-Authenticate"), `error="invalid_token"`) {
+				t.Errorf("401 without the invalid_token challenge: %q", w.Header().Get("WWW-Authenticate"))
+			}
+		})
 	}
 }

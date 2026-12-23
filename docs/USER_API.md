@@ -168,7 +168,7 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 | No header | 401 | `{"error":"Authorization header required"}` |
 | Not `Bearer <token>` | 401 | `{"error":"Authorization header must be 'Bearer <token>'"}` |
 | Bad signature, expired, wrong issuer, not HS256 | 401 | `{"error":"Invalid or expired token"}` |
-| Address unknown, account deleted, or address now on another account | 401 | `{"error":"Invalid or expired token"}` |
+| Address unknown, account deleted, address now on another account, or password changed since the token was issued | 401 | `{"error":"Invalid or expired token"}` |
 | Database error or timeout while checking the account | 503 | `{"error":"Service unavailable"}` |
 
 Every `401` of the API carries the challenge `WWW-Authenticate: Bearer realm="user-api"`
@@ -182,19 +182,21 @@ and its issuer, and then binds the token to an account of its own database:
 
 1. The credential (the token's `email`) must exist, and its account must not be deleted.
 2. The credential must belong to the account in the token's `account_id`.
+3. The credential's password must not have changed since the token was issued: the token's
+   `auth_epoch` must not be older than the credential. A token without that claim is refused.
 
-An account ID means an account only in the database that issued it. Both checks are what keep
+An account ID means an account only in the database that issued it. The first two checks keep
 a token issued by another database (another pool, section 12, with the same `jwt_secret` and
 `token_issuer`) from acting on whichever local account has the same number: a user moved to
 another pool, or whose address was deleted or moved to another account, must log in again.
-The password is not checked here: a token keeps working until it expires even if the password
-is changed in the meantime (3.4).
+The third ends the sessions of whoever knew the old password as soon as it is changed.
 
 This check reads the read pool: a replica when `[database.read]` has one, otherwise the
 primary. Every request makes it, so requests keep working from the replica while the primary
 is down or saturated, as they did before tokens were bound. The price is replica lag: for the
-seconds a replica trails the primary, a token of an account just deleted, moved or given to
-another address is still accepted. That is small next to what the check closes, the rest of
+seconds a replica trails the primary, a token of an account just deleted, moved, or given
+another address or password is still accepted. A token issued with the new password works at
+once, since the server refuses only a token older than the version the replica shows. That is small next to what the check closes, the rest of
 the token's lifetime (up to `token_duration`), and refresh (3.3) makes the same checks on the
 primary. The lookup, retries included, is cut off after 10 seconds, so a database that does
 not answer is a `503` the client receives, well within the server's 30-second write timeout.
@@ -216,9 +218,9 @@ then checks the account, reading from the primary database:
 3. The credential's password must not have changed since the token was issued. A token
    without an `auth_epoch` claim is refused too.
 
-The first two are the checks every request makes (3.2), here read from the primary, since
-renewing a token extends it by a full `token_duration` and a replica may still show the account
-as it was before a revocation; the third is refresh's own.
+These are the checks every request makes (3.2), here read from the primary, since renewing a
+token extends it by a full `token_duration` and a replica may still show the account as it was
+before a revocation.
 
 If all three hold, the answer is a fresh token with a full `token_duration`, in the same shape
 as the login response. Otherwise it is `401 {"error":"Invalid or expired token"}` and the
@@ -238,12 +240,15 @@ Refresh before the token expires; an expired token cannot be refreshed.
 
 Tokens are stateless and cannot be revoked one by one. The limits are:
 
-- An account deletion, or moving the address to another account (or the user to another
-  pool), stops the token at its next request.
-- A password change stops the next refresh. A token already issued stays usable until it
-  expires, so for at most `token_duration` (at most 7 days).
+- An account deletion, moving the address to another account (or the user to another pool),
+  or a password change stops the token at its next request, or, when `[database.read]` has a
+  replica, as soon as the replica has the change (3.2). The client must log in again.
+- Making an address the account's primary one also counts as a new password version of that
+  address, and stops its tokens the same way.
 - Changing `jwt_secret` and reloading invalidates every token at once.
-- A shorter `token_duration` shortens the window, at the cost of more refreshes.
+- A leaked token of an account that nobody changes works until it expires, at most 7 days, and
+  whoever holds it can refresh it. A shorter `token_duration` shortens the life of a token that
+  is not refreshed, at the cost of more refreshes. Changing the password ends both.
 
 ### 3.5 Token contents
 
@@ -253,7 +258,7 @@ The token is a standard JWT signed with HS256. Its claims:
 |---|---|
 | `email` | The address used to sign in, in canonical form (3.1). |
 | `account_id` | The account. Every request acts on this account, once the server has checked that the `email` is its credential (3.2). |
-| `auth_epoch` | The credential's password version at issue time (Unix seconds); used by refresh. |
+| `auth_epoch` | The credential's password version at issue time (Unix seconds). Every request and every refresh compares it with the current version (3.2). |
 | `sub` | The address, again. |
 | `iss` | `token_issuer`. |
 | `iat`, `exp` | Issue and expiry times. |
