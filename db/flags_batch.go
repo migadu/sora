@@ -96,43 +96,42 @@ func (db *Database) resolveMessageIDsBatch(ctx context.Context, tx pgx.Tx, mailb
 	return idToUID, messageIDs, modSeqs, nil
 }
 
-func (db *Database) getAllFlagsForMessages(ctx context.Context, tx pgx.Tx, messageIDs []int64) (map[int64][]imap.Flag, error) {
-	if len(messageIDs) == 0 {
-		return nil, nil
-	}
+// updatedMessageFlags is what a batch UPDATE left on one message.
+type updatedMessageFlags struct {
+	modSeq int64
+	flags  []imap.Flag
+}
 
-	rows, err := tx.Query(ctx, `
-		SELECT message_id, flags, custom_flags FROM message_state
-		WHERE message_id = ANY($1)
-	`, messageIDs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get batch flags: %w", err)
-	}
+// scanUpdatedMessageFlags reads the rows of a batch UPDATE of message_state that
+// returns message_id, updated_modseq, flags and custom_flags, by message id. The
+// UPDATE returns the flags itself so that none of its callers, which all hold the
+// mailbox lock, needs another round trip for them.
+func scanUpdatedMessageFlags(rows pgx.Rows) (map[int64]updatedMessageFlags, error) {
 	defer rows.Close()
 
-	results := make(map[int64][]imap.Flag)
+	updated := make(map[int64]updatedMessageFlags)
 	for rows.Next() {
-		var msgID int64
+		var msgID, modSeq int64
 		var bitwiseFlags int
 		var customFlagsJSON []byte
-		if err := rows.Scan(&msgID, &bitwiseFlags, &customFlagsJSON); err != nil {
+		if err := rows.Scan(&msgID, &modSeq, &bitwiseFlags, &customFlagsJSON); err != nil {
 			return nil, err
 		}
 
-		allFlags := BitwiseToFlags(bitwiseFlags)
 		var customKeywords []string
 		if err := json.Unmarshal(customFlagsJSON, &customKeywords); err != nil {
 			logger.Error("Database: failed to unmarshal custom_flags", "message_id", msgID, "err", err)
+			updated[msgID] = updatedMessageFlags{modSeq: modSeq}
 			continue
 		}
 
+		allFlags := BitwiseToFlags(bitwiseFlags)
 		for _, kw := range customKeywords {
 			allFlags = append(allFlags, imap.Flag(kw))
 		}
-		allFlags = helpers.SanitizeFlags(allFlags)
-		results[msgID] = allFlags
+		updated[msgID] = updatedMessageFlags{modSeq: modSeq, flags: helpers.SanitizeFlags(allFlags)}
 	}
-	return results, rows.Err()
+	return updated, rows.Err()
 }
 
 func (db *Database) SetMessageFlagsBatch(ctx context.Context, tx pgx.Tx, messageUIDs []imap.UID, mailboxID int64, newFlags []imap.Flag, unchangedSince ...uint64) ([]BatchFlagUpdateResult, error) {
@@ -204,41 +203,27 @@ func (db *Database) setMessageFlagsBatch(ctx context.Context, tx pgx.Tx, message
 		WHERE message_id = ANY($4)
 		  AND (flags != ($1 | (flags & $5))
 		       OR custom_flags != CASE WHEN $6 THEN custom_flags ELSE $2::jsonb END)
-		RETURNING message_id, updated_modseq
+		RETURNING message_id, updated_modseq, flags, custom_flags
 	`, bitwiseSystemFlags, customKeywordsJSON, time.Now(), messageIDs, preserveSystem, preserveCustom)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch set message flags in mailbox %d: %w", mailboxID, err)
 	}
-	defer rows.Close()
-
-	updatedModSeqs := make(map[int64]int64)
-	for rows.Next() {
-		var id, modSeq int64
-		if err := rows.Scan(&id, &modSeq); err != nil {
-			return nil, err
-		}
-		updatedModSeqs[id] = modSeq
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	if len(updatedModSeqs) == 0 {
-		return failed, nil
-	}
-
-	currentFlagsMap, err := db.getAllFlagsForMessages(ctx, tx, messageIDs)
+	updated, err := scanUpdatedMessageFlags(rows)
 	if err != nil {
 		return nil, err
 	}
 
+	if len(updated) == 0 {
+		return failed, nil
+	}
+
 	results := failed
 	for _, id := range messageIDs {
-		if modSeq, ok := updatedModSeqs[id]; ok {
+		if u, ok := updated[id]; ok {
 			results = append(results, BatchFlagUpdateResult{
 				UID:        idToUID[id],
-				Flags:      currentFlagsMap[id],
-				ModSeq:     modSeq,
+				Flags:      u.flags,
+				ModSeq:     u.modSeq,
 				PrevModSeq: prevModSeqs[id],
 			})
 		}
@@ -330,41 +315,27 @@ func (db *Database) AddMessageFlagsBatch(ctx context.Context, tx pgx.Tx, message
 		        OR (cardinality($5::text[]) > 0 AND EXISTS (
 		              SELECT 1 FROM jsonb_array_elements_text(custom_flags) AS old_keyword
 		              WHERE lower(old_keyword) = ANY($5::text[]))) )
-		RETURNING message_id, updated_modseq
+		RETURNING message_id, updated_modseq, flags, custom_flags
 	`, bitwiseSystemFlagsToAdd, customKeywordsToAdd, time.Now(), messageIDs, attachmentRemovals)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch add message flags in mailbox %d: %w", mailboxID, err)
 	}
-	defer rows.Close()
-
-	updatedModSeqs := make(map[int64]int64)
-	for rows.Next() {
-		var id, modSeq int64
-		if err := rows.Scan(&id, &modSeq); err != nil {
-			return nil, err
-		}
-		updatedModSeqs[id] = modSeq
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	if len(updatedModSeqs) == 0 {
-		return failed, nil
-	}
-
-	currentFlagsMap, err := db.getAllFlagsForMessages(ctx, tx, messageIDs)
+	updated, err := scanUpdatedMessageFlags(rows)
 	if err != nil {
 		return nil, err
 	}
 
+	if len(updated) == 0 {
+		return failed, nil
+	}
+
 	results := failed
 	for _, id := range messageIDs {
-		if modSeq, ok := updatedModSeqs[id]; ok {
+		if u, ok := updated[id]; ok {
 			results = append(results, BatchFlagUpdateResult{
 				UID:        idToUID[id],
-				Flags:      currentFlagsMap[id],
-				ModSeq:     modSeq,
+				Flags:      u.flags,
+				ModSeq:     u.modSeq,
 				PrevModSeq: prevModSeqs[id],
 			})
 		}
@@ -420,41 +391,27 @@ func (db *Database) RemoveMessageFlagsBatch(ctx context.Context, tx pgx.Tx, mess
 		    updated_modseq = nextval('messages_modseq')
 		WHERE message_id = ANY($4)
 		  AND ( (flags & $5) > 0 OR custom_flags ?| $2::text[] )
-		RETURNING message_id, updated_modseq
+		RETURNING message_id, updated_modseq, flags, custom_flags
 	`, negatedSystemFlags, customKeywordsToRemove, time.Now(), messageIDs, bitwiseSystemFlagsToRemove)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute batch remove message flags in mailbox %d: %w", mailboxID, err)
 	}
-	defer rows.Close()
-
-	updatedModSeqs := make(map[int64]int64)
-	for rows.Next() {
-		var id, modSeq int64
-		if err := rows.Scan(&id, &modSeq); err != nil {
-			return nil, err
-		}
-		updatedModSeqs[id] = modSeq
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	if len(updatedModSeqs) == 0 {
-		return failed, nil
-	}
-
-	currentFlagsMap, err := db.getAllFlagsForMessages(ctx, tx, messageIDs)
+	updated, err := scanUpdatedMessageFlags(rows)
 	if err != nil {
 		return nil, err
 	}
 
+	if len(updated) == 0 {
+		return failed, nil
+	}
+
 	results := failed
 	for _, id := range messageIDs {
-		if modSeq, ok := updatedModSeqs[id]; ok {
+		if u, ok := updated[id]; ok {
 			results = append(results, BatchFlagUpdateResult{
 				UID:        idToUID[id],
-				Flags:      currentFlagsMap[id],
-				ModSeq:     modSeq,
+				Flags:      u.flags,
+				ModSeq:     u.modSeq,
 				PrevModSeq: prevModSeqs[id],
 			})
 		}
