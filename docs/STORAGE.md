@@ -155,7 +155,13 @@ encryption_key = "<64 hexadecimal characters>"   # generate with: openssl rand -
   then a 16-byte authentication tag, so it is 28 bytes larger than the message.
 - **Integrity.** Decryption checks the tag. An object that fails the check is treated as
   corrupt: it is not retried, it does not count against the circuit breaker, and readers
-  treat the body as lost.
+  treat the body as lost. An object that decrypts to another message than its key names is
+  refused the same way, with `Storage: Object refused, its content does not match its key` in
+  the log: a key ends in the digest of its body, so an object that someone with write access to
+  the bucket moved or copied over another one is not served in its place. The servers,
+  `sora-admin export maildir` and `import s3` check this. Bodies that an older `import maildir`
+  stored under their SHA-256 digest are accepted
+  ([IMPORT_EXPORT.md](IMPORT_EXPORT.md#14-import-rekey)).
 - **Memory.** Encrypted bodies are encrypted and decrypted whole, in memory. Without
   encryption, a read streams from S3.
 - **Copies.** A copy between two accounts' keys is a download, decrypt, encrypt and upload
