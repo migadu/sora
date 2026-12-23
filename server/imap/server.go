@@ -1730,6 +1730,13 @@ func (s *IMAPServer) executeWarmup(job warmupJob) {
 				continue
 			}
 
+			// A FETCH evicts a cached body whose size is not the message's.
+			if !bodyLenMatches(int64(len(data)), int(body.Size)) {
+				logger.Warn("IMAP: Warmup - S3 body size disagrees with the message, not caching it", "name", s.name, "s3_key", body.Key(), "fetched", len(data), "expected", body.Size)
+				skippedCount++
+				continue
+			}
+
 			// Store in cache
 			err = s.cache.Put(contentHash, data)
 			if err != nil {

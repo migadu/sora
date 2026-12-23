@@ -1504,6 +1504,13 @@ func (s *IMAPSession) fetchBodyFromS3(ctx context.Context, msg *db.Message) ([]b
 	}
 
 	s.DebugLog("successfully fetched from S3", "uid", msg.UID, "size", len(data))
+	if !bodySizeMatches(data, msg.Size) {
+		// S3 is the authority and there is no better copy, so the client gets what is
+		// there. It is not cached: the next read would only evict it again.
+		s.WarnLog("S3 body size disagrees with the message, not caching it",
+			"uid", msg.UID, "s3_key", s3Key, "fetched", len(data), "expected", msg.Size)
+		return data, nil
+	}
 	if s.server.cache != nil {
 		_ = s.server.cache.Put(msg.ContentHash, data)
 	}
