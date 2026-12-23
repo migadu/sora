@@ -351,13 +351,12 @@ func (d *DeliveryContext) DeliverMessage(recipient RecipientInfo, messageBytes [
 
 	// The stored BODYSTRUCTURE and the attachment classification both describe
 	// the final bytes, but classification never uses an extractor fallback.
-	bodyStructureVal, bsErr := helpers.SafeBodyStructure(messageBytes)
+	// Classified once: every copy gets the keyword next to its own Sieve flags.
+	bodyStructureVal, attachmentKeyword, attachmentKnown, bsErr := helpers.SafeBodyStructureAndAttachment(messageBytes)
 	if bsErr != nil {
 		d.Logger.Log("Invalid body structure detected, using fallback: %v", bsErr)
 	}
 	bodyStructure := &bodyStructureVal
-	// Classified once: every copy gets the keyword next to its own Sieve flags.
-	attachmentKeyword, attachmentKnown := helpers.AttachmentKeyword(messageBytes)
 	deliveryFlags := db.WithClassifiedAttachmentKeyword(sieveFlags, attachmentKeyword, attachmentKnown, true)
 
 	// Extract recipients

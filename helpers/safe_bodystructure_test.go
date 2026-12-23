@@ -1,7 +1,6 @@
 package helpers
 
 import (
-	"io"
 	"testing"
 
 	"github.com/migadu/go-imap"
@@ -84,13 +83,16 @@ func TestSafeBodyStructureWellFormedReportsNoFallback(t *testing.T) {
 // recover() in a function with an unnamed result cannot set one, so this used
 // to hand callers the nil that the FETCH write path panics on.
 func TestSafeBodyStructurePanic(t *testing.T) {
-	orig := ExtractBodyStructure
-	ExtractBodyStructure = func(io.Reader) imap.BodyStructure {
+	orig := walkStructure
+	walkStructure = func([]byte) (imap.BodyStructure, attachmentResult) {
 		panic("malformed message")
 	}
-	defer func() { ExtractBodyStructure = orig }()
+	defer func() { walkStructure = orig }()
 
-	bs, err := SafeBodyStructure([]byte("whatever"))
+	bs, keyword, known, err := SafeBodyStructureAndAttachment([]byte("Content-Type: application/pdf\r\n\r\nx"))
+	if keyword != KeywordHasAttachment || !known {
+		t.Errorf("attachment keyword %q, %v; want it found all the same", keyword, known)
+	}
 	if bs == nil {
 		t.Fatal("SafeBodyStructure() = nil, want the fallback structure")
 	}
@@ -102,9 +104,9 @@ func TestSafeBodyStructurePanic(t *testing.T) {
 
 // TestSafeBodyStructureNil covers an extractor returning no structure at all.
 func TestSafeBodyStructureNil(t *testing.T) {
-	orig := ExtractBodyStructure
-	ExtractBodyStructure = func(io.Reader) imap.BodyStructure { return nil }
-	defer func() { ExtractBodyStructure = orig }()
+	orig := walkStructure
+	walkStructure = func([]byte) (imap.BodyStructure, attachmentResult) { return nil, attachmentUnknown }
+	defer func() { walkStructure = orig }()
 
 	data := "whatever"
 	bs, err := SafeBodyStructure([]byte(data))

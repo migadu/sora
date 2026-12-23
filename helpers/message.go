@@ -392,11 +392,10 @@ func ValidateBodyStructure(bs *imap.BodyStructure) error {
 // go-imap's default is net/mail, which reads an obsolete zone such as PDT in time.Local.
 var extractOptions = &imapserver.ExtractOptions{ParseDateWithZone: ParseDateHeaderWithZone}
 
-// ExtractBodyStructure is imapserver.ExtractBodyStructure with the envelope dates of
-// attached messages read by ParseDateHeader, indirected so tests can exercise
-// SafeBodyStructure's recovery path.
-var ExtractBodyStructure = func(r io.Reader) imap.BodyStructure {
-	return imapserver.ExtractBodyStructureWithOptions(r, extractOptions)
+// ExtractBodyStructure gives what imapserver.ExtractBodyStructure does, with the envelope
+// dates of attached messages read by ParseDateHeader, without holding the parts in memory.
+func ExtractBodyStructure(r io.Reader) imap.BodyStructure {
+	return new(structureWalk).message(r)
 }
 
 // SafeBodyStructure returns the BODYSTRUCTURE to store for a raw message. Every
@@ -406,22 +405,33 @@ var ExtractBodyStructure = func(r io.Reader) imap.BodyStructure {
 // structure that fails ValidateBodyStructure (such as a multipart with no
 // children) is replaced by a text/plain fallback. The error says why the
 // fallback was used, for the caller to log with its own logger.
-func SafeBodyStructure(data []byte) (result imap.BodyStructure, err error) {
-	// Named results: a bare recover() leaves an unnamed result at its zero
-	// value, the nil this function exists to avoid.
+func SafeBodyStructure(data []byte) (imap.BodyStructure, error) {
+	bs, _, _, err := SafeBodyStructureAndAttachment(data)
+	return bs, err
+}
+
+// SafeBodyStructureAndAttachment is SafeBodyStructure and AttachmentKeyword in one pass
+// over the message. A fallback structure does not affect the keyword.
+func SafeBodyStructureAndAttachment(data []byte) (bs imap.BodyStructure, keyword imap.Flag, known bool, err error) {
+	bs, attachment, err := extractedStructure(data)
+	if err != nil {
+		bs = fallbackBodyStructure(len(data))
+	}
+	keyword, known = attachment.keyword()
+	return bs, keyword, known, err
+}
+
+func extractedStructure(data []byte) (bs imap.BodyStructure, attachment attachmentResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			result, err = fallbackBodyStructure(len(data)), fmt.Errorf("body structure extraction panicked: %v", r)
+			attachment, err = attachmentInMessage(data), fmt.Errorf("body structure extraction panicked: %v", r)
 		}
 	}()
-	bs := ExtractBodyStructure(bytes.NewReader(data))
+	bs, attachment = walkStructure(data)
 	if bs == nil {
-		return fallbackBodyStructure(len(data)), errors.New("body structure extraction returned no structure")
+		return nil, attachment, errors.New("body structure extraction returned no structure")
 	}
-	if err := ValidateBodyStructure(&bs); err != nil {
-		return fallbackBodyStructure(len(data)), err
-	}
-	return bs, nil
+	return bs, attachment, ValidateBodyStructure(&bs)
 }
 
 // fallbackBodyStructure stands in for a message whose real structure could not
