@@ -85,8 +85,8 @@ func (s *IMAPSession) Sort(ctx context.Context, numKind imapserver.NumKind, sort
 	}
 
 	// Pass both search criteria and sort criteria to the database layer
-	// SORT only returns UIDs, so we can use a high limit (0 = use default MaxSearchResults)
-	messages, err := s.server.rdb.SearchMessagesSortedWithRetry(view.context(ctx), selectedMailboxID, selectedMailboxOwnerID, searchCriteria, sortCriteria, 0, mailboxMessageCount)
+	// SORT only returns UIDs or sequence numbers, so we can use a high limit (0 = use default MaxSearchResults)
+	messages, err := s.server.rdb.SearchMessagesSortedWithRetry(view.context(ctx), selectedMailboxID, selectedMailboxOwnerID, searchCriteria, sortCriteria, 0, mailboxMessageCount, numKind == imapserver.NumKindSeq)
 	if errors.Is(err, db.ErrSearchTooManyResults) {
 		return nil, s.searchResultLimitError("SORT", "mailbox", selectedMailboxName, "mailbox_messages", mailboxMessageCount)
 	}
