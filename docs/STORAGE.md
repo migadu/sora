@@ -268,8 +268,9 @@ LMTP delivery, Admin API delivery and IMAP APPEND write the body to:
 The write is atomic: Sora writes `<content hash>.tmp`, syncs it to disk, renames it into
 place, and syncs the directory. Only then does it insert the message. A crash during the
 write leaves at most a `.tmp` file, which the orphan sweep removes. Directories are created
-with mode `0755` and files with `0644`, so restrict access with the permissions of the parent
-directory.
+with mode `0700` and files with `0600`: a staged body is plain text, also when bodies are
+encrypted in S3. At startup, account directories that an earlier version made `0755` become
+`0700`. The mode of an existing `[uploader] path` itself is left as it is.
 
 If the file already exists with the right size (the same body is being delivered again, or
 is still being uploaded), Sora leaves it alone and only updates its modification time. A

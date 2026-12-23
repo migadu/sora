@@ -195,8 +195,16 @@ func New(basePath string, maxSizeBytes int64, maxObjectSize int64, purgeInterval
 	}
 	basePath = filepath.Clean(basePath)
 	dataDir := filepath.Join(basePath, DataDir)
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create cache data path %s: %w", dataDir, err)
+	}
+	// Earlier versions made this directory 0755 and the bodies in it 0644. Closing the
+	// directory closes them all. A filesystem that has no modes to change is no reason
+	// to refuse to start.
+	if info, err := os.Stat(dataDir); err == nil && info.Mode().Perm()&0077 != 0 {
+		if err := os.Chmod(dataDir, 0700); err != nil {
+			logger.Warn("Cache: Failed to make the data directory private; other local users may read cached messages", "path", dataDir, "error", err)
+		}
 	}
 
 	c := &Cache{
@@ -211,8 +219,15 @@ func New(basePath string, maxSizeBytes int64, maxObjectSize int64, purgeInterval
 		stopChan:         make(chan struct{}),
 	}
 
+	prepareWarned := false
 	for i := 0; i < NumShards; i++ {
 		shardHex := fmt.Sprintf("%02x", i)
+		// The index lists the content hash of every cached body. When the file cannot be
+		// made private but can be opened, the cache still works.
+		if err := sqlitefile.Prepare(shardIndexPath(basePath, i), ""); err != nil && !prepareWarned {
+			prepareWarned = true
+			logger.Warn("Cache: Failed to make a cache index DB private", "shard", shardHex, "error", err)
+		}
 		dsn, err := sqlitefile.DSN(shardIndexPath(basePath, i), shardConnParams)
 		if err != nil {
 			return nil, err
@@ -447,7 +462,7 @@ func (c *Cache) MoveIn(sourcePath string, contentHash string) error {
 		return c.trackPlaced(shard, targetPath)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
 		return fmt.Errorf("failed to create target directory: %w", err)
 	}
 
@@ -476,7 +491,7 @@ func (c *Cache) copyAndRemove(src, dst string) error {
 	// is already marked uploaded, so a reader may open dst at any moment and must
 	// never see it half-written.
 	tmp := dst + tmpInfix + fmt.Sprintf("%d", time.Now().UnixNano())
-	destFile, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	destFile, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create destination file for copy: %w", err)
 	}
@@ -539,7 +554,7 @@ func (c *Cache) Put(contentHash string, data []byte) error {
 
 	path := c.GetPathForContentHash(contentHash)
 
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return fmt.Errorf("failed to create cache directory structure: %w", err)
 	}
 
@@ -547,7 +562,7 @@ func (c *Cache) Put(contentHash string, data []byte) error {
 	b := make([]byte, 4)
 	rand.Read(b)
 	tempPath := path + tmpInfix + fmt.Sprintf("%d_%x", time.Now().UnixNano(), b)
-	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	file, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create cache file: %w", err)
 	}
