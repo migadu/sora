@@ -154,6 +154,18 @@ func encodeNULPartsChecked(t *testing.T, msg []byte) ([]byte, bool) {
 	return got, changed
 }
 
+// Parts after the first MaxMIMEParts entities are kept as they are, and nothing is lost.
+func TestEncodeNULPartsStopsAtMaxParts(t *testing.T) {
+	const header = "Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+	const part, encoded = "--b\r\n\r\n\x00\r\n", "--b\r\nContent-Transfer-Encoding: base64\r\n\r\nAA==\r\n"
+	got, changed := encodeNULPartsChecked(t, []byte(header+strings.Repeat(part, MaxMIMEParts+10)+"--b--\r\n"))
+	want := header + strings.Repeat(encoded, MaxMIMEParts-1) + strings.Repeat(part, 11) + "--b--\r\n"
+	if !changed || string(got) != want {
+		t.Errorf("changed %v, %d bytes with %d parts encoded; want %d bytes with %d", changed,
+			len(got), strings.Count(string(got), "base64"), len(want), MaxMIMEParts-1)
+	}
+}
+
 // A refused reservation allocates nothing the size of the message and returns
 // the reserve error as it is.
 func TestEncodeNULPartsReserveRefused(t *testing.T) {

@@ -11,7 +11,7 @@ import (
 
 // maxNULPartDepth bounds the entity nesting EncodeNULParts descends into, as
 // maxAttachmentMultipartDepth does for attachment classification. Deeper
-// entities are kept as they are.
+// entities are kept as they are, and so are those after the first MaxMIMEParts.
 const maxNULPartDepth = 128
 
 // EncodeNULParts re-encodes as base64 every leaf body part that holds a NUL
@@ -59,6 +59,7 @@ type nulPartWriter struct {
 	buf   []byte
 	n     int64
 	count bool
+	parts int // entities encodeNULEntity was called for
 }
 
 func (w *nulPartWriter) Write(p []byte) {
@@ -71,6 +72,10 @@ func (w *nulPartWriter) Write(p []byte) {
 // encodeNULEntity writes entity to out, with its NUL-bearing leaves re-encoded.
 // It reports whether it changed anything.
 func encodeNULEntity(out *nulPartWriter, entity []byte, defaultType string, depth int) bool {
+	if out.parts++; out.parts > MaxMIMEParts {
+		out.Write(entity)
+		return false
+	}
 	headerEnd, bodyStart, ok := splitEntityHeader(entity)
 	if !ok || depth > maxNULPartDepth || bytes.IndexByte(entity[bodyStart:], 0) < 0 {
 		out.Write(entity)

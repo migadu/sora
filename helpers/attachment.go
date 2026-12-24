@@ -17,8 +17,8 @@ const (
 // to interpret filenames, and synthetic BODYSTRUCTURE children cannot establish
 // attachment absence.
 // Classification stops with unknown status before opening a 129th active
-// multipart reader. Attachment evidence found before that cutoff still settles
-// a positive result.
+// multipart reader, and after MaxMIMEParts entities. Attachment evidence found
+// before that cutoff still settles a positive result.
 //
 // A part is an attachment when it:
 //   - has Content-Disposition: attachment or an unrecognized disposition type

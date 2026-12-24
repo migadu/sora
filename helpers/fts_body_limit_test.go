@@ -112,6 +112,34 @@ func TestExtractPlaintextBodyFindsTextAfterLargeImages(t *testing.T) {
 	}
 }
 
+// The text is looked for in the first MaxMIMEParts entities, and an HTML text found there is
+// used when there are more.
+func TestExtractPlaintextBodyStopsAtMaxParts(t *testing.T) {
+	const image = "--b\r\nContent-Type: image/png\r\n\r\nx\r\n"
+	const html = "--b\r\nContent-Type: text/html\r\n\r\n<p>markup</p>\r\n"
+	const plain = "--b\r\nContent-Type: text/plain\r\n\r\nplain\r\n"
+	for _, tc := range []struct {
+		name, parts, want string
+		stopped           bool
+	}{
+		{"text at limit", strings.Repeat(image, MaxMIMEParts-2) + plain, "plain", false},
+		{"no text up to limit", strings.Repeat(image, MaxMIMEParts-1), "", false},
+		{"text over limit", strings.Repeat(image, MaxMIMEParts-1) + plain, "", true},
+		{"HTML before and text over limit", html + strings.Repeat(image, MaxMIMEParts-2) + plain, "markup", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entity, err := message.Read(strings.NewReader("Content-Type: multipart/mixed; boundary=b\r\n\r\n" + tc.parts + "--b--\r\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, err := FTSPlaintextBody(entity)
+			if strings.TrimSpace(text) != tc.want || (err != nil) != tc.stopped {
+				t.Errorf("got %q, %v; want %q and an error: %v", text, err, tc.want, tc.stopped)
+			}
+		})
+	}
+}
+
 // A part whose text would not be used is not read, so a fault in it is not reported either.
 func TestExtractPlaintextBodySkipsUnusedHTMLParts(t *testing.T) {
 	text, _ := extractCounting(t, "Content-Type: multipart/mixed; boundary=b\r\n\r\n"+

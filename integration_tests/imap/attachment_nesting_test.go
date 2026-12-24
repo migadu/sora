@@ -3,6 +3,7 @@
 package imap_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/migadu/go-imap"
@@ -94,4 +95,39 @@ func TestIMAP_ThousandsOfNestedParts(t *testing.T) {
 			require.Empty(t, messages[0].FindBodySection(deeper))
 		})
 	}
+}
+
+// The BODYSTRUCTURE of a message with too many parts lists the first of them, each under the
+// number FETCH finds it by. The message is whole.
+func TestIMAP_TooManyParts(t *testing.T) {
+	b, account := common.SetupIMAPServer(t)
+	defer b.Close()
+	c, err := imapclient.DialInsecure(b.Address, nil)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Login(account.Email, account.Password).Wait())
+	_, err = c.Select("INBOX", nil).Wait()
+	require.NoError(t, err)
+
+	const listed = helpers.MaxMIMEParts - 1 // the message itself counts
+	raw := "Subject: too many parts\r\n" + common.ManyPartsMIME(listed+500)
+	uid := appendRaw(t, c, "INBOX", raw, nil)
+	last := &imap.FetchItemBodySection{Part: []int{listed}, Peek: true}
+	whole := &imap.FetchItemBodySection{Peek: true}
+	messages, err := c.Fetch(imap.UIDSetNum(uid), &imap.FetchOptions{
+		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+		BodySection:   []*imap.FetchItemBodySection{last, whole},
+	}).Collect()
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.IsType(t, &imap.BodyStructureMultiPart{}, messages[0].BodyStructure)
+	children := messages[0].BodyStructure.(*imap.BodyStructureMultiPart).Children
+	require.Len(t, children, listed)
+	require.Equal(t, fmt.Sprintf("part %d", listed), string(messages[0].FindBodySection(last)))
+	require.Len(t, messages[0].FindBodySection(last), int(children[listed-1].(*imap.BodyStructureSinglePart).Size))
+	require.True(t, raw == string(messages[0].FindBodySection(whole)), "BODY[] is not the message as it was appended")
+
+	flags := fetchFlags(t, c, uid)
+	require.NotContains(t, flags, imap.Flag("$hasattachment"))
+	require.NotContains(t, flags, imap.Flag("$hasnoattachment"), "the parts not looked at may be attachments")
 }

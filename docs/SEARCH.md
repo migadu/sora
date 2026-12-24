@@ -172,7 +172,7 @@ Which parts count:
   malformed disposition) is never indexed.
 - In `multipart/related`, only the root part counts; the others are resources such as images.
 - `multipart/encrypted` and attached messages (`message/rfc822`) are not looked into. Nesting is
-  followed up to 32 levels.
+  followed up to 32 levels, and the first 10,000 parts of a message are looked at.
 - A part with a Content-Transfer-Encoding Sora cannot decode is skipped. A part with an unknown
   charset is still read, without charset conversion.
 - A text part whose `Content-Type` parameters do not parse is used only when the message has no

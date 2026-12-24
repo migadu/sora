@@ -6,19 +6,23 @@ import (
 	"math/rand"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/emersion/go-message"
 	"github.com/migadu/go-imap"
 	"github.com/migadu/go-imap/imapserver"
 )
 
 // requireOnePassEqualsTwo checks the walk against the two passes it stands for: go-imap's
-// extractor and attachmentInMessage. go-imap's extractor has no MaxStructureDepth.
+// extractor and attachmentInMessage. go-imap's extractor has neither MaxStructureDepth nor
+// MaxMIMEParts.
 func requireOnePassEqualsTwo(t testing.TB, raw []byte) (diverged bool) {
 	t.Helper()
 	want := imapserver.ExtractBodyStructureWithOptions(bytes.NewReader(raw), extractOptions)
+	keepFirstParts(want, 0)
 	var w structureWalk
 	w.message(bytes.NewReader(raw))
 	got, attachment := walkStructure(raw)
@@ -50,6 +54,28 @@ func levels(bs imap.BodyStructure) int {
 		}
 	}
 	return 0
+}
+
+// keepFirstParts drops from the multiparts in bs, which has n entities before it, the parts
+// after the first MaxMIMEParts entities, other than the first of each. It returns how many
+// entities there are up to the end of bs.
+func keepFirstParts(bs imap.BodyStructure, n int) int {
+	n++
+	switch v := bs.(type) {
+	case *imap.BodyStructureMultiPart:
+		for i, child := range v.Children {
+			if i > 0 && n >= MaxMIMEParts {
+				v.Children = v.Children[:i]
+				break
+			}
+			n = keepFirstParts(child, n)
+		}
+	case *imap.BodyStructureSinglePart:
+		if v.MessageRFC822 != nil {
+			n = keepFirstParts(v.MessageRFC822.BodyStructure, n)
+		}
+	}
+	return n
 }
 
 func describe(bs imap.BodyStructure) string {
@@ -297,6 +323,109 @@ func TestStructureOfDeepNestingIsFast(t *testing.T) {
 			t.Logf("%d bytes: %v", len(raw), elapsed)
 			if elapsed > 10*time.Second {
 				t.Errorf("took %v for a message of %d bytes", elapsed, len(raw))
+			}
+		})
+	}
+}
+
+// The structure lists the first MaxMIMEParts entities, wherever in the message the last of them
+// is, and those it lists are what they are without the limit.
+func TestStructureStopsAtMaxParts(t *testing.T) {
+	const text = "\r\n\r\ntext"
+	multipart := func(boundary string, parts ...string) string {
+		var out strings.Builder
+		out.WriteString("Content-Type: multipart/mixed; boundary=" + boundary + "\r\n\r\n")
+		for _, part := range parts {
+			out.WriteString("--" + boundary + "\r\n" + part + "\r\n")
+		}
+		return out.String() + "--" + boundary + "--\r\n"
+	}
+	texts := func(n int) []string { return slices.Repeat([]string{"Content-Type: text/plain" + text}, n) }
+	with := func(before int, part string, after int) string {
+		return multipart("outer", append(append(texts(before), part), texts(after)...)...)
+	}
+	const attached = "Content-Type: message/rfc822\r\n\r\nSubject: attached\r\n"
+	const pdf = "Content-Type: application/pdf\r\n\r\nPDF"
+	for _, tc := range []struct {
+		name, raw string
+		entities  int // listed
+	}{
+		{"one fewer", multipart("outer", texts(MaxMIMEParts-2)...), MaxMIMEParts - 1},
+		{"as many", multipart("outer", texts(MaxMIMEParts-1)...), MaxMIMEParts},
+		{"one more", multipart("outer", texts(MaxMIMEParts)...), MaxMIMEParts},
+		{"many more", multipart("outer", texts(3*MaxMIMEParts)...), MaxMIMEParts},
+		{"in a nested multipart", with(5, multipart("inner", texts(2*MaxMIMEParts)...), 5), MaxMIMEParts},
+		{"after a nested multipart", with(5, multipart("inner", texts(MaxMIMEParts/2)...), MaxMIMEParts), MaxMIMEParts},
+		{"in an attached message", with(5, attached+multipart("inner", texts(2*MaxMIMEParts)...), 5), MaxMIMEParts},
+		{"after an attached message", with(5, attached+multipart("inner", texts(MaxMIMEParts/2)...), MaxMIMEParts), MaxMIMEParts},
+		{"at a multipart", with(MaxMIMEParts-2, multipart("inner", texts(5)...), 5), MaxMIMEParts + 1},
+		{"at nested multiparts", with(MaxMIMEParts-2, multipart("inner", multipart("innermost", texts(5)...), "\r\n"), 5), MaxMIMEParts + 2},
+		{"at a multipart with an attachment", with(MaxMIMEParts-2, multipart("inner", pdf), 5), MaxMIMEParts + 1},
+		{"at nested multiparts with an attachment", with(MaxMIMEParts-2, multipart("inner", multipart("innermost", pdf)), 5), MaxMIMEParts + 2},
+		{"at a multipart with an attached message", with(MaxMIMEParts-2, multipart("inner", attached+"\r\ntext"), 5), MaxMIMEParts + 2},
+		{"before a multipart with an attachment", with(MaxMIMEParts-3, multipart("inner", pdf), 5), MaxMIMEParts},
+		{"at an attached message", with(MaxMIMEParts-2, attached+multipart("inner", texts(5)...), 5), MaxMIMEParts + 2},
+		{"in many multiparts without parts", multipart("outer", slices.Repeat([]string{"Content-Type: multipart/mixed; boundary=inner" + text}, MaxMIMEParts)...), MaxMIMEParts + 1},
+		{"in many small multiparts", multipart("outer", slices.Repeat([]string{multipart("inner", texts(2)...)}, MaxMIMEParts)...), MaxMIMEParts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.raw)
+			requireOnePassEqualsTwo(t, raw)
+			bs, err := SafeBodyStructure(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := keepFirstParts(bs, 0); n != tc.entities {
+				t.Errorf("structure lists %d entities, want %d", n, tc.entities)
+			}
+		})
+	}
+}
+
+// Nor does it matter what the entities around the last one are, and how broken they are.
+func TestStructureWalkMatchesTwoPassesAtPartLimit(t *testing.T) {
+	rnd := rand.New(rand.NewSource(3))
+	results := map[attachmentResult]int{}
+	for range 60 {
+		var out strings.Builder
+		out.WriteString("Content-Type: multipart/mixed; boundary=outer\r\n\r\n")
+		out.WriteString(strings.Repeat("--outer\r\n\r\n\r\n", MaxMIMEParts-1-rnd.Intn(12)))
+		for range 1 + rnd.Intn(3) {
+			out.WriteString("--outer\r\n")
+			randomEntity(rnd, &out, rnd.Intn(3))
+			out.WriteString("\r\n")
+		}
+		raw := []byte(out.String() + "--outer--\r\n")
+		requireOnePassEqualsTwo(t, raw)
+		results[attachmentInMessage(raw)]++
+	}
+	t.Logf("attachment results %v", results)
+}
+
+// Parts of a few octets each do not take hundreds of times the memory of the message.
+func TestManySmallPartsAreCheap(t *testing.T) {
+	raw := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n" + strings.Repeat("--b\nContent-Type:a/b\n\n\x00\n", 500_000))
+	for name, pass := range map[string]func(){
+		"structure":  func() { _, _ = SafeBodyStructure(raw) },
+		"attachment": func() { attachmentInMessage(bytes.ReplaceAll(raw, []byte("a/b"), []byte("image/x"))) },
+		"NUL":        func() { _, _, _ = EncodeNULParts(raw, nil) },
+		"search text": func() {
+			entity, err := message.Read(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = FTSPlaintextBody(entity)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			pass()
+			runtime.ReadMemStats(&after)
+			allocated := after.TotalAlloc - before.TotalAlloc
+			t.Logf("%d bytes allocated for a message of %d", allocated, len(raw))
+			if allocated > 200<<20 {
+				t.Errorf("allocated %d bytes for a message of %d", allocated, len(raw))
 			}
 		})
 	}

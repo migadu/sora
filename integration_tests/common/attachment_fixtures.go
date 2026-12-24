@@ -169,3 +169,14 @@ func DeeplyNestedMIME() []struct{ Name, MIME string } {
 		{"attached messages", strings.Repeat("Content-Type: message/rfc822\r\n\r\n", 5_000) + "Subject: innermost\r\n\r\nbody\r\n"},
 	}
 }
+
+// ManyPartsMIME returns a multipart message of so many parts, "part 1", "part 2" and so on.
+func ManyPartsMIME(parts int) string {
+	var raw strings.Builder
+	raw.WriteString("Content-Type: multipart/mixed; boundary=many\r\n\r\n")
+	for i := range parts {
+		fmt.Fprintf(&raw, "--many\r\nContent-Type: text/x-part\r\nContent-Disposition: inline\r\n\r\npart %d\r\n", i+1)
+	}
+	raw.WriteString("--many--\r\n")
+	return raw.String()
+}
