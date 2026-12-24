@@ -483,7 +483,7 @@ func TestListUploaderInstances(t *testing.T) {
 // The cleaner retires the sessions reports of instances long silent, as it does their
 // heartbeats, so a retired instance id does not stay "known" for ever. Not while uploads
 // are pending under it, nor while a backend in maintenance names it.
-func TestCleanupFailedUploads_RetiresStaleSessionsReports(t *testing.T) {
+func TestRetireGoneInstances_RetiresStaleSessionsReports(t *testing.T) {
 	if testing.Short() {
 		t.Skip("database test")
 	}
@@ -514,8 +514,7 @@ func TestCleanupFailedUploads_RetiresStaleSessionsReports(t *testing.T) {
 	setMaintenance(t, db, BackendMaintenance{Host: host, InstanceID: maintained})
 
 	inTx(t, db, func(tx pgx.Tx) {
-		_, err := db.CleanupFailedUploads(ctx, tx, 24*time.Hour, 5, time.Hour)
-		require.NoError(t, err)
+		require.NoError(t, db.RetireGoneInstances(ctx, tx, time.Hour))
 	})
 
 	reported := func(id string) bool {

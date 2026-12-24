@@ -779,7 +779,7 @@ section explains when Sora gives up on such a body and deletes its messages.
 
 In each cycle, only while message-body deletion is turned on
 ([9.5](#95-how-deletions-are-made-safe)) and its S3 circuit breakers report S3 as healthy, the
-cleanup worker deletes a message that is not uploaded when both of these hold:
+cleanup worker deletes a message that is not uploaded when all of these hold:
 
 1. The message was stored more than `grace_period` ago.
 2. No pending upload can still deliver its body. That is: no upload of it is in flight right
@@ -788,6 +788,18 @@ cleanup worker deletes a message that is not uploaded when both of these hold:
    - owned by a node that shows **no sign of life** (no heartbeat and no lease of its own
      uploads) for `[cleanup] instance_liveness_threshold` (default 7 days), or
    - missing (for example, its account was deleted).
+3. S3 does not have the body.
+
+S3 can have the body of an upload that failed: for example, when the answer to the last PUT was
+lost. The worker then marks the messages uploaded instead, and logs
+`Cleanup: S3 has the body of a failed upload, marked its messages uploaded`. It asks S3 while it
+holds the lock of the body ([9.5](#95-how-deletions-are-made-safe)), so nothing can upload or
+delete the body between the answer and the change.
+
+A 404 alone does not count as "S3 does not have it": a wrong bucket gives the same answer, and so
+do some providers during an outage. S3 must also have the oldest other stored body of the account
+or, if the account has none, the bucket must answer. When S3 gives no such answer, or the body is
+locked or quarantined, the messages stay for a later cycle.
 
 A node that has never written a heartbeat or taken a lease counts as alive, because Sora
 cannot tell whether it is gone. Deleting mail by mistake is permanent; keeping it costs only
@@ -850,8 +862,9 @@ minute is raised to 1 minute. In order, one cycle:
    30 seconds; see [9.4](#94-retention-with-max_age_restriction)). Then, if
    `expunge_missing_bodies_after` is set and S3 is healthy, expunges the messages whose body
    readers found missing (see [Missing bodies](#missing-bodies) below).
-2. **Failed uploads.** If S3 is healthy, reports stranded nodes and deletes unuploaded
-   messages that can no longer be uploaded (see [section 10](#10-failed-uploads-and-lost-nodes)).
+2. **Failed uploads.** If S3 is healthy, reports stranded nodes, then deletes unuploaded
+   messages that can no longer be uploaded, or marks them uploaded if S3 has their body, for at
+   most about 2 minutes per cycle (see [section 10](#10-failed-uploads-and-lost-nodes)).
    If S3 is not healthy, logs `Cleanup: Skipping failed upload cleanup - S3 is unhealthy` and
    skips this step.
 3. **Deleted accounts.** Hard-deletes up to 50 accounts that were soft-deleted more than
@@ -886,9 +899,10 @@ While message-body deletion is paused ([9.5](#95-how-deletions-are-made-safe)), 
 and 9 are skipped and logged as such; every other step runs.
 
 The cycle ends with one summary line, `Cleanup: Cycle completed`, whose fields count what
-each step did: `failed_uploads`, `soft_deleted_accounts`, `vacation_responses`,
-`redirect_log`, `health_statuses`, `s3_objects`, `orphan_fts_hashes`, `finalized_accounts`,
-`fts_pruned`, `missing_body_messages_expunged` and `missing_bodies_skipped`.
+each step did: `failed_uploads`, `failed_uploads_repaired`, `failed_uploads_skipped`,
+`soft_deleted_accounts`, `vacation_responses`, `redirect_log`, `health_statuses`, `s3_objects`,
+`orphan_fts_hashes`, `finalized_accounts`, `fts_pruned`, `missing_body_messages_expunged` and
+`missing_bodies_skipped`.
 
 ### Missing bodies
 

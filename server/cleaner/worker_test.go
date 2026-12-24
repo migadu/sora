@@ -29,9 +29,9 @@ func (m *mockDatabase) ExpungeOldMessagesWithRetry(ctx context.Context, maxAge t
 	args := m.Called(ctx, maxAge)
 	return args.Get(0).(int64), args.Error(1)
 }
-func (m *mockDatabase) CleanupFailedUploadsWithRetry(ctx context.Context, gracePeriod time.Duration, _ int, _ time.Duration) (int64, error) {
+func (m *mockDatabase) CleanupFailedUploadsWithRetry(ctx context.Context, gracePeriod time.Duration, _ int, _ time.Duration, _ func(context.Context, db.UserScopedObjectForCleanup) (bool, error)) (db.FailedUploadCleanup, error) {
 	args := m.Called(ctx, gracePeriod)
-	return args.Get(0).(int64), args.Error(1)
+	return db.FailedUploadCleanup{Reaped: args.Get(0).(int64)}, args.Error(1)
 }
 
 // GetStrandedUploadInstancesWithRetry is reporting-only. Tests that care about the

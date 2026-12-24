@@ -60,7 +60,9 @@ type DatabaseManager interface {
 	AcquireCleanupLockWithRetry(ctx context.Context) (bool, error)
 	ReleaseCleanupLockWithRetry(ctx context.Context) error
 	ExpungeOldMessagesWithRetry(ctx context.Context, maxAge time.Duration) (int64, error)
-	CleanupFailedUploadsWithRetry(ctx context.Context, gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration) (int64, error)
+	// CleanupFailedUploadsWithRetry deletes the messages whose upload failed for good, but
+	// only those whose body exists does not find in S3; it marks the others uploaded.
+	CleanupFailedUploadsWithRetry(ctx context.Context, gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration, exists func(context.Context, db.UserScopedObjectForCleanup) (bool, error)) (db.FailedUploadCleanup, error)
 	GetStrandedUploadInstancesWithRetry(ctx context.Context, maxAttempts int, livenessThreshold time.Duration) ([]db.StrandedUploadInstance, error)
 	CleanupSoftDeletedAccountsWithRetry(ctx context.Context, gracePeriod time.Duration) (int64, error)
 	PurgeSoftDeletedMailboxesWithRetry(ctx context.Context, gracePeriod time.Duration) (int64, error)
@@ -109,9 +111,10 @@ type CleanupWorker struct {
 	redirectLogRetention  time.Duration // The redirect rate window or grace_period, whichever is longer
 	uploadMaxAttempts     int           // Uploader max_attempts: an upload is only given up on beyond it
 	instanceLiveness      time.Duration // Silence after which an uploader instance counts as gone
+	bodies                bodyChecker   // Asks S3 which bodies it has
 	// The missing-body expunge (expungeMissingBodies): off while missingBodiesAfter is 0.
+	// bodyInS3 asks missingBodies for another stored body of an account as well.
 	missingBodies      missingBodyStore
-	missingBodyObjects objectExister
 	missingBodiesAfter time.Duration
 	missingBodiesLimit int
 	stopCh             chan struct{}
@@ -159,8 +162,8 @@ func New(rdb *resilient.ResilientDatabase, s3 *storage.S3Storage, cache *cache.C
 		redirectLogRetention:  redirectLogRetention,
 		uploadMaxAttempts:     uploadMaxAttempts,
 		instanceLiveness:      instanceLiveness,
+		bodies:                resilientS3,
 		missingBodies:         rdb,
-		missingBodyObjects:    resilientS3,
 		stopCh:                make(chan struct{}),
 		errCh:                 errCh,
 	}
@@ -447,7 +450,8 @@ func (w *CleanupWorker) runOnce(ctx context.Context) error {
 	}()
 
 	// Initialize counters for summary logging
-	var failedUploadsCount, deletedAccountCount, vacationCount, redirectCount, healthCount int64
+	var failedUploads db.FailedUploadCleanup
+	var deletedAccountCount, vacationCount, redirectCount, healthCount int64
 	var s3DeletedCount int
 	var orphanHashCount, finalizedAccountCount int64
 	var ftsPrunedCount int64
@@ -482,11 +486,11 @@ func (w *CleanupWorker) runOnce(ctx context.Context) error {
 	// ([cleanup] expunge_missing_bodies_after). Every check it makes is a HEAD, so it
 	// waits for a healthy S3; it deletes no S3 object, only message rows.
 	var missingBodies missingBodyExpungeResult
-	if w.missingBodiesAfter > 0 && w.missingBodies != nil && w.missingBodyObjects != nil {
+	if w.missingBodiesAfter > 0 && w.missingBodies != nil && w.bodies != nil {
 		if !w.s3.IsHealthy() {
 			logger.Warn("Cleanup: Skipping missing-body expunge - S3 is unhealthy (circuit breaker open)")
 		} else {
-			missingBodies = expungeMissingBodies(ctx, w.missingBodies, w.missingBodyObjects, time.Now(), w.missingBodiesAfter, w.missingBodiesLimit)
+			missingBodies = expungeMissingBodies(ctx, w.missingBodies, w.bodies, time.Now(), w.missingBodiesAfter, w.missingBodiesLimit)
 		}
 	}
 
@@ -505,13 +509,7 @@ func (w *CleanupWorker) runOnce(ctx context.Context) error {
 			// is exactly the case where mail is about to be dropped.
 			w.reportStrandedInstances(ctx)
 
-			failedUploadsCount, err = w.rdb.CleanupFailedUploadsWithRetry(ctx, w.gracePeriod, w.uploadMaxAttempts, w.instanceLiveness)
-			if err != nil {
-				// Log the error but continue, as other cleanup tasks can still proceed.
-				logger.Error("Cleanup: Failed to clean up failed uploads", "error", err)
-			} else if failedUploadsCount > 0 {
-				logger.Info("Cleanup: Cleaned up failed upload messages", "count", failedUploadsCount)
-			}
+			failedUploads = w.cleanupFailedUploads(ctx)
 		} // end S3 healthy check
 
 		// --- Phase 0: Process soft-deleted accounts ---
@@ -721,7 +719,8 @@ func (w *CleanupWorker) runOnce(ctx context.Context) error {
 	}
 
 	// Log cleanup cycle summary for observability
-	logger.Info("Cleanup: Cycle completed", "failed_uploads", failedUploadsCount,
+	logger.Info("Cleanup: Cycle completed", "failed_uploads", failedUploads.Reaped,
+		"failed_uploads_repaired", failedUploads.Repaired, "failed_uploads_skipped", failedUploads.Skipped,
 		"soft_deleted_accounts", deletedAccountCount, "vacation_responses", vacationCount,
 		"redirect_log", redirectCount,
 		"health_statuses", healthCount, "s3_objects", s3DeletedCount,

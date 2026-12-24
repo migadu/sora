@@ -638,7 +638,8 @@ func (d *Database) RestoreMessages(ctx context.Context, tx pgx.Tx, params Restor
 
 // stageMissingUploads gives each of the restored messages that is not uploaded a pending
 // upload, if it has none. Without one, readers take the body for lost and
-// CleanupFailedUploads deletes the message after the grace period. Upload rows outlive
+// the failed-upload cleanup settles the message after the grace period, deleting it unless
+// S3 has the body. Upload rows outlive
 // an expunge (dropFinishedPendingUpload), but sora-admin verify marks a message whose
 // object S3 does not have as not uploaded without creating one.
 //

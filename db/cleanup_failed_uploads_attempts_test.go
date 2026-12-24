@@ -102,7 +102,7 @@ func TestP0A_CleanupFailedUploadsIgnoresAttempts(t *testing.T) {
 	tx, err := db.GetWritePool().Begin(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback(ctx)
-	cleaned, err := db.CleanupFailedUploads(ctx, tx, gracePeriod, maxAttempts, liveness)
+	cleaned, err := cleanupLostUploads(ctx, db, tx, gracePeriod, maxAttempts, liveness)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 	t.Logf("CleanupFailedUploads reported %d message(s) deleted", cleaned)

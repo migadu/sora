@@ -741,7 +741,7 @@ func TestFailedUploadReaperSparesALiveLease(t *testing.T) {
 		tx, err := database.GetWritePool().Begin(ctx)
 		require.NoError(t, err)
 		defer tx.Rollback(ctx)
-		_, err = database.CleanupFailedUploads(ctx, tx, 24*time.Hour, maxAttempts, time.Hour)
+		_, err = cleanupLostUploads(ctx, database, tx, 24*time.Hour, maxAttempts, time.Hour)
 		require.NoError(t, err)
 		var n int
 		require.NoError(t, tx.QueryRow(ctx,

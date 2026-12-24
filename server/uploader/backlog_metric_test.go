@@ -12,7 +12,7 @@ import (
 // The stall warning fires at most once an hour, which makes it a poor alerting surface.
 // sora_queue_processing_lag_seconds is the one an operator can write a rule against, and
 // this backlog is a mail-loss path: the bodies exist only on this instance's disk, and
-// db.CleanupFailedUploads deletes their messages once the instance stops looking alive.
+// the cleaner (db.ListFailedUploads) deletes their messages once the instance stops looking alive.
 func TestBacklogAgeIsPublishedAsAMetric(t *testing.T) {
 	const oldestAge = 3 * time.Hour
 

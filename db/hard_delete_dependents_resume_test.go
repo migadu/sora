@@ -164,7 +164,7 @@ func TestHardDeleteInterruptedBeforeDependentsStepResumes(t *testing.T) {
 		tx, err := db.GetWritePool().Begin(ctx)
 		require.NoError(t, err)
 		defer tx.Rollback(ctx)
-		_, err = db.CleanupFailedUploads(ctx, tx, failedUploadGrace, maxAttempts, liveness)
+		_, err = cleanupLostUploads(ctx, db, tx, failedUploadGrace, maxAttempts, liveness)
 		require.NoError(t, err)
 		require.NoError(t, tx.Commit(ctx))
 	}
@@ -332,7 +332,7 @@ func TestHardDeleteReleasedOrExpiredUploadLeaseResumes(t *testing.T) {
 				tx, err := db.GetWritePool().Begin(ctx)
 				require.NoError(t, err)
 				defer tx.Rollback(ctx)
-				_, err = db.CleanupFailedUploads(ctx, tx, failedUploadGrace, maxAttempts, liveness)
+				_, err = cleanupLostUploads(ctx, db, tx, failedUploadGrace, maxAttempts, liveness)
 				require.NoError(t, err)
 				require.NoError(t, tx.Commit(ctx))
 			}

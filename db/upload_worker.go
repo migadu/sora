@@ -284,7 +284,7 @@ func markS3Uploaded(ctx context.Context, tx pgx.Tx, contentHash string, accountI
 // has committed together with the message it staged. Otherwise the DELETE waits for that
 // lock and, under READ COMMITTED, re-checks the row but judges "nothing left to write"
 // from a snapshot without that message: the re-armed row would go, and the new message
-// would stay uploaded = FALSE with no pending upload until CleanupFailedUploads reaps it.
+// would stay uploaded = FALSE with no pending upload until the cleaner settles it (SettleFailedUpload).
 // A re-arm that starts after the lock waits for this transaction, and inserts a new row
 // if this one is deleted.
 //
@@ -340,7 +340,7 @@ const (
 // alone, until now + ttl (pending_uploads.lease_until, lease_owner); the uploader extends
 // it while the transfer runs (RenewPendingUploadLease). Nothing deletes a row with a live
 // lease but its owner's finalize: account deletion leaves it be (deleteAccountDependents),
-// the reaper never takes a row its live instance is still retrying (CleanupFailedUploads),
+// the reaper never takes a row its live instance is still retrying (failedUpload),
 // and the worker does not lease it again (AcquireAndLeasePendingUploads).
 //
 // The lease is exclusive. Two workers can hold the same row in their queues — a delivery
@@ -658,7 +658,7 @@ func (db *Database) GetFailedUploadsWithEmail(ctx context.Context, maxAttempts i
 
 // RecordInstanceHeartbeat marks this instance as alive right now.
 //
-// The heartbeat is the liveness signal db.CleanupFailedUploads uses to decide whether
+// The heartbeat is the liveness signal the cleaner uses (failedUpload) to decide whether
 // an unfinished upload is still recoverable: only the instance that created a
 // pending_upload can perform it (the body is on that node's local disk), so a
 // still-beating owner means "do not reap", and an owner that stopped beating for
@@ -701,7 +701,7 @@ func (db *Database) GetStrandedUploadInstances(ctx context.Context, maxAttempts 
 	// container lifecycles, so the list is unbounded in principle.
 	const maxReported = 20
 
-	// Same rule as db.CleanupFailedUploads, against the database clock that wrote the
+	// Same rule as failedUpload, against the database clock that wrote the
 	// heartbeats and leases: the most recent evidence of life decides, and no evidence
 	// at all means unknown rather than gone.
 	rows, err := db.GetReadPool().Query(ctx, `
@@ -799,7 +799,7 @@ func (db *Database) PendingUploadExists(ctx context.Context, contentHash string,
 // maxAttempts. Readers use it to tell a body that is still on its way ("retry later")
 // from one the worker has given up on: a row at or past maxAttempts is never leased
 // again (AcquireAndLeasePendingUploads) and is eventually reaped by
-// CleanupFailedUploads, so telling a client to retry it would be telling it to retry
+// SettleFailedUpload, so telling a client to retry it would be telling it to retry
 // forever — which is what an IMAP client that batches body fetches turns into
 // "cannot get mail" for the whole mailbox.
 func (db *Database) PendingUploadRetryable(ctx context.Context, contentHash string, accountID int64, maxAttempts int) (bool, error) {

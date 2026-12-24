@@ -57,7 +57,7 @@ func TestCleanupFailedUploadsSkipsBusyMailbox(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := db.CleanupFailedUploads(ctx, tx2, time.Hour, hardDeleteMaxAttempts, time.Hour)
+		_, err := cleanupLostUploads(ctx, db, tx2, time.Hour, hardDeleteMaxAttempts, time.Hour)
 		done <- err
 	}()
 
@@ -95,7 +95,7 @@ func TestCleanupFailedUploadsSkipsBusyMailbox(t *testing.T) {
 	requireHardDeleteStats(t, db, f)
 
 	inTx(t, db, func(tx pgx.Tx) {
-		_, err := db.CleanupFailedUploads(ctx, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
+		_, err := cleanupLostUploads(ctx, db, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
 		require.NoError(t, err)
 	})
 	exists, _ = lostIn(f.archive)
@@ -164,7 +164,7 @@ func TestCleanupFailedUploadsPreservesSharedPendingUploadForRemainingMessage(t *
 
 		var reaped1 int64
 		inTx(t, db, func(tx pgx.Tx) {
-			reaped1, err = db.CleanupFailedUploads(ctx, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
+			reaped1, err = cleanupLostUploads(ctx, db, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
 			require.NoError(t, err)
 		})
 		require.Equal(t, int64(1), reaped1, "cycle 1 reaps only the INBOX copy")
@@ -186,7 +186,7 @@ func TestCleanupFailedUploadsPreservesSharedPendingUploadForRemainingMessage(t *
 
 		var reaped2 int64
 		inTx(t, db, func(tx pgx.Tx) {
-			reaped2, err = db.CleanupFailedUploads(ctx, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
+			reaped2, err = cleanupLostUploads(ctx, db, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
 			require.NoError(t, err)
 		})
 		assert.Equal(t, int64(0), reaped2, "cycle 2 must spare the Archive copy once its owner node is alive again")
@@ -245,7 +245,7 @@ func TestCleanupFailedUploadsPreservesSharedPendingUploadForRemainingMessage(t *
 
 		var reaped1 int64
 		inTx(t, db, func(tx pgx.Tx) {
-			reaped1, err = db.CleanupFailedUploads(ctx, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
+			reaped1, err = cleanupLostUploads(ctx, db, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
 			require.NoError(t, err)
 		})
 		require.Equal(t, int64(1), reaped1, "cycle 1 reaps only the INBOX copy")
@@ -256,7 +256,7 @@ func TestCleanupFailedUploadsPreservesSharedPendingUploadForRemainingMessage(t *
 
 		var reaped2 int64
 		inTx(t, db, func(tx pgx.Tx) {
-			reaped2, err = db.CleanupFailedUploads(ctx, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
+			reaped2, err = cleanupLostUploads(ctx, db, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
 			require.NoError(t, err)
 		})
 		require.Equal(t, int64(1), reaped2, "cycle 2 reaps the Archive copy once Archive is free and the owner stays gone")

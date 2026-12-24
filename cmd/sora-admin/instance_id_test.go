@@ -10,7 +10,7 @@ import (
 )
 
 // sora and sora-admin decode the same config.toml into different structs, and both write
-// pending_uploads rows on the same host. instance_id is a lease key: db.CleanupFailedUploads
+// pending_uploads rows on the same host. instance_id is a lease key: the cleaner (db.ListFailedUploads)
 // deletes an unuploaded message once no live instance answers to the id on its row, so if
 // the two binaries resolved identity differently, an import would leave rows owned by a
 // name that never heartbeats - and the cleaner would eventually delete the mail.

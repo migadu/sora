@@ -385,7 +385,7 @@ func (db *Database) CopyMessages(ctx context.Context, tx pgx.Tx, uids *[]imap.UI
 // FilePath(content_hash, owner) (see CopyMessages), so the owner's row is re-armed for
 // this node as a fresh delivery re-arms it (InsertMessage): an existing row may be one no
 // uploader leases any more, its attempts used up or its instance gone, and left as it is
-// the copy is never uploaded and CleanupFailedUploads deletes it. DISTINCT ON because two
+// the copy is never uploaded and the failed-upload cleanup deletes it. DISTINCT ON because two
 // copies of one body propose the same row, which ON CONFLICT DO UPDATE refuses.
 //
 // keptUIDs are the copies of the owner's own rows. They stage nothing here: the body is
@@ -1099,7 +1099,7 @@ func (d *Database) InsertMessage(ctx context.Context, tx pgx.Tx, options *Insert
 		// an earlier copy's file went missing and the uploader used up the row's
 		// attempts (one per lease, see processSingleUpload). Without the reset, AcquireAndLeasePendingUploads
 		// — which requires attempts < maxAttempts and instance_id = its own — would never
-		// lease the row again, and CleanupFailedUploads would eventually delete this
+		// lease the row again, and the failed-upload cleanup would eventually delete this
 		// message. Clearing last_attempt makes it leasable on the next worker tick; the
 		// owning instance's heartbeat carries the liveness signal the cleaner reaps by.
 		_, err = tx.Exec(ctx, `

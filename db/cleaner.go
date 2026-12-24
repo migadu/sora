@@ -558,7 +558,7 @@ func (d *Database) DeleteMessageByHashAndMailbox(ctx context.Context, tx pgx.Tx,
 }
 
 // livePendingUpload holds for a pending_uploads row pu that an upload can still come
-// from (see CleanupFailedUploads): one leased to an upload in flight, or one with
+// from (see failedUpload): one leased to an upload in flight, or one with
 // attempts left ($2) whose owner instance was seen within the liveness threshold ($3),
 // or never seen at all.
 //
@@ -575,9 +575,9 @@ const livePendingUpload = `(pu.lease_until > now()
 	    AND COALESCE(GREATEST((SELECT ih.last_seen FROM instance_heartbeats ih WHERE ih.instance_id = pu.instance_id),
 	                          pu.last_attempt) > now() - $3::interval, TRUE)))`
 
-// CleanupFailedUploads deletes message rows and their corresponding pending_uploads
-// once nothing can ever upload their bodies any more.
-// This prevents orphaned message metadata from accumulating due to persistent upload failures.
+// failedUpload holds for a message m that is not uploaded, was stored before the grace
+// period ($1), and whose body no pending upload can deliver any more. Its arguments come
+// from failedUploadArgs.
 //
 // Age alone must never be the criterion: the uploader deliberately does not count
 // transient S3 errors toward maxAttempts (see server/uploader/worker.go), so during a
@@ -589,10 +589,9 @@ const livePendingUpload = `(pu.lease_until > now()
 // decommissioned or renamed nothing increments its attempts ever again.
 //
 // What separates recoverable from lost is whether the node holding the bytes still
-// exists, so a message past the grace period is reaped only when no pending upload
-// can still deliver it: none is leased to an upload in flight right now (lease_until in
-// the future, see PassS3WriteGate), whatever its attempts and instance say, and every
-// pending_uploads row for it either
+// exists, so an upload has failed only when none is leased to an upload in flight right
+// now (lease_until in the future, see PassS3WriteGate), whatever its attempts and
+// instance say, and every pending_uploads row for the message either
 //   - has exhausted its attempts, or
 //   - belongs to an instance that is provably gone (no heartbeat and no lease within
 //     instanceLiveness — see the instance_heartbeats table), or
@@ -601,24 +600,151 @@ const livePendingUpload = `(pu.lease_until > now()
 // Uncertainty is never enough: an instance with no heartbeat row and no lease at all
 // (a build predating instance_heartbeats, an instance not yet started) counts as
 // alive, because over-reaping loses mail permanently while under-reaping costs disk.
-func (d *Database) CleanupFailedUploads(ctx context.Context, tx pgx.Tx, gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration) (int64, error) {
+//
+// It does not say that the body is lost: S3 can have it all the same (see
+// SettleFailedUpload).
+const failedUpload = `m.uploaded = FALSE AND m.created_at < $1
+	AND NOT EXISTS (
+		SELECT 1 FROM pending_uploads pu
+		WHERE pu.content_hash = m.content_hash AND pu.account_id = m.account_id
+		  AND ` + livePendingUpload + `
+	)`
+
+// failedUploadArgs returns the arguments $1 to $3 of failedUpload.
+func failedUploadArgs(gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration) ([]any, error) {
 	if maxAttempts <= 0 {
-		return 0, fmt.Errorf("failed to cleanup failed uploads: max attempts must be positive, got %d", maxAttempts)
+		return nil, fmt.Errorf("failed to cleanup failed uploads: max attempts must be positive, got %d", maxAttempts)
 	}
 	if instanceLiveness <= 0 {
-		return 0, fmt.Errorf("failed to cleanup failed uploads: instance liveness threshold must be positive, got %s", instanceLiveness)
+		return nil, fmt.Errorf("failed to cleanup failed uploads: instance liveness threshold must be positive, got %s", instanceLiveness)
+	}
+	return []any{time.Now().Add(-gracePeriod).UTC(), maxAttempts, instanceLiveness}, nil
+}
+
+// ListFailedUploads lists the bodies of the messages whose upload has failed for good
+// (failedUpload), each once per account and S3 key, in key order after the body after and
+// at most limit of them. Each is a candidate for SettleFailedUpload.
+//
+// The messages are found first, in a MATERIALIZED step: they are few, and their partial
+// index (uploaded = false) finds them. With the order and the limit in the same step the
+// planner could walk the index on the S3 key instead, through every message there is.
+func (d *Database) ListFailedUploads(ctx context.Context, gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration, after UserScopedObjectForCleanup, limit int) ([]UserScopedObjectForCleanup, error) {
+	args, err := failedUploadArgs(gracePeriod, maxAttempts, instanceLiveness)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.GetReadPoolWithContext(ctx).Query(ctx, `
+		WITH failed AS MATERIALIZED (
+			SELECT m.account_id, m.s3_domain, m.s3_localpart, m.content_hash
+			FROM messages m
+			WHERE `+failedUpload+`
+		)
+		SELECT DISTINCT account_id, s3_domain, s3_localpart, content_hash
+		FROM failed
+		WHERE (account_id, s3_domain, s3_localpart, content_hash) > ($4, $5, $6, $7)
+		ORDER BY account_id, s3_domain, s3_localpart, content_hash
+		LIMIT $8
+	`, append(args, after.AccountID, after.S3Domain, after.S3Localpart, after.ContentHash, limit)...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list failed uploads: %w", err)
+	}
+	objects, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (o UserScopedObjectForCleanup, err error) {
+		err = row.Scan(&o.AccountID, &o.S3Domain, &o.S3Localpart, &o.ContentHash)
+		return o, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list failed uploads: %w", err)
+	}
+	return objects, nil
+}
+
+// FailedUploadCleanup is what the cleanup of failed uploads did.
+type FailedUploadCleanup struct {
+	Reaped   int64 // messages deleted: their body is lost
+	Repaired int   // bodies that S3 has after all: their messages are marked uploaded
+	Skipped  int   // bodies left for a later cycle
+}
+
+// SettleFailedUpload decides what becomes of the messages of one body that
+// ListFailedUploads listed. exists reports whether S3 has the body. If it does, the
+// messages are marked uploaded (CompleteS3Upload); if it does not, they are deleted
+// (reapFailedUpload); if exists fails, they are left for a later cycle.
+//
+// S3 can have the body of a failed upload: a PUT whose answer was lost counts as a failed
+// attempt, and a COPY open while the upload of its source finished could be left without
+// a pending upload (before 0dd697c0). Deleting such a message loses mail for good, and
+// with it goes the body, once no other message uses it.
+//
+// The body's lock is held from the check to the commit, so exists still holds when it is
+// acted on: no upload of the body passes its write gate meanwhile (PassS3WriteGate), no
+// delivery or import adds a message with it, and no deleter removes it. The lock is not
+// waited for: whoever holds it is working on the body, which is then left for a later
+// cycle, as is a body with an open deletion intent, whose object may still go.
+func (d *Database) SettleFailedUpload(ctx context.Context, object UserScopedObjectForCleanup, gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration, exists func(context.Context) (bool, error)) (FailedUploadCleanup, error) {
+	skipped := FailedUploadCleanup{Skipped: 1}
+	args, err := failedUploadArgs(gracePeriod, maxAttempts, instanceLiveness)
+	if err != nil {
+		return skipped, err
 	}
 
-	threshold := time.Now().Add(-gracePeriod).UTC()
+	lockCtx, cancel := context.WithTimeout(ctx, s3ObjectLockTimeout)
+	defer cancel()
+	lock, err := d.beginAdvisoryLockTx(lockCtx, pgx.ReadWrite)
+	if err != nil {
+		return skipped, err
+	}
+	defer lock.Release()
+	acquired, err := lock.TryLock(lockCtx, GetS3ObjectLockID(object.AccountID, object.ContentHash))
+	if err != nil || !acquired {
+		return skipped, err
+	}
+	guarded, done := lock.Guard(ctx)
+	defer done()
+	if err := lock.CheckS3BodyClaims(guarded, []string{object.ContentHash}); err != nil {
+		if errors.Is(err, ErrS3BodyQuarantined) {
+			return skipped, nil
+		}
+		return skipped, err
+	}
 
-	// reapable holds for an old, non-uploaded message that no pending upload will retry
-	// any more.
-	const reapable = `m.uploaded = FALSE AND m.created_at < $1
-		AND NOT EXISTS (
-			SELECT 1 FROM pending_uploads pu
-			WHERE pu.content_hash = m.content_hash AND pu.account_id = m.account_id
-			  AND ` + livePendingUpload + `
-		)`
+	key := ContentObject{S3Domain: object.S3Domain, S3Localpart: object.S3Localpart, ContentHash: object.ContentHash}.Key()
+	present, err := exists(guarded)
+	if err != nil {
+		logger.Warn("Cleanup: Could not check S3 for the body of a failed upload, keeping its messages",
+			"account_id", object.AccountID, "key", key, "error", err)
+		return skipped, nil
+	}
+
+	var result FailedUploadCleanup
+	if err := lock.run(guarded, func(ctx context.Context, tx pgx.Tx) error {
+		if present {
+			result.Repaired = 1
+			return d.CompleteS3Upload(ctx, tx, object.ContentHash, object.AccountID, []string{key})
+		}
+		var err error
+		result.Reaped, err = reapFailedUpload(ctx, tx, object, args)
+		return err
+	}); err != nil {
+		return skipped, fmt.Errorf("failed to settle failed upload %s of account %d: %w", key, object.AccountID, err)
+	}
+	if err := lock.commit(guarded); err != nil {
+		return skipped, fmt.Errorf("failed to commit failed upload %s of account %d: %w", key, object.AccountID, err)
+	}
+	if present {
+		logger.Info("Cleanup: S3 has the body of a failed upload, marked its messages uploaded",
+			"account_id", object.AccountID, "key", key)
+	}
+	return result, nil
+}
+
+// reapFailedUpload deletes the messages of object whose upload has failed for good
+// (failedUpload, over args from failedUploadArgs), and then the account's pending upload
+// of the body. The caller has made sure that S3 does not have the body.
+func reapFailedUpload(ctx context.Context, tx pgx.Tx, object UserScopedObjectForCleanup, args []any) (int64, error) {
+	const reapable = `m.account_id = $4 AND m.s3_domain = $5 AND m.s3_localpart = $6 AND m.content_hash = $7
+		AND ` + failedUpload + `
+	`
+	args = append(args[:len(args):len(args)], object.AccountID, object.S3Domain, object.S3Localpart, object.ContentHash)
 
 	// A reapable message may still be live in its mailbox. It is expunged first, under
 	// the mailbox lock, so that it leaves unseen_count (see notLiveInMailbox). One that a
@@ -627,11 +753,11 @@ func (d *Database) CleanupFailedUploads(ctx context.Context, tx pgx.Tx, gracePer
 	// other transaction holds: waiting for a busy one, it would hold the mailboxes it had
 	// already locked. The messages of a skipped mailbox stay live, so the delete below
 	// leaves them, and a later cycle reaps them.
-	locked, err := lockIdleLiveMessageMailboxes(ctx, tx, reapable, threshold, maxAttempts, instanceLiveness)
+	locked, err := lockIdleLiveMessageMailboxes(ctx, tx, reapable, args...)
 	if err != nil {
 		return 0, fmt.Errorf("failed to cleanup failed uploads: %w", err)
 	}
-	if _, err := expungeLiveMessages(ctx, tx, locked, reapable, threshold, maxAttempts, instanceLiveness); err != nil {
+	if _, err := expungeLiveMessages(ctx, tx, locked, reapable, args...); err != nil {
 		return 0, fmt.Errorf("failed to cleanup failed uploads: expunge before delete: %w", err)
 	}
 
@@ -653,13 +779,6 @@ func (d *Database) CleanupFailedUploads(ctx context.Context, tx pgx.Tx, gracePer
 	//    the active snapshot keeps the old tuple from being recycled, and the DELETE's
 	//    relation lock excludes table rewrites. id remains the logical lookup key.
 	//    The old message reaped above is gone either way; a newly delivered one remains.
-	// 3. The `deleted_instances` CTE retires heartbeat rows of long-gone instances, but
-	//    only while they own no pending upload at all: as long as one exists, that row
-	//    is the evidence that permits reaping it. CTEs see the pre-statement snapshot,
-	//    so rows deleted above still count here and are retired a cycle later.
-	// 4. The `deleted_sessions` CTE retires the sessions reports (instance_sessions) of
-	//    instances silent as long, on the same terms, and not while a backend in
-	//    maintenance names the instance: otherwise a retired id would stay "known" for ever.
 	// The final SELECT returns the count of messages that were deleted.
 	query := `
 		WITH deleted_messages AS (
@@ -680,28 +799,44 @@ func (d *Database) CleanupFailedUploads(ctx context.Context, tx pgx.Tx, gracePer
 				  AND m.uploaded = FALSE
 				  AND NOT EXISTS (SELECT 1 FROM deleted_messages dm WHERE dm.id = m.id)
 			  )
-		),
-		deleted_instances AS (
-			DELETE FROM instance_heartbeats ih
-			WHERE ih.last_seen < now() - $3::interval
-			  AND NOT EXISTS (SELECT 1 FROM pending_uploads pu WHERE pu.instance_id = ih.instance_id)
-		),
-		deleted_sessions AS (
-			DELETE FROM instance_sessions s
-			WHERE s.reported_at < now() - $3::interval
-			  AND NOT EXISTS (SELECT 1 FROM pending_uploads pu WHERE pu.instance_id = s.instance_id)
-			  AND NOT EXISTS (SELECT 1 FROM backend_maintenance bm WHERE bm.instance_id = s.instance_id)
 		)
 		SELECT count(*) FROM deleted_messages
 	`
 
 	var deletedCount int64
-	err = tx.QueryRow(ctx, query, threshold, maxAttempts, instanceLiveness).Scan(&deletedCount)
+	err = tx.QueryRow(ctx, query, args...).Scan(&deletedCount)
 	if err != nil {
 		return 0, fmt.Errorf("failed to cleanup failed uploads: %w", err)
 	}
 
 	return deletedCount, nil
+}
+
+// RetireGoneInstances deletes the heartbeat rows of instances silent for longer than
+// instanceLiveness, but only while they own no pending upload at all: as long as one
+// exists, that row is the evidence that permits reaping it (failedUpload). It deletes the
+// sessions reports (instance_sessions) of instances silent as long, on the same terms, and
+// not while a backend in maintenance names the instance: otherwise a retired id would stay
+// "known" for ever.
+func (d *Database) RetireGoneInstances(ctx context.Context, tx pgx.Tx, instanceLiveness time.Duration) error {
+	if instanceLiveness <= 0 {
+		return fmt.Errorf("failed to retire gone instances: instance liveness threshold must be positive, got %s", instanceLiveness)
+	}
+	_, err := tx.Exec(ctx, `
+		WITH deleted_instances AS (
+			DELETE FROM instance_heartbeats ih
+			WHERE ih.last_seen < now() - $1::interval
+			  AND NOT EXISTS (SELECT 1 FROM pending_uploads pu WHERE pu.instance_id = ih.instance_id)
+		)
+		DELETE FROM instance_sessions s
+		WHERE s.reported_at < now() - $1::interval
+		  AND NOT EXISTS (SELECT 1 FROM pending_uploads pu WHERE pu.instance_id = s.instance_id)
+		  AND NOT EXISTS (SELECT 1 FROM backend_maintenance bm WHERE bm.instance_id = s.instance_id)
+	`, instanceLiveness)
+	if err != nil {
+		return fmt.Errorf("failed to retire gone instances: %w", err)
+	}
+	return nil
 }
 
 // FTSKey identifies one messages_fts_v2 row: a body, and the account that holds it.
