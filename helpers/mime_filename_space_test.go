@@ -1,7 +1,6 @@
 package helpers
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -171,13 +170,13 @@ func TestAttachmentKeywordFilenameSpaces(t *testing.T) {
 			raw := []byte("Content-Type: image/png\r\nContent-Disposition: " + test.unquoted + "\r\n\r\nPNG")
 			quotedRaw := []byte("Content-Type: image/png\r\nContent-Disposition: " + test.quoted + "\r\n\r\nPNG")
 
-			bs := ExtractBodyStructure(bytes.NewReader(raw))
+			bs, err := SafeBodyStructure(raw)
 			part, ok := bs.(*imap.BodyStructureSinglePart)
-			if !ok {
-				t.Fatalf("ExtractBodyStructure = %T, want *imap.BodyStructureSinglePart", bs)
+			if err != nil || !ok {
+				t.Fatalf("SafeBodyStructure = %T, %v, want *imap.BodyStructureSinglePart", bs, err)
 			}
 			if part.Filename() != "x y.png" {
-				t.Fatalf("ExtractBodyStructure filename = %q, want %q", part.Filename(), "x y.png")
+				t.Fatalf("SafeBodyStructure filename = %q, want %q", part.Filename(), "x y.png")
 			}
 			wantKeyword, wantKnown := AttachmentKeyword(quotedRaw)
 			if wantKeyword != KeywordHasAttachment || !wantKnown {

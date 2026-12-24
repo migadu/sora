@@ -10,10 +10,18 @@ import (
 	"github.com/migadu/go-imap/imapserver"
 )
 
+// MaxStructureDepth is how many multiparts and attached messages (message/rfc822 and
+// message/global) may be nested in one another for a BODYSTRUCTURE to describe what is in
+// them. Every octet is read through the readers of all the entities around it, so without a
+// limit the work grows with the square of the size of a message that is nothing but nesting.
+// Within a multipart that attachmentInMessage visits, both count the same levels and stop at
+// the same one.
+const MaxStructureDepth = maxAttachmentMultipartDepth
+
 // structureWalk is one pass over a raw message that gives the BODYSTRUCTURE
-// imapserver.ExtractBodyStructure returns and what attachmentInMessage finds. Bodies are
-// counted as they are read, not held: the extractor reads each part into memory, which for
-// one large attachment is more than twice the message.
+// imapserver.ExtractBodyStructure returns, down to MaxStructureDepth, and what
+// attachmentInMessage finds. Bodies are counted as they are read, not held: the extractor
+// reads each part into memory, which for one large attachment is more than twice the message.
 type structureWalk struct {
 	attachment attachmentResult
 	settled    bool // attachment is final
@@ -59,10 +67,12 @@ func (w *structureWalk) message(r io.Reader) imap.BodyStructure {
 	if err != nil {
 		w.settle(attachmentUnknown)
 	}
-	return w.entity(header, br, &attachmentScope{defaultType: "text/plain"})
+	return w.entity(header, br, 0, &attachmentScope{defaultType: "text/plain"})
 }
 
-func (w *structureWalk) entity(header textproto.Header, r io.Reader, scope *attachmentScope) imap.BodyStructure {
+// entity describes one entity, of which r is the body, with depth multiparts and attached
+// messages around it.
+func (w *structureWalk) entity(header textproto.Header, r io.Reader, depth int, scope *attachmentScope) imap.BodyStructure {
 	bs := entityStructure(header)
 	multi, isMulti := bs.(*imap.BodyStructureMultiPart)
 	var boundary string
@@ -95,6 +105,9 @@ func (w *structureWalk) entity(header textproto.Header, r io.Reader, scope *atta
 		}
 	}
 
+	if tooDeep(bs, depth) {
+		bs, isMulti = opaqueStructure(header), false
+	}
 	if isMulti {
 		// ExtractBodyStructure gives a multipart without parts this one, for the text in it.
 		noParts := multi.Children[0].(*imap.BodyStructureSinglePart)
@@ -108,7 +121,7 @@ func (w *structureWalk) entity(header textproto.Header, r io.Reader, scope *atta
 				}
 				break
 			}
-			multi.Children = append(multi.Children, w.entity(part.Header, part, children))
+			multi.Children = append(multi.Children, w.entity(part.Header, part, depth+1, children))
 		}
 		if len(multi.Children) == 0 {
 			rest := bodyCounter{r: r}
@@ -125,7 +138,7 @@ func (w *structureWalk) entity(header textproto.Header, r io.Reader, scope *atta
 		br := bufio.NewReader(&body)
 		childHeader, _ := textproto.ReadHeader(br)
 		single.MessageRFC822.Envelope = imapserver.ExtractEnvelopeWithOptions(childHeader, extractOptions)
-		single.MessageRFC822.BodyStructure = w.entity(childHeader, br, nil)
+		single.MessageRFC822.BodyStructure = w.entity(childHeader, br, depth+1, nil)
 	}
 	_, _ = io.Copy(io.Discard, &body)
 	if body.err != nil && scope != nil {
@@ -141,9 +154,22 @@ func (w *structureWalk) entity(header textproto.Header, r io.Reader, scope *atta
 	return single
 }
 
-// structureFields are the header fields a BODYSTRUCTURE describes an entity by.
+// tooDeep reports whether an entity with depth others around it has entities of its own that
+// MaxStructureDepth leaves out. An attached message stops one level before a multipart does.
+// A multipart directly in it could not be made one part: its number, such as the 2.1 of a
+// message that is part 2, is that of its first part (RFC 9051 §6.4.5), so FETCH would return
+// something else than the structure describes.
+func tooDeep(bs imap.BodyStructure, depth int) bool {
+	if single, ok := bs.(*imap.BodyStructureSinglePart); ok {
+		return single.MessageRFC822 != nil && depth >= MaxStructureDepth-1
+	}
+	return depth >= MaxStructureDepth
+}
+
+// structureFields are the header fields a BODYSTRUCTURE describes an entity by, besides its
+// Content-Type.
 var structureFields = []string{
-	"Content-Type", "Content-Transfer-Encoding", "Content-Id", "Content-Description",
+	"Content-Transfer-Encoding", "Content-Id", "Content-Description",
 	"Content-Disposition", "Content-Language", "Content-Location",
 }
 
@@ -151,15 +177,30 @@ var structureFields = []string{
 // no body.
 func entityStructure(header textproto.Header) imap.BodyStructure {
 	var fields bytes.Buffer
-	for _, name := range structureFields {
+	copyFields(&fields, header, "Content-Type")
+	copyFields(&fields, header, structureFields...)
+	fields.WriteString("\r\n")
+	return imapserver.ExtractBodyStructureWithOptions(&fields, extractOptions)
+}
+
+// opaqueStructure describes a multipart or an attached message as one part of unknown
+// content, application/octet-stream (RFC 2046 §4.5.1), for what is in it not to be read.
+func opaqueStructure(header textproto.Header) imap.BodyStructure {
+	var fields bytes.Buffer
+	fields.WriteString("Content-Type: application/octet-stream\r\n")
+	copyFields(&fields, header, structureFields...)
+	fields.WriteString("\r\n")
+	return imapserver.ExtractBodyStructureWithOptions(&fields, extractOptions)
+}
+
+func copyFields(out *bytes.Buffer, header textproto.Header, names ...string) {
+	for _, name := range names {
 		for field := header.FieldsByKey(name); field.Next(); {
 			if raw, err := field.Raw(); err == nil {
-				fields.Write(raw)
+				out.Write(raw)
 			}
 		}
 	}
-	fields.WriteString("\r\n")
-	return imapserver.ExtractBodyStructureWithOptions(&fields, extractOptions)
 }
 
 // bodyCounter counts the octets and lines read from r. Whoever reads it sees what a
