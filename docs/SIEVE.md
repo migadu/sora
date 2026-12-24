@@ -251,6 +251,22 @@ including headers other systems rely on. Even when it is on, `deleteheader` cann
   a date. `:zone` and the date-part argument may use variables. All `currentdate` tests in one
   run see the same moment. The sent date that Sora stores for IMAP `SORT` and `THREAD` is read
   separately, and an invalid zone there counts as UTC (RFC 5256 section 2.2).
+- **`comparator-i;ascii-numeric`:** reads the digits a string starts with and ignores the rest
+  (RFC 4790 section 9.1.1), so a spam score of `4.90` is 4. Releases with go-sieve before v1.6.0
+  took such a string for infinity in a `:value` test, so a rule for a score of at least 5 matched
+  every score written with decimals. A string that does not start with a digit is infinity, **a
+  negative score too**: `-1.20` is `ge` `5`. A rule on a spam score has to rule that out:
+
+  ```sieve
+  require ["fileinto", "relational", "comparator-i;ascii-numeric"];
+
+  if allof (
+      not header :matches "X-Spam-Score" "-*",
+      header :value "ge" :comparator "i;ascii-numeric" "X-Spam-Score" "5"
+  ) {
+      fileinto "Junk";
+  }
+  ```
 - **`envelope`:** the `auth` part never matches, because a delivery has no authenticated user.
 - **`mailbox`:** `fileinto :create` creates a missing folder ([section 5](#5-what-each-action-does)).
   The `mailboxexists` test is true only when every named folder exists and the user may deliver
