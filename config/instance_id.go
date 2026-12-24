@@ -85,8 +85,8 @@ func mailHostnameFrom(hostnameFn func() (string, error)) string {
 //
 // pending_uploads.instance_id is a lease key, not a label: the message body of a pending
 // upload is a file on the creating node's local disk, so db.AcquireAndLeasePendingUploads
-// hands a row only to the instance named on it, and db.CleanupFailedUploads deletes the
-// message once that instance stops writing heartbeats. Every writer of instance identity
+// hands a row only to the instance named on it, and the cleaner (db.ListFailedUploads)
+// deletes the message once that instance stops writing heartbeats. Every writer of instance identity
 // must therefore resolve it through this one function.
 //
 // The source is uploader.instance_id, defaulting to the hostname — the exact value

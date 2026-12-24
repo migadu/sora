@@ -313,7 +313,7 @@ func TestCleanupFailedUploads(t *testing.T) {
 	require.NoError(t, err)
 	defer tx2.Rollback(ctx)
 
-	cleaned, err := db.CleanupFailedUploads(ctx, tx2, 24*time.Hour, maxAttempts, time.Hour)
+	cleaned, err := cleanupLostUploads(ctx, db, tx2, 24*time.Hour, maxAttempts, time.Hour)
 	require.NoError(t, err)
 
 	err = tx2.Commit(ctx)
@@ -356,7 +356,7 @@ func TestCleanupFailedUploads(t *testing.T) {
 	require.NoError(t, err)
 	defer tx3.Rollback(ctx)
 
-	_, err = db.CleanupFailedUploads(ctx, tx3, 24*time.Hour, 0, time.Hour)
+	_, err = cleanupLostUploads(ctx, db, tx3, 24*time.Hour, 0, time.Hour)
 	require.Error(t, err, "cleanup must refuse to run without a positive max attempts")
 
 	t.Logf("Successfully tested CleanupFailedUploads with email: %s", testEmail)

@@ -8,7 +8,7 @@ import (
 // TestInstanceID pins how this node names itself in pending_uploads.instance_id and
 // instance_heartbeats.instance_id. Those two must always be the same string: a pending
 // upload can only be performed by the instance that created it (the body is a file on
-// that node's local disk), and db.CleanupFailedUploads reaps an upload whose owner has
+// that node's local disk), and the cleaner (db.ListFailedUploads) reaps an upload whose owner has
 // stopped heartbeating. A disagreement between the two writers is silent mail loss, so
 // the derivation lives in one pure function instead of an inline os.Hostname() call.
 func TestInstanceID(t *testing.T) {

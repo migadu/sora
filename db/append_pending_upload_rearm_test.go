@@ -197,7 +197,7 @@ func TestInsertMessageReArmKeepsCleanupRulesIntact(t *testing.T) {
 
 	tx, err := db.GetWritePool().Begin(ctx)
 	require.NoError(t, err)
-	_, err = db.CleanupFailedUploads(ctx, tx, gracePeriod, maxAttempts, liveness)
+	_, err = cleanupLostUploads(ctx, db, tx, gracePeriod, maxAttempts, liveness)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 	assert.Equal(t, 2, messageCount(),
@@ -210,7 +210,7 @@ func TestInsertMessageReArmKeepsCleanupRulesIntact(t *testing.T) {
 
 	tx, err = db.GetWritePool().Begin(ctx)
 	require.NoError(t, err)
-	_, err = db.CleanupFailedUploads(ctx, tx, gracePeriod, maxAttempts, liveness)
+	_, err = cleanupLostUploads(ctx, db, tx, gracePeriod, maxAttempts, liveness)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit(ctx))
 	assert.Equal(t, 0, messageCount(),

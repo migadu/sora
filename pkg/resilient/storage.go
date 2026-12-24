@@ -555,6 +555,12 @@ func (rs *ResilientS3Storage) ExistsWithRetry(ctx context.Context, key string) (
 	return true, nil
 }
 
+// ValidateBucket proves that the configured bucket answers (see
+// storage.S3Storage.ValidateBucketContext). It is not retried.
+func (rs *ResilientS3Storage) ValidateBucket(ctx context.Context) error {
+	return rs.storage.ValidateBucketContext(ctx)
+}
+
 func (rs *ResilientS3Storage) StatObjectWithRetry(ctx context.Context, key string) (*s3.HeadObjectOutput, error) {
 	config := retry.BackoffConfig{
 		InitialInterval: 500 * time.Millisecond,

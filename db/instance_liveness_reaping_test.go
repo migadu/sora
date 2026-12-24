@@ -133,7 +133,7 @@ func TestCleanupFailedUploadsInstanceLiveness(t *testing.T) {
 	cleanupTx, err := db.GetWritePool().Begin(ctx)
 	require.NoError(t, err)
 	defer cleanupTx.Rollback(ctx)
-	cleaned, err := db.CleanupFailedUploads(ctx, cleanupTx, gracePeriod, maxAttempts, liveness)
+	cleaned, err := cleanupLostUploads(ctx, db, cleanupTx, gracePeriod, maxAttempts, liveness)
 	require.NoError(t, err)
 	require.NoError(t, cleanupTx.Commit(ctx))
 	t.Logf("CleanupFailedUploads reported %d message(s) deleted", cleaned)
@@ -176,7 +176,7 @@ func TestCleanupFailedUploadsRejectsNonPositiveLiveness(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback(ctx)
 
-	_, err = db.CleanupFailedUploads(ctx, tx, 24*time.Hour, 5, 0)
+	_, err = cleanupLostUploads(ctx, db, tx, 24*time.Hour, 5, 0)
 	require.Error(t, err, "cleanup must refuse to run without a positive liveness threshold")
 	assert.Contains(t, err.Error(), "liveness")
 }

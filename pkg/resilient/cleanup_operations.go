@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/migadu/sora/db"
+	"github.com/migadu/sora/logger"
 )
 
 // --- Cleanup Worker Wrappers ---
@@ -82,6 +83,60 @@ func (rd *ResilientDatabase) GetStrandedUploadInstancesWithRetry(ctx context.Con
 		return nil, nil
 	}
 	return result.([]db.StrandedUploadInstance), nil
+}
+
+// failedUploadCleanupBudget bounds one run of CleanupFailedUploadsWithRetry, which asks S3
+// about each body; the rest is left to the next cycle.
+const failedUploadCleanupBudget = 2 * time.Minute
+
+// CleanupFailedUploadsWithRetry settles the messages whose upload has failed for good
+// (db.ListFailedUploads), one body at a time: it deletes those whose body is lost, and
+// marks those uploaded whose body exists finds in S3 (db.SettleFailedUpload). A body that
+// cannot be settled is left for the next cycle and does not hold up the others. Then it
+// retires the instances that are gone (db.RetireGoneInstances).
+func (rd *ResilientDatabase) CleanupFailedUploadsWithRetry(ctx context.Context, gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration, exists func(context.Context, db.UserScopedObjectForCleanup) (bool, error)) (db.FailedUploadCleanup, error) {
+	var total db.FailedUploadCleanup
+	var after db.UserScopedObjectForCleanup
+	deadline := time.Now().Add(failedUploadCleanupBudget)
+	for more := true; more; {
+		result, err := rd.executeReadWithRetry(ctx, cleanupRetryConfig, timeoutRead, func(ctx context.Context) (any, error) {
+			return rd.getOperationalDatabaseForOperation(ctx, false).ListFailedUploads(ctx, gracePeriod, maxAttempts, instanceLiveness, after, db.BATCH_PURGE_SIZE)
+		})
+		if err != nil {
+			return total, err
+		}
+		objects := result.([]db.UserScopedObjectForCleanup)
+		more = len(objects) == db.BATCH_PURGE_SIZE
+		for _, object := range objects {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			if time.Now().After(deadline) {
+				more = false
+				break
+			}
+			after = object
+			result, err := rd.executeAutocommitWriteWithRetry(ctx, cleanupRetryConfig, timeoutWrite, func(opCtx context.Context) (any, error) {
+				return rd.getOperationalDatabaseForOperation(opCtx, true).SettleFailedUpload(opCtx, object, gracePeriod, maxAttempts, instanceLiveness,
+					func(ctx context.Context) (bool, error) { return exists(ctx, object) })
+			})
+			if err != nil {
+				logger.Warn("Cleanup: failed to settle a failed upload; will retry next cycle",
+					"component", "CLEANUP", "account_id", object.AccountID, "content_hash", object.ContentHash, "error", err)
+				total.Skipped++
+				continue
+			}
+			settled := result.(db.FailedUploadCleanup)
+			total.Reaped += settled.Reaped
+			total.Repaired += settled.Repaired
+			total.Skipped += settled.Skipped
+		}
+	}
+
+	_, err := rd.executeWriteInTxWithRetry(ctx, cleanupRetryConfig, timeoutWrite, func(ctx context.Context, tx pgx.Tx) (any, error) {
+		return nil, rd.getOperationalDatabaseForOperation(ctx, true).RetireGoneInstances(ctx, tx, instanceLiveness)
+	})
+	return total, err
 }
 
 func (rd *ResilientDatabase) ExpungeOldMessagesWithRetry(ctx context.Context, maxAge time.Duration) (int64, error) {

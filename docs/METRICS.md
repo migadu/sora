@@ -526,6 +526,7 @@ messages point at trouble that a metric shows late or not at all.
 | `UploaderMonitor: ALERT - pending uploads are not reaching S3` | WARN | This node's oldest pending upload is over an hour old. Logged at most once an hour. |
 | `Cleanup: Upload instance is gone - reaping its unuploaded messages as they pass the grace period` | WARN | Messages staged on a node that stopped reporting are being deleted. |
 | `Cleanup: Upload instance never reported liveness - ...` | WARN | Pending uploads belong to an instance id that never ran the uploader. |
+| `Cleanup: Could not check S3 for the body of a failed upload, keeping its messages` | WARN | The cleaner left the messages for a later cycle, with the reason. If it repeats for the same key, check that body with `sora-admin verify hash`. |
 | `Health check failed` | WARN | A health check failed (see [section 5](#5-health-checks)). |
 | `Database pool near exhaustion` | WARN | A database pool is more than 95% in use. |
 | `Database query circuit breaker state changed`, `Database write circuit breaker state changed` | INFO | A database breaker opened or closed. |

@@ -88,7 +88,7 @@ type UploaderDB interface {
 	PendingUploadBacklog(ctx context.Context, instanceID string, maxAttempts int, changed func() []StagedBody) (UploadBacklog, error)
 	// RecordInstanceHeartbeatWithRetry proves this instance still exists. Pending
 	// uploads are leased only by their creating instance, so the cleaner reaps an
-	// unfinished upload once its owner stops beating (db.CleanupFailedUploads).
+	// unfinished upload once its owner stops beating (db.ListFailedUploads).
 	RecordInstanceHeartbeatWithRetry(ctx context.Context, instanceID string) error
 }
 
@@ -838,7 +838,7 @@ func (w *UploadWorker) processSingleUpload(ctx context.Context, upload db.Pendin
 		//
 		// In case (b) - and whenever S3 already has the content for any reason - we can
 		// self-heal by calling CompleteS3UploadWithRetry directly, without the local file.
-		// This prevents CleanupFailedUploads from eventually deleting the user's messages
+		// This prevents the failed-upload cleanup from eventually deleting the user's messages
 		// even though their content is safely stored in S3 (the [OK] EXISTS scenario).
 		logger.Warn("Uploader: Local file missing -> checking S3 for existing content",
 			"hash", upload.ContentHash, "account_id", upload.AccountID, "path", filePath)
@@ -1636,8 +1636,8 @@ const uploadStallReportInterval = time.Hour
 
 // reportStalledBacklog warns about pending uploads that are simply old, whatever their
 // attempt count. Age is the signal that matters because age is what the reaper acts on:
-// these bodies exist only as files on this instance's disk, and db.CleanupFailedUploads
-// deletes their messages once this instance stops looking alive.
+// these bodies exist only as files on this instance's disk, and the cleaner
+// (db.ListFailedUploads) deletes their messages once this instance stops looking alive.
 //
 // Scoped to this instance, which owns every upload it reports - the cluster-wide view of
 // backlogs whose owner is already gone belongs to cleaner.reportStrandedInstances.

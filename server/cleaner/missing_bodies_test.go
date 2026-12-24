@@ -84,6 +84,8 @@ func (f *fakeExister) ExistsWithRetry(_ context.Context, key string) (bool, erro
 	return f.present[key], nil
 }
 
+func (f *fakeExister) ValidateBucket(context.Context) error { return nil }
+
 func missingBodyFixture(now time.Time, hashes ...string) (*fakeMissingBodies, *fakeExister) {
 	store := &fakeMissingBodies{
 		other:  map[int64]db.ContentObject{4: {S3Domain: "example.com", S3Localpart: "user", ContentHash: "other"}},
@@ -277,7 +279,7 @@ func TestRunOnceMissingBodyExpunge(t *testing.T) {
 
 			store, objects := missingBodyFixture(now, "lost")
 			w := &CleanupWorker{rdb: rdb, s3: &mockS3{healthy: tc.healthy}, healthStatusRetention: time.Hour,
-				missingBodies: store, missingBodyObjects: objects}
+				missingBodies: store, bodies: objects}
 			w.SetMissingBodyExpunge(tc.after, 10)
 			require.NoError(t, w.runOnce(ctx))
 			rdb.AssertExpectations(t)

@@ -167,7 +167,7 @@ func TestHardDeleteOfLiveMessageKeepsMailboxStats(t *testing.T) {
 					f.accountID, f.hash)
 				require.NoError(t, err)
 				inTx(t, db, func(tx pgx.Tx) {
-					_, err := db.CleanupFailedUploads(ctx, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
+					_, err := cleanupLostUploads(ctx, db, tx, time.Hour, hardDeleteMaxAttempts, time.Hour)
 					require.NoError(t, err)
 				})
 				// The reaper works on the whole database; count only this test's rows.

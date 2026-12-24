@@ -120,7 +120,7 @@ func TestCleanupFailedUploadsSparesAPendingUploadReArmedMidStatement(t *testing.
 					return
 				}
 				defer tx.Rollback(context.Background())
-				cleaned, err := db.CleanupFailedUploads(context.Background(), tx, gracePeriod, maxAttempts, liveness)
+				cleaned, err := cleanupLostUploads(context.Background(), db, tx, gracePeriod, maxAttempts, liveness)
 				if err == nil {
 					err = tx.Commit(context.Background())
 				}

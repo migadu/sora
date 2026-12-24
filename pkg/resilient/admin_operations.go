@@ -275,17 +275,6 @@ func (rd *ResilientDatabase) ExecuteWithAccountPurgeLock(ctx context.Context, ac
 	return rd.getOperationalDatabaseForOperation(ctx, true).ExecuteWithAccountPurgeLock(ctx, accountID, fn)
 }
 
-func (rd *ResilientDatabase) CleanupFailedUploadsWithRetry(ctx context.Context, gracePeriod time.Duration, maxAttempts int, instanceLiveness time.Duration) (int64, error) {
-	op := func(ctx context.Context, tx pgx.Tx) (any, error) {
-		return rd.getOperationalDatabaseForOperation(ctx, true).CleanupFailedUploads(ctx, tx, gracePeriod, maxAttempts, instanceLiveness)
-	}
-	result, err := rd.executeWriteInTxWithRetry(ctx, cleanupRetryConfig, timeoutWrite, op)
-	if err != nil {
-		return 0, err
-	}
-	return result.(int64), nil
-}
-
 func (rd *ResilientDatabase) InsertMessageFromImporterWithRetry(ctx context.Context, options *db.InsertMessageOptions) (messageID int64, uid int64, err error) {
 	// Lock the mailbox at the Go level to prevent connection pool starvation during mass concurrent imports.
 	unlock := rd.getOperationalDatabaseForOperation(ctx, true).LockMailbox(options.MailboxID)
