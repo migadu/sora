@@ -8,9 +8,10 @@ import (
 	"github.com/migadu/sora/helpers"
 )
 
-// WithAttachmentKeyword returns the flags to store for the raw message data,
-// with the RFC 9979 §4 attachment keyword set by the server
-// (see helpers.AttachmentKeyword).
+// WithClassifiedAttachmentKeyword returns the flags to store for a message, with
+// the RFC 9979 §4 attachment keyword set by the server. (keyword, known) is how
+// helpers.SafeBodyStructureAndAttachment has classified the message, so a delivery
+// storing copies with different flags walks the MIME tree once.
 //
 // On delivery (override), a known server result replaces any attachment keyword
 // a Sieve script set: RFC 9979 §4 has the server set it "during message
@@ -21,14 +22,6 @@ import (
 // The keyword is only added while the message has room under
 // MaxCustomKeywordsPerMessage, so it never pushes out a keyword the client or
 // script set, and never turns an APPEND into a [LIMIT] refusal.
-func WithAttachmentKeyword(flags []imap.Flag, data []byte, override bool) []imap.Flag {
-	keyword, known := helpers.AttachmentKeyword(data)
-	return WithClassifiedAttachmentKeyword(flags, keyword, known, override)
-}
-
-// WithClassifiedAttachmentKeyword is WithAttachmentKeyword for a message that
-// helpers.AttachmentKeyword has already classified as (keyword, known), so a
-// delivery storing copies with different flags walks the MIME tree once.
 func WithClassifiedAttachmentKeyword(flags []imap.Flag, keyword imap.Flag, known, override bool) []imap.Flag {
 	has := slices.ContainsFunc(flags, isHasAttachmentKeyword)
 	hasNo := slices.ContainsFunc(flags, isHasNoAttachmentKeyword)

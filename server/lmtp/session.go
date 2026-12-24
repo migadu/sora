@@ -1016,12 +1016,11 @@ func (s *LMTPSession) Data(ctx context.Context, r io.Reader) error {
 	// reuse both results for every destination. The structure
 	// gets the same validation and fallback as APPEND's and the Admin API's:
 	// a stored structure that does not serialize panics the FETCH write path.
-	bodyStructureVal, bsErr := helpers.SafeBodyStructure(fullMessageBytes)
+	bodyStructureVal, attachmentKeyword, attachmentKnown, bsErr := helpers.SafeBodyStructureAndAttachment(fullMessageBytes)
 	if bsErr != nil {
 		s.WarnLog("storing a fallback body structure", "error", bsErr)
 	}
 	bodyStructure := &bodyStructureVal
-	attachmentKeyword, attachmentKnown := helpers.AttachmentKeyword(fullMessageBytes)
 
 	// Flags set by the Sieve script via imap4flags (RFC 5232) belong to one stored
 	// copy, the one its keep or fileinto stores (Destination.Flags). storedFlags

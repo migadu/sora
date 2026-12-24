@@ -35,14 +35,7 @@ const (
 // Signature parts (S/MIME and OpenPGP) are never attachments, though mailers
 // often give them a disposition and a filename such as smime.p7s.
 func AttachmentKeyword(data []byte) (imap.Flag, bool) {
-	switch attachmentInMessage(data) {
-	case attachmentFound:
-		return KeywordHasAttachment, true
-	case attachmentNone:
-		return KeywordHasNoAttachment, true
-	default:
-		return "", false
-	}
+	return attachmentInMessage(data).keyword()
 }
 
 type attachmentResult int
@@ -52,3 +45,14 @@ const (
 	attachmentUnknown
 	attachmentFound
 )
+
+func (r attachmentResult) keyword() (imap.Flag, bool) {
+	switch r {
+	case attachmentFound:
+		return KeywordHasAttachment, true
+	case attachmentNone:
+		return KeywordHasNoAttachment, true
+	default:
+		return "", false
+	}
+}

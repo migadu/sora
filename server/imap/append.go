@@ -304,9 +304,9 @@ func (s *IMAPSession) Append(ctx context.Context, mboxName string, r imap.Litera
 	// INTERNALDATE as the sent date and the ENVELOPE reports the date as NIL.
 
 	// Extract body structure with panic recovery for malformed messages
-	// Attachment classification reads the raw message separately, so a
-	// synthetic fallback structure cannot assert absence.
-	bodyStructure, bsErr := helpers.SafeBodyStructure(fullMessageBytes)
+	// Attachment classification comes from the same pass, not from the
+	// structure, so a synthetic fallback structure cannot assert absence.
+	bodyStructure, attachmentKeyword, attachmentKnown, bsErr := helpers.SafeBodyStructureAndAttachment(fullMessageBytes)
 	if bsErr != nil {
 		s.WarnLog("storing a fallback body structure", "error", bsErr)
 	}
@@ -435,7 +435,7 @@ func (s *IMAPSession) Append(ctx context.Context, mboxName string, r imap.Litera
 	// flag right is needed, and it comes after the [LIMIT] check above, so it can
 	// never be what fails an APPEND. The raw MIME walk distinguishes a known
 	// attachment from an undecidable or synthetic BODYSTRUCTURE.
-	appendFlags = db.WithAttachmentKeyword(appendFlags, fullMessageBytes, false)
+	appendFlags = db.WithClassifiedAttachmentKeyword(appendFlags, attachmentKeyword, attachmentKnown, false)
 
 	writeCtx, ownMessagesDone := s.beginOwnMessages(ctx, mailbox.ID)
 	_, messageUID, err := s.server.rdb.InsertMessageWithRetry(writeCtx,

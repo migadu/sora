@@ -9,6 +9,11 @@ import (
 	"github.com/migadu/sora/helpers"
 )
 
+func withAttachmentKeyword(flags []imap.Flag, data []byte, override bool) []imap.Flag {
+	keyword, known := helpers.AttachmentKeyword(data)
+	return WithClassifiedAttachmentKeyword(flags, keyword, known, override)
+}
+
 func TestWithAttachmentKeyword(t *testing.T) {
 	withPDF := []byte("Content-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\nPDF")
 	plain := []byte("Content-Type: text/plain\r\n\r\nbody")
@@ -31,7 +36,7 @@ func TestWithAttachmentKeyword(t *testing.T) {
 	}
 	for _, tt := range tests {
 		in := slices.Clone(tt.flags)
-		got := WithAttachmentKeyword(tt.flags, tt.data, tt.override)
+		got := withAttachmentKeyword(tt.flags, tt.data, tt.override)
 		if !slices.Equal(got, tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
 		}
@@ -48,12 +53,12 @@ func TestWithAttachmentKeyword_KeywordCap(t *testing.T) {
 		full = append(full, imap.Flag(fmt.Sprintf("kw%d", i)))
 	}
 	// A full message gets no keyword: it must not push out one the client set.
-	if got := WithAttachmentKeyword(full, plain, true); len(got) != MaxCustomKeywordsPerMessage || slices.Contains(got, helpers.KeywordHasNoAttachment) {
+	if got := withAttachmentKeyword(full, plain, true); len(got) != MaxCustomKeywordsPerMessage || slices.Contains(got, helpers.KeywordHasNoAttachment) {
 		t.Errorf("full message: got %d flags, want the client's %d unchanged", len(got), MaxCustomKeywordsPerMessage)
 	}
 	// Replacing a Sieve-set keyword frees its slot.
 	full[0] = helpers.KeywordHasAttachment
-	if got := WithAttachmentKeyword(full, plain, true); !slices.Contains(got, helpers.KeywordHasNoAttachment) || len(got) != MaxCustomKeywordsPerMessage {
+	if got := withAttachmentKeyword(full, plain, true); !slices.Contains(got, helpers.KeywordHasNoAttachment) || len(got) != MaxCustomKeywordsPerMessage {
 		t.Errorf("full message with a Sieve-set keyword: got %v", got)
 	}
 }
