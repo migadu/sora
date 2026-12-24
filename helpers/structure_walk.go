@@ -24,7 +24,7 @@ const MaxStructureDepth = maxAttachmentMultipartDepth
 // read, not held: the extractor reads each part into memory, which for one large attachment is
 // more than twice the message.
 type structureWalk struct {
-	parts      int // entities described so far
+	parts      int // entities described so far, as many as the structure lists
 	attachment attachmentResult
 	settled    bool // attachment is final
 	// diverged is set when the two read a multipart differently, such as with another
@@ -85,7 +85,7 @@ func (w *structureWalk) entity(header textproto.Header, r io.Reader, depth int, 
 	}
 
 	var children *attachmentScope
-	if w.settled {
+	if w.settled || w.parts > MaxMIMEParts {
 		scope = nil
 	}
 	if scope != nil {
@@ -120,7 +120,8 @@ func (w *structureWalk) entity(header textproto.Header, r io.Reader, depth int, 
 		for {
 			// The parts after MaxMIMEParts are left out, so those listed have the number and
 			// the size FETCH finds. The first part of a multipart is always listed, as a
-			// structure cannot have a multipart without any.
+			// structure cannot have a multipart without any, but it does not count for the
+			// attachment.
 			if w.parts >= MaxMIMEParts && len(multi.Children) > 0 {
 				w.diverged = w.diverged || !w.settled
 				break
@@ -139,6 +140,7 @@ func (w *structureWalk) entity(header textproto.Header, r io.Reader, depth int, 
 			_, _ = io.Copy(io.Discard, &rest)
 			noParts.Size, noParts.Text.NumLines = uint32(rest.size), rest.lines
 			multi.Children = []imap.BodyStructure{noParts}
+			w.parts++
 		}
 		return multi
 	}

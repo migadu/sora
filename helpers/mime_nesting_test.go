@@ -90,6 +90,10 @@ func TestAttachmentKeyword_PartLimit(t *testing.T) {
 		{"attachment at limit", strings.Repeat(plain, MaxMIMEParts-2) + attached, "$hasattachment"},
 		{"over limit", strings.Repeat(plain, MaxMIMEParts), ""},
 		{"attachment over limit", strings.Repeat(plain, MaxMIMEParts-1) + attached, ""},
+		{"attachment in a multipart at limit", strings.Repeat(plain, MaxMIMEParts-2) +
+			"--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n" + strings.ReplaceAll(attached, "--b", "--c") + "--c--\r\n", ""},
+		{"attachment in a multipart before limit", strings.Repeat(plain, MaxMIMEParts-3) +
+			"--b\r\nContent-Type: multipart/mixed; boundary=c\r\n\r\n" + strings.ReplaceAll(attached, "--b", "--c") + "--c--\r\n", "$hasattachment"},
 		{"attachment before", attached + strings.Repeat(plain, 2*MaxMIMEParts), "$hasattachment"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

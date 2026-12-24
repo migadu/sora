@@ -345,6 +345,7 @@ func TestStructureStopsAtMaxParts(t *testing.T) {
 		return multipart("outer", append(append(texts(before), part), texts(after)...)...)
 	}
 	const attached = "Content-Type: message/rfc822\r\n\r\nSubject: attached\r\n"
+	const pdf = "Content-Type: application/pdf\r\n\r\nPDF"
 	for _, tc := range []struct {
 		name, raw string
 		entities  int // listed
@@ -359,7 +360,12 @@ func TestStructureStopsAtMaxParts(t *testing.T) {
 		{"after an attached message", with(5, attached+multipart("inner", texts(MaxMIMEParts/2)...), MaxMIMEParts), MaxMIMEParts},
 		{"at a multipart", with(MaxMIMEParts-2, multipart("inner", texts(5)...), 5), MaxMIMEParts + 1},
 		{"at nested multiparts", with(MaxMIMEParts-2, multipart("inner", multipart("innermost", texts(5)...), "\r\n"), 5), MaxMIMEParts + 2},
+		{"at a multipart with an attachment", with(MaxMIMEParts-2, multipart("inner", pdf), 5), MaxMIMEParts + 1},
+		{"at nested multiparts with an attachment", with(MaxMIMEParts-2, multipart("inner", multipart("innermost", pdf)), 5), MaxMIMEParts + 2},
+		{"at a multipart with an attached message", with(MaxMIMEParts-2, multipart("inner", attached+"\r\ntext"), 5), MaxMIMEParts + 2},
+		{"before a multipart with an attachment", with(MaxMIMEParts-3, multipart("inner", pdf), 5), MaxMIMEParts},
 		{"at an attached message", with(MaxMIMEParts-2, attached+multipart("inner", texts(5)...), 5), MaxMIMEParts + 2},
+		{"in many multiparts without parts", multipart("outer", slices.Repeat([]string{"Content-Type: multipart/mixed; boundary=inner" + text}, MaxMIMEParts)...), MaxMIMEParts + 1},
 		{"in many small multiparts", multipart("outer", slices.Repeat([]string{multipart("inner", texts(2)...)}, MaxMIMEParts)...), MaxMIMEParts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -374,6 +380,26 @@ func TestStructureStopsAtMaxParts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Nor does it matter what the entities around the last one are, and how broken they are.
+func TestStructureWalkMatchesTwoPassesAtPartLimit(t *testing.T) {
+	rnd := rand.New(rand.NewSource(3))
+	results := map[attachmentResult]int{}
+	for range 60 {
+		var out strings.Builder
+		out.WriteString("Content-Type: multipart/mixed; boundary=outer\r\n\r\n")
+		out.WriteString(strings.Repeat("--outer\r\n\r\n\r\n", MaxMIMEParts-1-rnd.Intn(12)))
+		for range 1 + rnd.Intn(3) {
+			out.WriteString("--outer\r\n")
+			randomEntity(rnd, &out, rnd.Intn(3))
+			out.WriteString("\r\n")
+		}
+		raw := []byte(out.String() + "--outer--\r\n")
+		requireOnePassEqualsTwo(t, raw)
+		results[attachmentInMessage(raw)]++
+	}
+	t.Logf("attachment results %v", results)
 }
 
 // Parts of a few octets each do not take hundreds of times the memory of the message.
