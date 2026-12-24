@@ -94,6 +94,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -599,14 +600,17 @@ func (rd *ResilientDatabase) isRetryableError(err error) bool {
 // deadConnAttempts bounds how many times againOnDeadConn runs one statement.
 const deadConnAttempts = 5
 
+// deadConnFoundWithin is how soon a statement learns that the server had already ended
+// its connection: the message has been waiting on the socket since before it was sent.
+const deadConnFoundWithin = time.Second
+
 // againOnDeadConn runs op, and again, up to deadConnAttempts times, while it fails
-// because the pooled connection it was given had already been closed. pgxpool pings
-// a connection on acquire only when it has been idle for more than a second, so once
-// PostgreSQL or PgBouncer restarts, every connection used within the last second is
-// handed out dead and the first statement on it fails with io.ErrUnexpectedEOF; pgx
-// then discards it, so the next run gets another connection. A failed connection
-// attempt is not a dead connection (it is a pgconn.ConnectError, the database being
-// down) and is returned at once.
+// because the pooled connection it was given had already been closed. The pool checks a
+// connection before it hands it out (db.hasUnreadInput), so this is for the ones that
+// PostgreSQL or PgBouncer closes right after the check: the first statement on such a
+// connection fails (isDeadPooledConn); pgx then discards it, so the next run gets another
+// connection. A failed connection attempt is not a dead connection (it is a
+// pgconn.ConnectError, the database being down) and is returned at once.
 //
 // Only for a statement that is safe to send twice, a read or a BEGIN: the same error
 // comes from a connection that went down after the server had applied a write.
@@ -616,23 +620,38 @@ const deadConnAttempts = 5
 // short outage.
 func againOnDeadConn[T any](op func() (T, error)) (T, error) {
 	for attempt := 1; ; attempt++ {
+		start := time.Now()
 		res, err := op()
-		if err == nil || attempt == deadConnAttempts || !isDeadPooledConn(err) {
+		if err == nil || attempt == deadConnAttempts || !isDeadPooledConn(err, time.Since(start)) {
 			return res, err
 		}
 		logger.Debug("Repeating statement on another connection: pooled connection was closed", "component", "RESILIENT-FAILOVER", "attempt", attempt, "error", err)
 	}
 }
 
-// isDeadPooledConn reports whether err is a statement finding its connection already
-// closed: io.ErrUnexpectedEOF for the first statement on it (pgproto3 reports every
-// EOF as that), pgconn.ErrConnClosed for the ones after, and not a failure to connect.
-func isDeadPooledConn(err error) bool {
+// isDeadPooledConn reports whether err, returned after took, is a statement finding its
+// connection already closed, and not a failure to connect. How the first statement on it
+// fails depends on how the connection ended:
+//   - PostgreSQL shutting down, or an administrator ending the session, sends FATAL 57P01
+//     (admin_shutdown) first. A running statement gets the same error, and one that an
+//     administrator ended with pg_terminate_backend must not start again, so it counts
+//     only within deadConnFoundWithin.
+//   - Without a message, as from a crash, it is io.ErrUnexpectedEOF (pgproto3 reports
+//     every EOF as that), or ECONNRESET or EPIPE when the other end no longer knows the
+//     connection. Which one is a matter of timing.
+//
+// Statements after the first get pgconn.ErrConnClosed.
+func isDeadPooledConn(err error, took time.Duration) bool {
 	var connectErr *pgconn.ConnectError
 	if errors.As(err, &connectErr) {
 		return false
 	}
-	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, pgconn.ErrConnClosed)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "57P01" && took < deadConnFoundWithin
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, pgconn.ErrConnClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 // logsWriteErrorAtWarn reports whether an error from a write through the breaker is

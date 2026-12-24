@@ -5,7 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
+	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -38,20 +43,33 @@ func TestReadRepeatsOnDeadPooledConnection(t *testing.T) {
 	}
 }
 
-// A write is never sent twice on this error: the connection may have gone after the
+// shutdownErr is what a statement on a pooled connection returns when PostgreSQL was
+// shut down in an orderly way, or an administrator ended the session.
+var shutdownErr = &pgconn.PgError{Severity: "FATAL", Code: "57P01", Message: "terminating connection due to administrator command"}
+
+// socketErr is a read or write that the socket refused, as pgx returns it.
+func socketErr(op string, errno syscall.Errno) error {
+	return fmt.Errorf("%s failed: %w", op, &net.OpError{Op: op, Net: "tcp", Err: os.NewSyscallError(op, errno)})
+}
+
+// A write is never sent twice on these errors: the connection may have gone after the
 // server applied it.
 func TestAutocommitWriteDoesNotRepeatOnDeadConnection(t *testing.T) {
-	rd := newMessageStreamTestDatabase("1s")
-	calls := 0
-	_, err := rd.executeAutocommitWriteWithRetry(context.Background(), fastTestRetryConfig, timeoutWrite, func(context.Context) (any, error) {
-		calls++
-		return nil, deadConnErr
-	})
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("write error = %v, want the dead connection's", err)
-	}
-	if calls != 1 {
-		t.Errorf("write ran %d times, want 1", calls)
+	for _, dead := range []error{deadConnErr, shutdownErr, socketErr("read", syscall.ECONNRESET), socketErr("write", syscall.EPIPE)} {
+		t.Run(dead.Error(), func(t *testing.T) {
+			rd := newMessageStreamTestDatabase("1s")
+			calls := 0
+			_, err := rd.executeAutocommitWriteWithRetry(context.Background(), fastTestRetryConfig, timeoutWrite, func(context.Context) (any, error) {
+				calls++
+				return nil, dead
+			})
+			if !errors.Is(err, dead) {
+				t.Fatalf("write error = %v, want the dead connection's", err)
+			}
+			if calls != 1 {
+				t.Errorf("write ran %d times, want 1", calls)
+			}
+		})
 	}
 }
 
@@ -63,6 +81,9 @@ func TestAgainOnDeadConn(t *testing.T) {
 	}{
 		{"first statement on a closed connection", deadConnErr, deadConnAttempts},
 		{"later statement on a closed connection", fmt.Errorf("q: %w", pgconn.ErrConnClosed), deadConnAttempts},
+		{"connection ended by a shutdown", fmt.Errorf("q: %w", shutdownErr), deadConnAttempts},
+		{"connection reset on read", socketErr("read", syscall.ECONNRESET), deadConnAttempts},
+		{"connection reset on write", socketErr("write", syscall.EPIPE), deadConnAttempts},
 		// The database being down: the next connection would fail the same way.
 		{"failed connection attempt", &pgconn.ConnectError{Config: &pgconn.Config{}}, 1},
 		{"statement error", &pgconn.PgError{Code: "23505"}, 1},
@@ -79,4 +100,54 @@ func TestAgainOnDeadConn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A connection attempt that is reset is the database being down, not a dead connection.
+func TestAgainOnDeadConnNotForAResetConnectionAttempt(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Read(make([]byte, 1))
+			_ = c.(*net.TCPConn).SetLinger(0)
+			c.Close()
+		}
+	}()
+	calls := 0
+	_, err = againOnDeadConn(func() (*pgconn.PgConn, error) {
+		calls++
+		return pgconn.Connect(context.Background(), "postgres://u@"+ln.Addr().String()+"/d?sslmode=disable&connect_timeout=5")
+	})
+	if !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("precondition: connect = %v, want a reset", err)
+	}
+	if calls != 1 {
+		t.Errorf("ran %d times, want 1", calls)
+	}
+}
+
+// A query that an administrator ends while it runs gets the same error as one that finds
+// its connection ended, but must not start again.
+func TestQueryEndedByAdministratorDoesNotRepeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		_, err := againOnDeadConn(func() (any, error) {
+			calls++
+			time.Sleep(deadConnFoundWithin)
+			return nil, shutdownErr
+		})
+		if !errors.Is(err, shutdownErr) {
+			t.Errorf("error = %v, want %v", err, shutdownErr)
+		}
+		if calls != 1 {
+			t.Errorf("ran %d times, want 1", calls)
+		}
+	})
 }
