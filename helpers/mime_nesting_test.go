@@ -76,6 +76,32 @@ func TestAttachmentKeyword_NestingBudget(t *testing.T) {
 	}
 }
 
+// An attachment counts if it is among the first MaxMIMEParts entities. With more of them than
+// that, none found says nothing about the rest.
+func TestAttachmentKeyword_PartLimit(t *testing.T) {
+	const plain = "--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n"
+	const attached = "--b\r\nContent-Type: application/pdf\r\n\r\nPDF\r\n"
+	for _, tc := range []struct {
+		name  string
+		parts string
+		want  string
+	}{
+		{"at limit", strings.Repeat(plain, MaxMIMEParts-1), "$hasnoattachment"},
+		{"attachment at limit", strings.Repeat(plain, MaxMIMEParts-2) + attached, "$hasattachment"},
+		{"over limit", strings.Repeat(plain, MaxMIMEParts), ""},
+		{"attachment over limit", strings.Repeat(plain, MaxMIMEParts-1) + attached, ""},
+		{"attachment before", attached + strings.Repeat(plain, 2*MaxMIMEParts), "$hasattachment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte("Content-Type: multipart/mixed; boundary=b\r\n\r\n" + tc.parts + "--b--\r\n")
+			_, keyword, known, err := SafeBodyStructureAndAttachment(raw)
+			if err != nil || string(keyword) != tc.want || known != (tc.want != "") {
+				t.Errorf("got %q, %v, %v; want %q", keyword, known, err, tc.want)
+			}
+		})
+	}
+}
+
 func BenchmarkAttachmentKeywordDeepMultipart(b *testing.B) {
 	for _, depth := range []int{128, 1000, 10000, 20000} {
 		b.Run(fmt.Sprint(depth), func(b *testing.B) {

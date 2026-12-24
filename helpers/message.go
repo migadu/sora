@@ -147,6 +147,7 @@ func ExtractPlaintextBody(msg *message.Entity) (*string, error) {
 	var skippedParts []string // Track reasons for skipped parts (for debugging)
 
 	next := msg
+	parts := 0
 	for plaintextBody == nil {
 		var part *message.Entity
 		var parent *multipartFrame
@@ -179,6 +180,11 @@ func ExtractPlaintextBody(msg *message.Entity) (*string, error) {
 				readers = readers[:len(readers)-1]
 				continue
 			}
+		}
+
+		if parts++; parts > MaxMIMEParts {
+			skippedParts = append(skippedParts, fmt.Sprintf("all after the first %d parts", MaxMIMEParts))
+			break
 		}
 
 		header := part.Header

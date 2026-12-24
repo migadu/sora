@@ -44,7 +44,8 @@ const maxStructureCopies = 64 << 20
 // checkStructureCopies returns an error for a body structure that costs too much to serialize.
 // Gob writes an entity to a buffer of its own and copies that to the buffer of the entity
 // around it, so each part is written once for every level it is nested in, and the buffers are
-// kept for reuse. MaxStructureDepth bounds the levels, but not how many parts are down there.
+// kept for reuse. MaxStructureDepth and MaxMIMEParts bound the levels and the parts, but as many
+// parts as that, all deep down or with long parameters, are still too much.
 func checkStructureCopies(bs imap.BodyStructure) error {
 	var size octetCounter
 	enc := gob.NewEncoder(&size)

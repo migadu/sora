@@ -14,6 +14,12 @@ import (
 // message size; classification is optional metadata and can remain unknown.
 const maxAttachmentMultipartDepth = 128
 
+// MaxMIMEParts is how many entities of a message, containers and the message itself included,
+// are looked at when it is stored: for its BODYSTRUCTURE, its attachment keyword, its text for
+// the search index and its NUL octets. However small a part is, each of these costs it a parser
+// or a description of its own. Dovecot has the same limit.
+const MaxMIMEParts = 10_000
+
 // entityVerdict is what an entity's own header says about attachments.
 type entityVerdict struct {
 	found       bool   // it is an attachment, which settles the message
@@ -121,6 +127,7 @@ func judgeEntity(header textproto.Header, inRelated bool, defaultType string) (v
 
 // attachmentInMessage uses raw part readers: classification needs no body
 // decoding. An explicit stack avoids recursion for deeply nested multiparts.
+// It judges one entity per round, MaxMIMEParts at most.
 func attachmentInMessage(data []byte) attachmentResult {
 	if len(data) == 0 {
 		return attachmentUnknown
@@ -139,7 +146,7 @@ func attachmentInMessage(data []byte) attachmentResult {
 	var parents []parent
 	inRelated, unknown := false, false
 	defaultType := "text/plain"
-	for {
+	for range MaxMIMEParts {
 		v := judgeEntity(header, inRelated, defaultType)
 		if v.found {
 			return attachmentFound
@@ -190,6 +197,7 @@ func attachmentInMessage(data []byte) attachmentResult {
 			break
 		}
 	}
+	return attachmentUnknown
 }
 
 // inlineMediaType reports the body types RFC 8621 §4.1.4 renders inline. Any

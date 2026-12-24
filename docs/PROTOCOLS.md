@@ -445,9 +445,9 @@ start a cache warm-up that copies the newest INBOX messages from S3 to the local
   match. A message that cannot be converted safely gets `NO [UNKNOWN-CTE]`.
 - Any other APPEND (an ordinary literal, or the `UTF8 (~{n})` literal8 of RFC 6855) has only its
   leaf parts that hold a NUL octet under an identity Content-Transfer-Encoding (none, `7bit`,
-  `8bit` or `binary`) stored base64-encoded. A part it cannot locate is kept as sent. LMTP
-  delivery ([section 8.5](#85-delivery)), Admin API delivery and `sora-admin import maildir` store
-  such a part the same way.
+  `8bit` or `binary`) stored base64-encoded. A part it cannot locate, or after the first 10,000
+  parts of a message, is kept as sent. LMTP delivery ([section 8.5](#85-delivery)), Admin API
+  delivery and `sora-admin import maildir` store such a part the same way.
 - In both cases `BODY[...]` and `BODYSTRUCTURE` describe the stored form, which an ordinary
   literal can carry, and `BINARY[...]` returns the original octets (RFC 3516 §4.4 allows a
   lossless CTE change). Every other byte, and every message that needs no conversion, is stored
@@ -491,8 +491,9 @@ A mailbox opened with `EXAMINE` reports an empty `PERMANENTFLAGS` list. `STORE` 
   is refused with `NO [LIMIT] Too many keywords on a message (maximum 50)`. Delivery and import
   keep the first 50 instead of failing.
 - On delivery and on APPEND, Sora sets one of the RFC 9979 attachment keywords, `$hasattachment` or
-  `$hasnoattachment`, if it can tell from the MIME structure. On APPEND, a keyword the client set
-  itself is kept. The keyword is only added when the message has room under the 50-keyword limit.
+  `$hasnoattachment`, if it can tell from the MIME structure. It looks at the first 10,000 parts.
+  On APPEND, a keyword the client set itself is kept. The keyword is only added when the message
+  has room under the 50-keyword limit.
 - Removing `\Flagged` also removes the RFC 9979 flag colour keywords, so the next flag shows the
   default colour.
 
@@ -559,9 +560,16 @@ Other rules for FETCH:
   and an attached message one level earlier, is reported as one `application/octet-stream` part with
   its full size, which `BODY[...]` returns. A part number of more than 129 numbers gets an empty
   section, as any part that does not exist. A message whose structure would still copy more than
-  64 MiB to store, one with very many parts, above all deep inside others, is reported as one
+  64 MiB to store, such as one with thousands of parts deep inside others, is reported as one
   `text/plain` part, and a warning is logged. The message itself is stored as it arrived. Messages
   stored by earlier versions keep the structure they have.
+- **BODYSTRUCTURE of messages with very many parts.** The first 10,000 parts are listed, counted in
+  the order they have in the message, with the message itself, multiparts and attached messages
+  included. Those after them are left out, except the first part of a multipart that is listed.
+  The listed parts have the numbers and sizes they always had, and `BODY[...]` still returns a part
+  that is not listed. The other work Sora does on each part of a new message stops there too: the
+  attachment keyword ([section 5.4](#54-messages-and-flags)), the text for search
+  ([SEARCH.md](SEARCH.md)) and storing parts that hold NUL as base64.
 - **BINARY.** A `BINARY` or `BINARY.SIZE` section whose Content-Transfer-Encoding Sora cannot
   decode gets `NO [UNKNOWN-CTE]` (RFC 9051 §7.5.2).
 - **NUL octets in BODY sections.** `BODY[...]` (and `RFC822`, `RFC822.HEADER`, `RFC822.TEXT`) is
