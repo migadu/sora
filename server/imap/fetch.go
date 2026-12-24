@@ -82,6 +82,10 @@ func safeExtractBodySection(bodyData []byte, section *imap.FetchItemBodySection)
 		return bodyData, false
 	}
 
+	if partTooDeep(section.Part) {
+		return nil, true
+	}
+
 	// Try to extract the requested section. For sections other than BODY[]
 	// (BODY[TEXT], BODY[1], ...), empty is a valid answer: the part does not exist.
 	return imapserver.ExtractBodySection(bytes.NewReader(bodyData), section), true
@@ -115,6 +119,14 @@ func applyPartial(b []byte, partial *imap.SectionPartial) []byte {
 	return b[partial.Offset:end]
 }
 
+// partTooDeep reports whether a part number goes deeper than any BODYSTRUCTURE does, so there
+// is no such part. Looking for it would read the message through one more reader for each
+// number of the client's choosing. A nested multipart or attached message takes at most one
+// number, after the 1 that stands for a message that is not a multipart itself.
+func partTooDeep(part []int) bool {
+	return len(part) > helpers.MaxStructureDepth+1
+}
+
 // safeDecodeBinarySection wraps imapserver.DecodeBinarySection with panic recovery.
 func safeDecodeBinarySection(bodyData []byte, section *imap.FetchItemBinarySection) (buf []byte, err error) {
 	defer func() {
@@ -124,6 +136,9 @@ func safeDecodeBinarySection(bodyData []byte, section *imap.FetchItemBinarySecti
 		}
 	}()
 
+	if partTooDeep(section.Part) {
+		return nil, nil
+	}
 	return imapserver.DecodeBinarySection(bytes.NewReader(bodyData), section)
 }
 
@@ -136,6 +151,9 @@ func safeDecodeBinarySectionSize(bodyData []byte, section *imap.FetchItemBinaryS
 		}
 	}()
 
+	if partTooDeep(section.Part) {
+		return 0, nil
+	}
 	return imapserver.DecodeBinarySectionSize(bytes.NewReader(bodyData), section)
 }
 

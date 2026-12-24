@@ -21,7 +21,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/emersion/go-message/mail"
 	"github.com/jackc/pgx/v5"
-	"github.com/migadu/go-imap"
 	"github.com/migadu/sora/consts"
 	"github.com/migadu/sora/db"
 	"github.com/migadu/sora/helpers"
@@ -682,18 +681,9 @@ func (si *S3Importer) importStoredBody(ctx context.Context, obj S3ObjectInfo, us
 		internalDate = time.Now()
 	}
 
-	bodyStructure := helpers.ExtractBodyStructure(bytes.NewReader(content))
-
-	// Validate body structure and use fallback if invalid (e.g., multipart with no children)
-	if err := helpers.ValidateBodyStructure(&bodyStructure); err != nil {
-		logger.Warn("Invalid body structure in S3 object, using fallback", "key", obj.Key, "error", err)
-		fallback := &imap.BodyStructureSinglePart{
-			Type:    "text",
-			Subtype: "plain",
-			Size:    uint32(len(content)),
-			Text:    &imap.BodyStructureText{}, // body-fld-lines is mandatory for a text part
-		}
-		bodyStructure = fallback
+	bodyStructure, structureErr := helpers.SafeBodyStructure(content)
+	if structureErr != nil {
+		logger.Warn("Invalid body structure in S3 object, using fallback", "key", obj.Key, "error", structureErr)
 	}
 
 	actualPlaintextBody, extractErr := helpers.FTSPlaintextBody(messageContent)

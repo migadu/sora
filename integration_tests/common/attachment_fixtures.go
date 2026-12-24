@@ -154,3 +154,18 @@ func NestedAttachmentMIME(depth int, attached bool) string {
 	}
 	return raw.String()
 }
+
+// DeeplyNestedMIME returns messages that are nothing but nesting, thousands of levels of it.
+// Do not add many more: should the limit to them ever break, the memory a test takes grows with
+// the square of the levels.
+func DeeplyNestedMIME() []struct{ Name, MIME string } {
+	var multiparts strings.Builder
+	for i := range 5_000 {
+		fmt.Fprintf(&multiparts, "Content-Type: multipart/mixed; boundary=nest%05d\r\n\r\n--nest%05d\r\n", i, i)
+	}
+	multiparts.WriteString("Content-Type: application/pdf\r\n\r\nPDF\r\n")
+	return []struct{ Name, MIME string }{
+		{"multiparts", multiparts.String()},
+		{"attached messages", strings.Repeat("Content-Type: message/rfc822\r\n\r\n", 5_000) + "Subject: innermost\r\n\r\nbody\r\n"},
+	}
+}

@@ -2782,18 +2782,9 @@ func (i *Importer) parseMessageMetadata(content []byte, filename, path string) (
 		references = nil
 	}
 
-	bodyStructure := helpers.ExtractBodyStructure(bytes.NewReader(content))
-
-	// Validate body structure and use fallback if invalid (e.g., multipart with no children)
-	if err := helpers.ValidateBodyStructure(&bodyStructure); err != nil {
-		logger.Warn("Invalid body structure in message, using fallback", "file", filename, "error", err)
-		fallback := &imap.BodyStructureSinglePart{
-			Type:    "text",
-			Subtype: "plain",
-			Size:    uint32(len(content)),
-			Text:    &imap.BodyStructureText{}, // body-fld-lines is mandatory for a text part
-		}
-		bodyStructure = fallback
+	bodyStructure, structureErr := helpers.SafeBodyStructure(content)
+	if structureErr != nil {
+		logger.Warn("Invalid body structure in message, using fallback", "file", filename, "error", structureErr)
 	}
 
 	plaintextBody, extractErr := helpers.FTSPlaintextBody(messageContent)

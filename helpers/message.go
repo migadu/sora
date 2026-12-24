@@ -392,19 +392,14 @@ func ValidateBodyStructure(bs *imap.BodyStructure) error {
 // go-imap's default is net/mail, which reads an obsolete zone such as PDT in time.Local.
 var extractOptions = &imapserver.ExtractOptions{ParseDateWithZone: ParseDateHeaderWithZone}
 
-// ExtractBodyStructure gives what imapserver.ExtractBodyStructure does, with the envelope
-// dates of attached messages read by ParseDateHeader, without holding the parts in memory.
-func ExtractBodyStructure(r io.Reader) imap.BodyStructure {
-	return new(structureWalk).message(r)
-}
-
 // SafeBodyStructure returns the BODYSTRUCTURE to store for a raw message. Every
-// ingestion path (LMTP, APPEND, Admin API delivery) stores one and FETCH later
+// ingestion path (LMTP, APPEND, Admin API delivery, importers) stores one and FETCH later
 // serializes it, and a nil or malformed structure panics the FETCH write path,
-// so the result is never nil: a panic in the extractor, a nil result or a
+// so the result is never nil: a panic in the extractor, a nil result, a
 // structure that fails ValidateBodyStructure (such as a multipart with no
-// children) is replaced by a text/plain fallback. The error says why the
-// fallback was used, for the caller to log with its own logger.
+// children) or one that takes too much memory to serialize is replaced by a
+// text/plain fallback. The error says why the fallback was used, for the
+// caller to log with its own logger.
 func SafeBodyStructure(data []byte) (imap.BodyStructure, error) {
 	bs, _, _, err := SafeBodyStructureAndAttachment(data)
 	return bs, err
@@ -431,7 +426,10 @@ func extractedStructure(data []byte) (bs imap.BodyStructure, attachment attachme
 	if bs == nil {
 		return nil, attachment, errors.New("body structure extraction returned no structure")
 	}
-	return bs, attachment, ValidateBodyStructure(&bs)
+	if err := ValidateBodyStructure(&bs); err != nil {
+		return bs, attachment, err
+	}
+	return bs, attachment, checkStructureCopies(bs)
 }
 
 // fallbackBodyStructure stands in for a message whose real structure could not

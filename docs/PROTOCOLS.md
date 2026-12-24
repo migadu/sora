@@ -554,6 +554,14 @@ Other rules for FETCH:
   address's second field (addr-adl, RFC 9051 §7.5.2) as `"@first,@second"`; the route is not part
   of the address for SEARCH, SORT, delivery or replies. Messages stored by versions before these
   rules report what they reported before.
+- **BODYSTRUCTURE of deeply nested messages.** At most 128 multiparts and attached messages
+  (`message/rfc822`, `message/global`) nested in one another are described. A multipart below them,
+  and an attached message one level earlier, is reported as one `application/octet-stream` part with
+  its full size, which `BODY[...]` returns. A part number of more than 129 numbers gets an empty
+  section, as any part that does not exist. A message whose structure would still copy more than
+  64 MiB to store, one with very many parts, above all deep inside others, is reported as one
+  `text/plain` part, and a warning is logged. The message itself is stored as it arrived. Messages
+  stored by earlier versions keep the structure they have.
 - **BINARY.** A `BINARY` or `BINARY.SIZE` section whose Content-Transfer-Encoding Sora cannot
   decode gets `NO [UNKNOWN-CTE]` (RFC 9051 §7.5.2).
 - **NUL octets in BODY sections.** `BODY[...]` (and `RFC822`, `RFC822.HEADER`, `RFC822.TEXT`) is
