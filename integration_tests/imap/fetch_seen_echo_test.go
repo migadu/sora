@@ -196,15 +196,11 @@ func TestIMAP_FetchImplicitSeenNotOvertakenByHeldUpdate(t *testing.T) {
 	require.Empty(t, fetchResponsesForSeq(lines, 1), "reported again: %q", lines)
 }
 
-// A FETCH that fails part way after setting a message's \Seen, once that
-// message's response is open, answered only the messages before it. The poll
-// must report the update the failed response did not complete, or the client
-// may never learn of that \Seen, and must still not repeat the ones the FETCH
-// answered. The messages after the failure stay unseen (#1222). Most failures
-// come before the update (TestIMAP_FetchFailingPartWaySetsSeenOnlyOnAnswered);
-// one that still follows it is an ENVELOPE that cannot be built from the
-// stored recipients, used here.
-func TestIMAP_FetchImplicitSeenUnansweredLeftToPoll(t *testing.T) {
+// An ENVELOPE that cannot be built from the stored recipients fails the FETCH at
+// its message, before that message is \Seen and its response is open, as a body
+// that cannot be loaded does (TestIMAP_FetchFailingPartWaySetsSeenOnlyOnAnswered).
+// The poll must not repeat the updates the FETCH answered, after it nor later.
+func TestIMAP_FetchFailingAtEnvelopeSetsSeenOnlyOnAnswered(t *testing.T) {
 	common.SkipIfDatabaseUnavailable(t)
 	server, owner := common.SetupIMAPServer(t)
 	defer server.Close()
@@ -214,8 +210,7 @@ func TestIMAP_FetchImplicitSeenUnansweredLeftToPoll(t *testing.T) {
 	for range 3 {
 		c.appendMsg("INBOX", binaryFetchTestMessage)
 	}
-	// Recipients that do not decode into a list: message 2's ENVELOPE fails
-	// after its \Seen is set and its response is open.
+	// Recipients that do not decode into a list.
 	ctx := context.Background()
 	database := server.ResilientDB.GetDatabase()
 	accountID, err := database.GetAccountIDByAddress(ctx, owner.Email)
@@ -236,26 +231,14 @@ func TestIMAP_FetchImplicitSeenUnansweredLeftToPoll(t *testing.T) {
 	require.Contains(t, tagged, " NO ")
 	require.Len(t, fetchResponsesForSeq(fetchLines, 1), 1, "%q", fetchLines)
 	require.Regexp(t, seenFlagsRe, fetchResponsesForSeq(fetchLines, 1)[0])
+	require.Empty(t, fetchResponsesForSeq(fetchLines, 2), "a partial response: %q", fetchLines)
 	require.Empty(t, fetchResponsesForSeq(fetchLines, 3), "%q", fetchLines)
 
 	noopLines, _ := c.do("NOOP")
-	require.Empty(t, fetchResponsesForSeq(noopLines, 1), "the answered \\Seen of message 1 echoed: %q", noopLines)
-
-	lines, _ = c.do("FETCH 2:3 (FLAGS)")
-	stored := fetchResponsesForSeq(lines, 3)
-	require.Len(t, stored, 1, "%q", lines)
-	require.NotRegexp(t, seenFlagsRe, stored[0], "message 3, after the failure, is \\Seen")
-	// Asserted, not checked: if this failure ever moves before the update,
-	// the test must be pointed at another failure instead of passing vacuously.
-	stored = fetchResponsesForSeq(lines, 2)
-	require.Len(t, stored, 1, "%q", lines)
-	require.Regexp(t, seenFlagsRe, stored[0], "precondition: the failure at message 2 follows its \\Seen update")
-	// Message 2's update was not answered: the poll reports it.
-	reported := false
-	for _, resp := range fetchResponsesForSeq(noopLines, 2) {
-		reported = reported || seenFlagsRe.MatchString(resp)
+	for seq := 1; seq <= 3; seq++ {
+		require.Empty(t, fetchResponsesForSeq(noopLines, seq), "message %d after the failed FETCH: %q", seq, noopLines)
 	}
-	require.True(t, reported, "message 2 is \\Seen but the poll did not report it: FETCH %q, NOOP %q", fetchLines, noopLines)
+	require.Equal(t, []int{1}, seenSeqs(t, c, 3))
 	// A failed batch must also end its in-flight snapshot, or a later quiet
 	// FETCH would keep losing echo suppression.
 	c.appendMsg("INBOX", binaryFetchTestMessage)

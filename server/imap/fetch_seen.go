@@ -14,40 +14,45 @@ import (
 // reported again by Poll instead of retaining one entry per mailbox message.
 const maxFetchSeenEchoEntries = 65536
 
-// setImplicitSeen sets \Seen on msg, whose BODY[] or BINARY[] section the FETCH
-// is about to return (RFC 9051 §6.4.5: "The \Seen flag is implicitly set; if
-// this causes the flags to change, they SHOULD be included as part of the
-// FETCH responses"), and returns the options to write its response with. A
-// non-nil answer must be released after the response; answered is called only
-// once the response successfully closes.
+// setImplicitSeen sets \Seen on those of messages that do not have it, whose
+// BODY[] or BINARY[] sections the FETCH is about to return (RFC 9051 §6.4.5: "The
+// \Seen flag is implicitly set; if this causes the flags to change, they SHOULD be
+// included as part of the FETCH responses"), in one write. It returns the messages
+// it changed. If there are any, the answer is not nil and must be released after
+// their responses; answered is called only once a response successfully closes.
 //
-// It is called for one message at a time, after its body is loaded, its
-// BINARY sections are decoded and its BODY sections extracted, so a FETCH that
-// fails part way at any of these sets \Seen only on the messages it answered
-// (#1222); one that fails later, in the message's open response (an ENVELOPE
-// it cannot build, a write error), has set it on that message too. Setting it
-// for a whole stream chunk ahead would have to be undone on failure, which
-// would also clear a \Seen another session set, or found already set, in the
-// meantime. The update is one write next to the body load the message needs
-// anyway, and none for a message that is \Seen already.
-func (s *IMAPSession) setImplicitSeen(ctx context.Context, msg *db.Message, options *imap.FetchOptions, mailboxID int64, tracker *imapserver.SessionTracker) (*imap.FetchOptions, *implicitSeenAnswer) {
-	if db.ContainsFlag(msg.BitwiseFlags, db.FlagSeen) {
-		return options, nil
+// It is called for messages that have been prepared (prepareMessageFetch), so a
+// FETCH that fails at a message sets \Seen only on the messages it answered (#1222).
+func (s *IMAPSession) setImplicitSeen(ctx context.Context, messages []*preparedFetch, mailboxID int64, tracker *imapserver.SessionTracker) (map[imap.UID]bool, *implicitSeenAnswer) {
+	var unseen []imap.UID
+	for _, p := range messages {
+		if !db.ContainsFlag(p.msg.BitwiseFlags, db.FlagSeen) {
+			unseen = append(unseen, p.msg.UID)
+		}
+	}
+	if len(unseen) == 0 {
+		return nil, nil
 	}
 	answer := s.lockImplicitSeenAnswer(mailboxID)
-	results, err := s.server.rdb.AddMessageFlagsBatchWithRetry(ctx, []imap.UID{msg.UID}, mailboxID, []imap.Flag{imap.FlagSeen})
+	results, err := s.server.rdb.AddMessageFlagsBatchWithRetry(ctx, unseen, mailboxID, []imap.Flag{imap.FlagSeen})
 	if err != nil {
-		s.DebugLog("failed to mark message as seen", "uid", msg.UID, "error", err)
+		s.DebugLog("failed to mark messages as seen", "uids", unseen, "error", err)
 		answer.release()
-		return options, nil
+		return nil, nil
 	}
 	s.useMasterDB.Store(true)
-	if !applyImplicitSeenUpdate(msg, results) {
-		answer.release()
-		return options, nil
+	changed := make(map[imap.UID]bool, len(unseen))
+	for _, p := range messages {
+		if applyImplicitSeenUpdate(p.msg, results) {
+			changed[p.msg.UID] = true
+		}
 	}
-	answer.expect(map[imap.UID]bool{msg.UID: true}, tracker)
-	return s.fetchOptionsForImplicitSeen(options, true), answer
+	if len(changed) == 0 {
+		answer.release()
+		return nil, nil
+	}
+	answer.expect(changed, tracker)
+	return changed, answer
 }
 
 // applyImplicitSeenUpdate updates the in-memory message model with the
@@ -99,9 +104,9 @@ func (s *IMAPSession) fetchOptionsForImplicitSeen(options *imap.FetchOptions, se
 //
 // ownStoreMu is taken before the update, so Poll (the NOTIFY pump polls
 // concurrently with the command) either reads its delta before the update or
-// finds the answered row recorded. It is released when that response completes,
-// or when an error leaves its update to Poll. It is not held during preflight
-// body loading or between messages. Poll and
+// finds the answered row recorded. It is released when the last response of the
+// update completes, or when an error leaves the rest of it to Poll. It is not
+// held while bodies are loaded or between updates. Poll and
 // another FETCH registering its metadata read contend for it. A message whose
 // response was not written, because the FETCH failed or stopped before it, is never recorded:
 // Poll reports its \Seen instead, or the client would never learn of it.

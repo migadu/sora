@@ -343,6 +343,25 @@ func (s *IMAPSession) fetch(ctx context.Context, w *imapserver.FetchWriter, numS
 		}()
 	}
 
+	// Unsolicited NOTIFY MessageNew fetches (progress != nil) push one-off
+	// event attributes, often while the client sits in IDLE. They are answered
+	// one at a time, for progress to name the message they got to, and skip new
+	// retention or replacement of the session's chunk-fetch cache; normal memory
+	// admission may still reclaim in-memory retention.
+	group := &fetchGroup{
+		s:              s,
+		w:              w,
+		options:        options,
+		mailboxID:      selectedMailboxID,
+		recentAbove:    recentAbove,
+		markSeen:       markSeen,
+		tracker:        view.tracker,
+		preview:        preview,
+		retainSections: progress == nil,
+		oneByOne:       progress != nil,
+	}
+	defer group.release()
+
 	cb := func(messages []db.Message) error {
 		if err := ctx.Err(); err != nil {
 			writeErr = err
@@ -401,12 +420,7 @@ func (s *IMAPSession) fetch(ctx context.Context, w *imapserver.FetchWriter, numS
 			if s.IMAPUser != nil {
 				metrics.TrackDomainMessage("imap", s.IMAPUser.Domain(), "fetched")
 			}
-			// Unsolicited NOTIFY MessageNew fetches (progress != nil) push one-off
-			// event attributes, often while the client sits in IDLE. Skip new
-			// retention or replacement of the session's chunk-fetch cache;
-			// normal memory admission may still reclaim in-memory retention.
-			retainSections := progress == nil
-			if err := s.writeMessageFetchData(ctx, w, &msg, options, selectedMailboxID, recentAbove, markSeen, view.tracker, preview, retainSections); err != nil {
+			if err := group.add(ctx, &msg); err != nil {
 				if progress != nil {
 					progress.failed = msg.UID
 				}
@@ -416,6 +430,10 @@ func (s *IMAPSession) fetch(ctx context.Context, w *imapserver.FetchWriter, numS
 			if progress != nil {
 				progress.answered = msg.UID
 			}
+		}
+		if err := group.flush(ctx); err != nil {
+			writeErr = err
+			return err
 		}
 		return nil
 	}
@@ -439,82 +457,102 @@ func (s *IMAPSession) fetch(ctx context.Context, w *imapserver.FetchWriter, numS
 	return nil
 }
 
-// writeMessageFetchData handles writing all FETCH data items for a single message.
-// recentAbove is the session's \Recent threshold (recentFlagAboveLocked);
-// markSeen is whether the FETCH implicitly sets \Seen; preview is the command's
-// PREVIEW state, nil unless PREVIEW was requested.
-func (s *IMAPSession) writeMessageFetchData(ctx context.Context, w *imapserver.FetchWriter, msg *db.Message, options *imap.FetchOptions, selectedMailboxID int64, recentAbove imap.UID, markSeen bool, tracker *imapserver.SessionTracker, preview *previewRun, retainSections bool) (retErr error) {
+// preparedFetch is a message whose FETCH response can be written: everything
+// that can fail the command at this message has been done. release gives back
+// the session memory it holds.
+type preparedFetch struct {
+	msg             *db.Message
+	bodyData        []byte
+	bodyDataFetched bool
+	envelope        *imap.Envelope // nil unless ENVELOPE was requested
+	binary          *decodedBinary // nil unless BINARY or BINARY.SIZE was requested
+	sections        *bodySections  // nil unless BODY sections were requested
+}
+
+// prepareMessageFetch does what can fail a FETCH at msg, before the message's
+// response is opened and its implicit \Seen set: a failure here leaves nothing
+// written and nothing set.
+func (s *IMAPSession) prepareMessageFetch(ctx context.Context, msg *db.Message, options *imap.FetchOptions, retainSections bool) (p *preparedFetch, err error) {
 	s.DebugLog("fetching message", "uid", msg.UID, "seq", msg.Seq)
 
-	// msg.Seq is the client's sequence number (Fetch translated it, see seqView).
-	seqNum := msg.Seq
-
-	if seqNum == 0 {
-		// Sequence number should never be 0 for valid messages
-		s.DebugLog("skipping message with invalid sequence number", "uid", msg.UID, "seq", msg.Seq)
-		return nil
-	}
-
-	// Declare bodyData and a flag to track if it has been fetched.
-	// These will be passed by pointer to handlers so they can lazily load it once if needed.
-	var bodyData []byte
-	var bodyDataFetched bool
-
-	// Defer memory cleanup for this message's body data
+	p = &preparedFetch{msg: msg}
 	defer func() {
-		if bodyDataFetched && bodyData != nil && s.memTracker != nil {
-			s.memTracker.Free(int64(len(bodyData)))
+		if err != nil {
+			p.release(s)
+			p = nil
 		}
 	}()
 
+	if options.Envelope {
+		if p.envelope, err = db.BuildEnvelope(msg); err != nil {
+			return p, s.internalError("failed to build envelope for message UID %d: %v", msg.UID, err)
+		}
+	}
 	// BINARY and BINARY.SIZE are decoded before the message's FETCH response
 	// is opened: a section whose Content-Transfer-Encoding cannot be decoded
 	// fails the command with NO [UNKNOWN-CTE] (RFC 9051 §7.5.2), which must not
 	// leave a partial response, possibly an empty "* n FETCH ()", behind it.
 	// Fetch has refused the items up front unless the session offers them,
 	// through BINARY or IMAP4rev2.
-	var binary *decodedBinary
+	var priorCopies int64
 	if len(options.BinarySection) > 0 || len(options.BinarySectionSize) > 0 {
-		var err error
-		if binary, err = s.decodeBinaryWithRetention(ctx, &bodyData, &bodyDataFetched, options, msg, retainSections); err != nil {
-			return err
+		if p.binary, err = s.decodeBinaryWithRetention(ctx, &p.bodyData, &p.bodyDataFetched, options, msg, retainSections); err != nil {
+			return p, err
 		}
-		defer s.freeSectionCopies(binary.charged)
+		priorCopies = p.binary.charged
 	}
 	// BODY sections are extracted before the response too, for the same
 	// reason: a body that cannot be read right now fails the command with
 	// NO [UNAVAILABLE], and a body or section the session memory budget
 	// cannot hold with NO [LIMIT] or NO [UNAVAILABLE] (sectionMemoryRefused).
-	var sections *bodySections
 	if len(options.BodySection) > 0 {
-		var err error
-		var priorCopies int64
-		if binary != nil {
-			priorCopies = binary.charged
+		if p.sections, err = s.extractBodySectionsWithRetention(ctx, &p.bodyData, &p.bodyDataFetched, options, msg, priorCopies, retainSections); err != nil {
+			return p, err
 		}
-		if sections, err = s.extractBodySectionsWithRetention(ctx, &bodyData, &bodyDataFetched, options, msg, priorCopies, retainSections); err != nil {
-			return err
-		}
-		defer s.freeSectionCopies(sections.charged)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	return p, nil
+}
 
-	// Loading, decoding and extracting are what usually fails the command at
-	// this message, so its implicit \Seen (RFC 9051 §6.4.5) is set only now, one
-	// message at a time rather than for the whole stream chunk up front: a
-	// FETCH that fails there leaves that message, and the ones after it whose
-	// bodies it never sent, as they were. A failure once the response is open
-	// (an ENVELOPE that cannot be built from the stored recipients, a write
-	// error) still leaves this one message \Seen, and its update to Poll.
-	var seenAnswer *implicitSeenAnswer
-	if markSeen {
-		options, seenAnswer = s.setImplicitSeen(ctx, msg, options, selectedMailboxID, tracker)
-		if seenAnswer != nil {
-			defer seenAnswer.release()
+// size is that of the message's body or of the sections to send, whichever is
+// more. A section can be the body itself or a copy of a part of it.
+func (p *preparedFetch) size() int {
+	sections := 0
+	if p.binary != nil {
+		for _, section := range p.binary.sections {
+			sections += len(section)
 		}
 	}
+	if p.sections != nil {
+		for _, section := range p.sections.contents {
+			sections += len(section)
+		}
+	}
+	return max(len(p.bodyData), sections)
+}
+
+// release may be called more than once.
+func (p *preparedFetch) release(s *IMAPSession) {
+	if p.bodyData != nil && s.memTracker != nil {
+		s.memTracker.Free(int64(len(p.bodyData)))
+	}
+	if p.binary != nil {
+		s.freeSectionCopies(p.binary.charged)
+	}
+	if p.sections != nil {
+		s.freeSectionCopies(p.sections.charged)
+	}
+	p.bodyData, p.binary, p.sections = nil, nil, nil
+}
+
+// writeMessageFetchData writes the FETCH response of a prepared message.
+// recentAbove is the session's \Recent threshold (recentFlagAboveLocked);
+// seenAnswer is not nil if the FETCH has just set the message's \Seen; preview
+// is the command's PREVIEW state, nil unless PREVIEW was requested. It fails
+// only if the response cannot be sent.
+func (s *IMAPSession) writeMessageFetchData(ctx context.Context, w *imapserver.FetchWriter, p *preparedFetch, options *imap.FetchOptions, selectedMailboxID int64, recentAbove imap.UID, seenAnswer *implicitSeenAnswer, preview *previewRun) (retErr error) {
+	msg, binary, sections := p.msg, p.binary, p.sections
+	// msg.Seq is the client's sequence number (Fetch translated it, see seqView).
+	seqNum := msg.Seq
 
 	// A keyword the client has not been told the mailbox uses, such as one
 	// another session added since this session's last poll, is announced
@@ -551,10 +589,8 @@ func (s *IMAPSession) writeMessageFetchData(ctx context.Context, w *imapserver.F
 		return err
 	}
 
-	if options.Envelope {
-		if err := s.writeEnvelope(m, msg); err != nil {
-			return err
-		}
+	if p.envelope != nil {
+		m.WriteEnvelope(p.envelope)
 	}
 	if options.BodyStructure != nil {
 		var bs *imap.BodyStructure
@@ -608,7 +644,7 @@ func (s *IMAPSession) writeMessageFetchData(ctx context.Context, w *imapserver.F
 	// The parser accepted PREVIEW only if the session advertises it, so the
 	// request alone gates it here.
 	if options.Preview != nil && preview != nil {
-		s.writePreview(ctx, m, msg, options.Preview.Lazy, preview, &bodyData, &bodyDataFetched)
+		s.writePreview(ctx, m, msg, options.Preview.Lazy, preview, &p.bodyData, &p.bodyDataFetched)
 	}
 
 	// Likewise MODSEQ, and CHANGEDSINCE, which implies it: the parser accepted
@@ -655,15 +691,6 @@ func (s *IMAPSession) writeBasicMessageData(m *imapserver.FetchResponseWriter, m
 	if options.RFC822Size {
 		m.WriteRFC822Size(int64(msg.Size))
 	}
-	return nil
-}
-
-func (s *IMAPSession) writeEnvelope(m *imapserver.FetchResponseWriter, msg *db.Message) error {
-	envelope, err := db.BuildEnvelope(msg)
-	if err != nil {
-		return s.internalError("failed to build envelope for message UID %d: %v", msg.UID, err)
-	}
-	m.WriteEnvelope(envelope)
 	return nil
 }
 
@@ -1179,6 +1206,10 @@ func (s *IMAPSession) chargeSectionCopy(n int) (int64, bool) {
 	return int64(n), true
 }
 
+// sessionMemoryBusyText is the text of a refusal for memory that other allocations of the
+// session hold at the moment (sectionMemoryRefused).
+const sessionMemoryBusyText = "Session memory limit reached, please try again later"
+
 // sectionMemoryRefused answers a body or section the session budget cannot hold with
 // NO rather than an empty literal: an empty body section is indistinguishable from a
 // genuinely empty message to the client, which may act on it destructively (see
@@ -1195,7 +1226,7 @@ func (s *IMAPSession) sectionMemoryRefused(uid imap.UID, need int64) *imap.Error
 	imapErr := &imap.Error{
 		Type: imap.StatusResponseTypeNo,
 		Code: imap.ResponseCodeUnavailable,
-		Text: "Session memory limit reached, please try again later",
+		Text: sessionMemoryBusyText,
 	}
 	if limit > 0 && need > limit {
 		imapErr.Code = imap.ResponseCodeLimit
