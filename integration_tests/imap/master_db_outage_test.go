@@ -11,6 +11,7 @@ import (
 
 	"github.com/migadu/sora/integration_tests/common"
 	"github.com/migadu/sora/pkg/metrics"
+	"github.com/migadu/sora/pkg/resilient"
 	serverImap "github.com/migadu/sora/server/imap"
 	"github.com/migadu/sora/storage"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -93,6 +94,46 @@ func TestIMAPMasterLoginDuringDatabaseOutage(t *testing.T) {
 
 			if reply := form.probe(t, address, account.Email); !strings.HasPrefix(reply, "A001 OK") {
 				t.Errorf("master login after the outage: %q, want A001 OK (the outage was counted as failed logins)", reply)
+			}
+		})
+	}
+}
+
+// TestIMAPLoginRightAfterDatabaseRestart: when PostgreSQL has ended every pooled
+// connection and is back at once, as in a quick restart, every login succeeds: none is
+// given a dead connection and answered with a failure.
+func TestIMAPLoginRightAfterDatabaseRestart(t *testing.T) {
+	common.SkipIfDatabaseUnavailable(t)
+
+	const (
+		saslUser = "master_sasl"
+		saslPass = "master_sasl_secret_pw"
+	)
+	for _, tc := range []struct {
+		name string
+		drop func(t *testing.T, rdb *resilient.ResilientDatabase, outage *common.DBOutage)
+	}{
+		{"ended_by_PostgreSQL", func(t *testing.T, rdb *resilient.ResilientDatabase, _ *common.DBOutage) {
+			common.EndPoolConnections(t, rdb)
+		}},
+		{"reset", func(t *testing.T, rdb *resilient.ResilientDatabase, outage *common.DBOutage) {
+			common.UseAllPoolConnections(t, rdb)
+			outage.Reset()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rdb, outage := common.SetupTestDatabaseWithOutage(t)
+			account := common.CreateTestAccount(t, rdb)
+			address := startIMAPWithMasterSASL(t, rdb, common.DBOutageAuthRateLimit(), saslUser, saslPass)
+
+			tc.drop(t, rdb, outage)
+			for i := 1; i <= 5; i++ {
+				if reply := imapAuthPlain(t, address, account.Email, saslUser, saslPass); !strings.HasPrefix(reply, "A001 OK") {
+					t.Errorf("master login %d after the restart: %q, want A001 OK", i, reply)
+				}
+				if reply := imapLoginReply(t, address, account.Email, account.Password); !strings.HasPrefix(reply, "a1 OK") {
+					t.Errorf("login %d after the restart: %q, want a1 OK", i, reply)
+				}
 			}
 		})
 	}

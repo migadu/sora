@@ -597,12 +597,20 @@ Errors are classified in layers, and each layer adds what the next one needs.
 `consts.ErrUIDConflict` and others in [`consts/errors.go`](../consts/errors.go), plus the
 connection errors in [`db/errors.go`](../db/errors.go). `db.ClassifyDBError` turns a raw pgx error
 into one of those connection sentinels (`ErrNoConnections`, `ErrConnectionRefused`,
-`ErrTooManyClients`, `ErrMaxClientConn`, `ErrFailedToConnect`, `ErrDBLockTimeout`) by SQLSTATE or
-message text.
+`ErrTooManyClients`, `ErrMaxClientConn`, `ErrFailedToConnect`, `ErrDBLockTimeout`,
+`ErrConnectionClosed`) by SQLSTATE, socket error or message text.
 
 **In `pkg/resilient`.** Only transient errors are retried: serialization failures and deadlocks
 (`40001`, `40P01`), too many connections (`53300`), connection exceptions (class `08`) and network
 timeouts. An open circuit breaker, a cancelled context or a deadline stops the retries at once.
+
+A pooled connection that the database closed while it was idle is a separate case. The pool looks
+at the socket of a connection before it hands it out
+([`db/conn_check.go`](../db/conn_check.go)) and replaces a closed one, so a quick restart of
+PostgreSQL or PgBouncer costs no failed statements. If the connection closes just after that check,
+reads and `BEGIN` run again on another connection (`againOnDeadConn` in
+[`pkg/resilient/database.go`](../pkg/resilient/database.go)). A write outside a transaction does not:
+the server may already have applied it.
 
 **In the protocol server.** A handler turns an error into what the client sees. In IMAP:
 

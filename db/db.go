@@ -796,6 +796,10 @@ func createPoolFromEndpointWithFailover(ctx context.Context, endpoint *config.Da
 			return true, nil
 		}
 
+		config.ShouldPing = func(_ context.Context, params pgxpool.ShouldPingParams) bool {
+			return params.IdleDuration > time.Second || hasUnreadInput(params.Conn.PgConn().Conn())
+		}
+
 		dbPool, err := pgxpool.NewWithConfig(ctx, config)
 		if err != nil {
 			lastErr = fmt.Errorf("failed to create connection pool: %w", err)

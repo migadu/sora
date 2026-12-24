@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,8 +56,9 @@ func TestSessionEndingSeverityPrecedesLockTimeout(t *testing.T) {
 // with io.ErrUnexpectedEOF, not pgconn.ErrConnClosed (that is for the statements after
 // it). It is the same closed connection, so it must classify the same way, or a login
 // right after a database restart answers [SERVERBUG] instead of [UNAVAILABLE].
+// So does a connection that the other end resets because it no longer knows it.
 func TestClosedSocketEOFIsConnectionClosed(t *testing.T) {
-	for _, cause := range []error{io.ErrUnexpectedEOF, pgconn.ErrConnClosed} {
+	for _, cause := range []error{io.ErrUnexpectedEOF, pgconn.ErrConnClosed, syscall.ECONNRESET, syscall.EPIPE} {
 		wrapped := fmt.Errorf("database error getting primary email for account ID 1: %w", cause)
 		got := ClassifyDBError(wrapped)
 		if !errors.Is(got, ErrConnectionClosed) {
@@ -73,41 +75,55 @@ func TestClosedSocketEOFIsConnectionClosed(t *testing.T) {
 	}
 }
 
-// A connection attempt that the other end closes reads EOF too, wrapped in a
+// A connection attempt that the other end closes reads EOF or a reset too, wrapped in a
 // pgconn.ConnectError. That is a failure to connect, not a connection that went dead
 // in the pool: classifying it as closed would make every read retry it during an
 // outage, adding failures to the circuit breaker until it opens.
-func TestConnectAttemptEOFIsFailedToConnect(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
+func TestConnectAttemptCutOffIsFailedToConnect(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset bool
+		want  error
+	}{
+		{"closed", false, io.ErrUnexpectedEOF},
+		{"reset", true, syscall.ECONNRESET},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
-				return
+				t.Fatal(err)
 			}
-			// Read the whole startup message before closing: closing with it unread
-			// would answer with a reset rather than the EOF this test is about.
-			var length [4]byte
-			if _, err := io.ReadFull(c, length[:]); err == nil {
-				_, _ = io.CopyN(io.Discard, c, int64(binary.BigEndian.Uint32(length[:]))-4)
-			}
-			c.Close()
-		}
-	}()
+			defer ln.Close()
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					// Read the whole startup message before closing: closing with it unread
+					// would answer with a reset rather than an EOF.
+					var length [4]byte
+					if _, err := io.ReadFull(c, length[:]); err == nil {
+						_, _ = io.CopyN(io.Discard, c, int64(binary.BigEndian.Uint32(length[:]))-4)
+					}
+					if tc.reset {
+						_ = c.(*net.TCPConn).SetLinger(0)
+					}
+					c.Close()
+				}
+			}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, connErr := pgconn.Connect(ctx, "postgres://u@"+ln.Addr().String()+"/d?sslmode=disable")
-	var connectErr *pgconn.ConnectError
-	if !errors.As(connErr, &connectErr) || !errors.Is(connErr, io.ErrUnexpectedEOF) {
-		t.Fatalf("precondition: connect to a closing listener = %v (%T), want a ConnectError wrapping io.ErrUnexpectedEOF", connErr, connErr)
-	}
-	got := ClassifyDBError(fmt.Errorf("query: %w", connErr))
-	if errors.Is(got, ErrConnectionClosed) || !errors.Is(got, ErrFailedToConnect) {
-		t.Errorf("ClassifyDBError(%v) = %v, want ErrFailedToConnect, not ErrConnectionClosed", connErr, got)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, connErr := pgconn.Connect(ctx, "postgres://u@"+ln.Addr().String()+"/d?sslmode=disable")
+			var connectErr *pgconn.ConnectError
+			if !errors.As(connErr, &connectErr) || !errors.Is(connErr, tc.want) {
+				t.Fatalf("precondition: connect to a closing listener = %v (%T), want a ConnectError wrapping %v", connErr, connErr, tc.want)
+			}
+			got := ClassifyDBError(fmt.Errorf("query: %w", connErr))
+			if errors.Is(got, ErrConnectionClosed) || !errors.Is(got, ErrFailedToConnect) {
+				t.Errorf("ClassifyDBError(%v) = %v, want ErrFailedToConnect, not ErrConnectionClosed", connErr, got)
+			}
+		})
 	}
 }

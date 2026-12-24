@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"syscall"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -89,14 +90,16 @@ func ClassifyDBError(err error) error {
 	// and a statement on it then fails with pgconn.ErrConnClosed ("conn closed"). The
 	// statement that finds the socket closed fails with io.ErrUnexpectedEOF instead
 	// (pgproto3 reports every EOF as that): the first one on a pooled connection that
-	// the database side, PgBouncer, or a relay in front of them dropped while it sat
-	// in the pool, which pgxpool hands out without a ping when it was used within the
-	// last second. Either way the database side had closed it, and the request gets
-	// a temporary failure ([UNAVAILABLE], [SYS/TEMP]), not a server bug. A connection
-	// attempt that reads EOF is no such connection but a failure to connect
-	// (pgconn.ConnectError), classified below.
+	// the database side, PgBouncer, or a relay in front of them dropped after the pool
+	// checked it (hasUnreadInput). When the other end no longer knows the connection it
+	// answers with a reset, and the statement fails with ECONNRESET or EPIPE. Either way
+	// the database side had closed it, and the request gets a temporary failure
+	// ([UNAVAILABLE], [SYS/TEMP]), not a server bug. A connection attempt that ends like
+	// this is no such connection but a failure to connect (pgconn.ConnectError),
+	// classified below.
 	var connectErr *pgconn.ConnectError
-	if errors.Is(err, pgconn.ErrConnClosed) || (errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &connectErr)) {
+	if errors.Is(err, pgconn.ErrConnClosed) || (!errors.As(err, &connectErr) &&
+		(errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE))) {
 		return errors.Join(ErrConnectionClosed, err)
 	}
 
